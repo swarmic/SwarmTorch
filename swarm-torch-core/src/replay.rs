@@ -15,8 +15,18 @@
 //! 3. **Cohort Allowlist Gate**: When a [`CohortAllowlist`] is configured, unauthorized peers
 //!    are rejected before any state allocation with [`ReplayError::UnauthorizedPeer`].
 //! 4. **Receiver-Challenged Epoch Recovery**: A peer that restarts with a higher `session_epoch`
-//!    must complete a signed 256-bit receiver challenge handshake (`swarmtorch.session.handshake.v1`);
-//!    unauthenticated epoch jumps are rejected with [`ReplayError::RecoveryRequired`].
+//!    (or reaches terminal `u64::MAX` sequence exhaustion) must complete a signed 256-bit
+//!    receiver challenge handshake (`swarmtorch.session.handshake.v2`); unauthenticated epoch
+//!    jumps are rejected with [`ReplayError::RecoveryRequired`].
+//! 5. **Zero-Gap Unified Sequence Window (`Wave 17A-1`)**: Admission and pruning share one
+//!    closed lower bound `min_window = max(min_allowed_sequence, last_sequence - (W - 1))`
+//!    (for `W == 0`, strictly monotonic `min_window = max(min_allowed_sequence, last_sequence)`).
+//!    Every accepted sequence `seq >= min_window` stays in `recent_sequences` until `min_window`
+//!    strictly passes `seq` (closing the `seq == 0` eviction gap, enforcing `initial_sequence`
+//!    and post-expiry floors, and eliminating `u64::MAX` saturation rejections).
+//! 6. **Clock Step-Back & RFC 10021 Eviction Safety**: Active sessions are never pruned while
+//!    `expires_at >= now`, and reclaiming expired state records a monotonic eviction timestamp
+//!    floor so backward wall-clock steps cannot revive evicted replay windows.
 
 #[cfg(feature = "alloc")]
 use crate::crypto::{
@@ -298,6 +308,9 @@ pub struct ReplayProtection {
     startup_policy: ReplayStartupPolicyV1,
     /// Optional monotonic Unix-second restart timestamp floor.
     timestamp_floor_secs: Option<u32>,
+    /// Highest `max_timestamp_seen` among records or sessions already reclaimed/evicted,
+    /// preventing a backward wall-clock step from reviving an evicted replay window.
+    evicted_max_timestamp_seen: Option<u32>,
     /// Maximum number of active replay records across v1 + v2 tables.
     capacity: usize,
     /// Maximum number of pending recovery challenges across v1 + v2 tables.
@@ -325,6 +338,7 @@ impl ReplayProtection {
             cohort_allowlist: None,
             startup_policy: ReplayStartupPolicyV1::RequireSessionHandshake,
             timestamp_floor_secs: None,
+            evicted_max_timestamp_seen: None,
             capacity: DEFAULT_CACHE_CAPACITY,
             max_pending_challenges: DEFAULT_MAX_PENDING_CHALLENGES,
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
@@ -371,6 +385,7 @@ impl ReplayProtection {
             cohort_allowlist: None,
             startup_policy: ReplayStartupPolicyV1::RequireSessionHandshake,
             timestamp_floor_secs: None,
+            evicted_max_timestamp_seen: None,
             capacity,
             max_pending_challenges: DEFAULT_MAX_PENDING_CHALLENGES,
             max_clock_skew_secs,
@@ -460,6 +475,31 @@ impl ReplayProtection {
         Ok(())
     }
 
+    fn record_evicted_timestamp(&mut self, max_timestamp_seen: u32) {
+        self.evicted_max_timestamp_seen = Some(
+            self.evicted_max_timestamp_seen
+                .map_or(max_timestamp_seen, |prev| prev.max(max_timestamp_seen)),
+        );
+    }
+
+    fn max_timestamp_from_expiry(&self, expires_at: u64) -> u32 {
+        expires_at
+            .saturating_sub(self.max_clock_skew_secs as u64)
+            .min(u32::MAX as u64) as u32
+    }
+
+    fn check_eviction_rollback_floor(&self, ts: u32) -> Result<(), ReplayError> {
+        if let Some(evicted_max) = self.evicted_max_timestamp_seen {
+            if ts <= evicted_max {
+                return Err(ReplayError::TimestampBelowFloor {
+                    ts,
+                    floor: evicted_max.saturating_add(1),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Check timestamp validity without mutating state (fail-fast optimization).
     pub fn check_timestamp_only(&self, ts: u32, now: u32) -> Result<(), ReplayError> {
         self.check_timestamp_floor(ts)?;
@@ -471,6 +511,7 @@ impl ReplayProtection {
                 window: self.max_clock_skew_secs,
             });
         }
+        self.check_eviction_rollback_floor(ts)?;
         Ok(())
     }
 
@@ -595,23 +636,13 @@ impl ReplayProtection {
     fn has_prunable_v1_session(&self, cutoff_u64: u64) -> bool {
         self.peer_epochs
             .iter()
-            .any(|(&(swarm_id, peer), &(epoch, exp, _))| {
-                exp < cutoff_u64
-                    || !self
-                        .records
-                        .contains_key(&ReplayRecordKey::new(swarm_id, peer, epoch))
-            })
+            .any(|(_, &(_, exp, _))| exp < cutoff_u64)
     }
 
     fn has_prunable_v2_session(&self, cutoff_u64: u64) -> bool {
         self.active_sessions_v2
             .iter()
-            .any(|(&(swarm_id, run_id, peer), &(epoch, sid, exp, _))| {
-                exp < cutoff_u64
-                    || !self
-                        .records_v2
-                        .contains_key(&ReplayRecordKeyV2::new(swarm_id, run_id, peer, epoch, sid))
-            })
+            .any(|(_, &(_, _, exp, _))| exp < cutoff_u64)
     }
 
     fn total_records(&self) -> usize {
@@ -645,17 +676,6 @@ impl ReplayProtection {
         current_time: u32,
     ) -> Result<PreparedReplayAdmission, ReplayError> {
         self.check_timestamp_only(timestamp, current_time)?;
-        self.check_v1_sequence_readonly_inner(key, seq, timestamp, current_time)
-    }
-
-    fn check_v1_sequence_readonly_inner(
-        &self,
-        key: &ReplayRecordKey,
-        seq: u64,
-        timestamp: u32,
-        current_time: u32,
-    ) -> Result<PreparedReplayAdmission, ReplayError> {
-        self.check_timestamp_floor(timestamp)?;
         self.check_peer_authorized(&key.peer)?;
         self.check_epoch_continuity(key)?;
 
@@ -842,9 +862,12 @@ impl ReplayProtection {
         }
 
         let epoch_key = (key.swarm_instance_id, key.peer);
+        let mut min_allowed_sequence = 0u64;
         if let Some(&(active_epoch, _, high_water_seq)) = self.peer_epochs.get(&epoch_key) {
             if active_epoch == key.session_epoch {
                 Self::check_post_expiry_sequence(seq, high_water_seq, key.peer)?;
+                // `seq > high_water_seq` guarantees `high_water_seq < u64::MAX`.
+                min_allowed_sequence = high_water_seq.saturating_add(1);
             }
         }
 
@@ -863,7 +886,7 @@ impl ReplayProtection {
             }
         }
 
-        let state = PeerReplayState::new(seq, timestamp, skew);
+        let state = PeerReplayState::new_with_floor(seq, min_allowed_sequence, timestamp, skew);
         let expires_at = state.expires_at;
         self.records.insert(*key, state);
         self.peer_epochs
@@ -903,11 +926,14 @@ impl ReplayProtection {
             return Ok(());
         }
 
+        let mut min_allowed_sequence = 0u64;
         if let Some(&(active_epoch, active_sid, _, high_water_seq)) =
             self.active_sessions_v2.get(&session_map_key)
         {
             if active_epoch == key.session_epoch && active_sid == key.session_id {
                 Self::check_post_expiry_sequence(seq, high_water_seq, key.peer)?;
+                // `seq > high_water_seq` guarantees `high_water_seq < u64::MAX`.
+                min_allowed_sequence = high_water_seq.saturating_add(1);
             }
         }
 
@@ -928,7 +954,7 @@ impl ReplayProtection {
             }
         }
 
-        let state = PeerReplayState::new(seq, timestamp, skew);
+        let state = PeerReplayState::new_with_floor(seq, min_allowed_sequence, timestamp, skew);
         let expires_at = state.expires_at;
         self.records_v2.insert(*key, state);
         self.active_sessions_v2.insert(
@@ -943,16 +969,13 @@ impl ReplayProtection {
         let victim = self
             .peer_epochs
             .iter()
-            .filter(|(&(swarm_id, peer), &(epoch, exp, _))| {
-                exp < cutoff_u64
-                    || !self
-                        .records
-                        .contains_key(&ReplayRecordKey::new(swarm_id, peer, epoch))
-            })
+            .filter(|(_, &(_, exp, _))| exp < cutoff_u64)
             .min_by_key(|(_, &(_, exp, _))| exp)
-            .map(|(&k, _)| k);
-        if let Some(k) = victim {
+            .map(|(&k, &(_, exp, _))| (k, exp));
+        if let Some((k, exp)) = victim {
             self.peer_epochs.remove(&k);
+            let max_ts = self.max_timestamp_from_expiry(exp);
+            self.record_evicted_timestamp(max_ts);
         }
     }
 
@@ -960,16 +983,13 @@ impl ReplayProtection {
         let victim = self
             .active_sessions_v2
             .iter()
-            .filter(|(&(swarm_id, run_id, peer), &(epoch, sid, exp, _))| {
-                exp < cutoff_u64
-                    || !self
-                        .records_v2
-                        .contains_key(&ReplayRecordKeyV2::new(swarm_id, run_id, peer, epoch, sid))
-            })
+            .filter(|(_, &(_, _, exp, _))| exp < cutoff_u64)
             .min_by_key(|(_, &(_, _, exp, _))| exp)
-            .map(|(&k, _)| k);
-        if let Some(k) = victim {
+            .map(|(&k, &(_, _, exp, _))| (k, exp));
+        if let Some((k, exp)) = victim {
             self.active_sessions_v2.remove(&k);
+            let max_ts = self.max_timestamp_from_expiry(exp);
+            self.record_evicted_timestamp(max_ts);
         }
     }
 
@@ -984,7 +1004,9 @@ impl ReplayProtection {
                 break;
             }
             self.expiry_index.remove(&(expires_at, key));
-            self.records.remove(&key);
+            if let Some(state) = self.records.remove(&key) {
+                self.record_evicted_timestamp(state.max_timestamp_seen);
+            }
             reclaimed += 1;
         }
 
@@ -993,7 +1015,9 @@ impl ReplayProtection {
                 break;
             }
             self.expiry_index_v2.remove(&(expires_at, key));
-            self.records_v2.remove(&key);
+            if let Some(state) = self.records_v2.remove(&key) {
+                self.record_evicted_timestamp(state.max_timestamp_seen);
+            }
             reclaimed += 1;
         }
 
@@ -1006,12 +1030,21 @@ impl ReplayProtection {
 
     /// Returns `true` when a pending challenge issued at `issued_at` can never again pass
     /// `check_timestamp_only(issued_at, t)` for any `t >= now`: it is below the configured
-    /// timestamp floor, or it lies strictly more than `skew` seconds in the past.
+    /// timestamp floor, at or below the monotonic eviction rollback floor, or lies strictly
+    /// more than `skew` seconds in the past.
     ///
     /// Challenges issued in the future relative to `now` are NOT considered expired (they may
     /// still become valid), mirroring the one-sided reclaim semantics of `expiry_index`.
-    fn challenge_expired(floor: Option<u32>, skew: u32, issued_at: u32, now: u32) -> bool {
-        floor.is_some_and(|f| issued_at < f) || now.saturating_sub(issued_at) > skew
+    fn challenge_expired(
+        floor: Option<u32>,
+        evicted_max: Option<u32>,
+        skew: u32,
+        issued_at: u32,
+        now: u32,
+    ) -> bool {
+        floor.is_some_and(|f| issued_at < f)
+            || evicted_max.is_some_and(|e| issued_at <= e)
+            || now.saturating_sub(issued_at) > skew
     }
 
     /// Purge pending v1 + v2 recovery challenges that have permanently expired at `now`.
@@ -1025,11 +1058,14 @@ impl ReplayProtection {
             return 0;
         }
         let floor = self.timestamp_floor_secs;
+        let evicted_max = self.evicted_max_timestamp_seen;
         let skew = self.max_clock_skew_secs;
-        self.pending_challenges
-            .retain(|_, c| !Self::challenge_expired(floor, skew, c.issued_at_secs, now));
-        self.pending_challenges_v2
-            .retain(|_, c| !Self::challenge_expired(floor, skew, c.issued_at_secs, now));
+        self.pending_challenges.retain(|_, c| {
+            !Self::challenge_expired(floor, evicted_max, skew, c.issued_at_secs, now)
+        });
+        self.pending_challenges_v2.retain(|_, c| {
+            !Self::challenge_expired(floor, evicted_max, skew, c.issued_at_secs, now)
+        });
         before.saturating_sub(self.pending_challenge_count())
     }
 
@@ -1093,6 +1129,7 @@ impl ReplayProtection {
     ) -> Result<(), ReplayError> {
         self.check_peer_authorized(&challenge.sender_peer)?;
         self.check_timestamp_floor(challenge.issued_at_secs)?;
+        self.check_eviction_rollback_floor(challenge.issued_at_secs)?;
         if challenge.challenge_nonce == [0u8; 32] || challenge.requested_epoch == 0 {
             return Err(ReplayError::HandshakeVerificationFailed);
         }
@@ -1134,6 +1171,7 @@ impl ReplayProtection {
     ) -> Result<(), ReplayError> {
         self.check_peer_authorized(&challenge.sender_peer)?;
         self.check_timestamp_floor(challenge.issued_at_secs)?;
+        self.check_eviction_rollback_floor(challenge.issued_at_secs)?;
         if challenge.receiver_nonce == [0u8; 32] || challenge.requested_epoch == 0 {
             return Err(ReplayError::HandshakeVerificationFailed);
         }
@@ -1191,7 +1229,6 @@ impl ReplayProtection {
             .ok_or(ReplayError::HandshakeVerificationFailed)?;
 
         self.check_timestamp_only(challenge.issued_at_secs, current_time)?;
-        self.check_timestamp_floor(current_time)?;
 
         let existing_epoch = self.peer_epochs.get(&challenge_key).copied();
         if let Some((active_epoch, _, _)) = existing_epoch {
@@ -1241,9 +1278,12 @@ impl ReplayProtection {
         self.pending_challenges.remove(&challenge_key);
         self.reclaim_expired(current_time);
 
-        if let Some((old_epoch, _, _)) = existing_epoch {
+        let mut effective_ts = current_time;
+        if let Some((old_epoch, old_exp, _)) = existing_epoch {
+            effective_ts = effective_ts.max(self.max_timestamp_from_expiry(old_exp));
             let old_key = ReplayRecordKey::new(swarm_instance_id, sender_peer, old_epoch);
             if let Some(old_state) = self.records.remove(&old_key) {
+                effective_ts = effective_ts.max(old_state.max_timestamp_seen);
                 self.expiry_index.remove(&(old_state.expires_at, old_key));
             }
         }
@@ -1255,9 +1295,10 @@ impl ReplayProtection {
 
         let new_key =
             ReplayRecordKey::new(swarm_instance_id, sender_peer, challenge.requested_epoch);
-        let state = PeerReplayState::new(
+        let state = PeerReplayState::new_with_floor(
             challenge.initial_sequence,
-            current_time,
+            challenge.initial_sequence,
+            effective_ts,
             self.max_clock_skew_secs,
         );
         let expires_at = state.expires_at;
@@ -1298,7 +1339,6 @@ impl ReplayProtection {
             .ok_or(ReplayError::HandshakeVerificationFailed)?;
 
         self.check_timestamp_only(challenge.issued_at_secs, current_time)?;
-        self.check_timestamp_floor(current_time)?;
 
         let existing_session = self.active_sessions_v2.get(&session_key).copied();
         if let Some((active_epoch, _, _, _)) = existing_session {
@@ -1350,10 +1390,13 @@ impl ReplayProtection {
         self.pending_challenges_v2.remove(&session_key);
         self.reclaim_expired(current_time);
 
-        if let Some((old_epoch, old_sid, _, _)) = existing_session {
+        let mut effective_ts = current_time;
+        if let Some((old_epoch, old_sid, old_exp, _)) = existing_session {
+            effective_ts = effective_ts.max(self.max_timestamp_from_expiry(old_exp));
             let old_key =
                 ReplayRecordKeyV2::new(swarm_instance_id, run_id, sender_peer, old_epoch, old_sid);
             if let Some(old_state) = self.records_v2.remove(&old_key) {
+                effective_ts = effective_ts.max(old_state.max_timestamp_seen);
                 self.expiry_index_v2
                     .remove(&(old_state.expires_at, old_key));
             }
@@ -1372,9 +1415,10 @@ impl ReplayProtection {
             challenge.requested_epoch,
             session_id,
         );
-        let state = PeerReplayState::new(
+        let state = PeerReplayState::new_with_floor(
             challenge.initial_sequence,
-            current_time,
+            challenge.initial_sequence,
+            effective_ts,
             self.max_clock_skew_secs,
         );
         let expires_at = state.expires_at;
@@ -1419,6 +1463,7 @@ impl Default for ReplayProtection {
 #[cfg(feature = "alloc")]
 #[derive(Debug)]
 struct PeerReplayState {
+    min_allowed_sequence: u64,
     last_sequence: u64,
     recent_sequences: BTreeSet<u64>,
     max_timestamp_seen: u32,
@@ -1427,14 +1472,40 @@ struct PeerReplayState {
 
 #[cfg(feature = "alloc")]
 impl PeerReplayState {
+    #[cfg(test)]
     fn new(initial_seq: u64, timestamp: u32, max_clock_skew_secs: u32) -> Self {
+        Self::new_with_floor(initial_seq, 0, timestamp, max_clock_skew_secs)
+    }
+
+    fn new_with_floor(
+        initial_seq: u64,
+        min_allowed_sequence: u64,
+        timestamp: u32,
+        max_clock_skew_secs: u32,
+    ) -> Self {
         let mut recent_sequences = BTreeSet::new();
         recent_sequences.insert(initial_seq);
         Self {
+            min_allowed_sequence,
             last_sequence: initial_seq,
             recent_sequences,
             max_timestamp_seen: timestamp,
             expires_at: (timestamp as u64).saturating_add(max_clock_skew_secs as u64),
+        }
+    }
+
+    /// Inclusive lower bound of the active replay tracking window `[min_window, last_sequence]`.
+    ///
+    /// Both admission and pruning evaluate this single helper so no accepted sequence can ever
+    /// be evicted while still admissible (including `seq == 0`, `tolerance_window == 0`,
+    /// `initial_sequence > 0`, and `last_sequence == u64::MAX`).
+    fn min_window_sequence(&self, tolerance_window: usize) -> u64 {
+        let window_span = (tolerance_window as u64).saturating_sub(1);
+        let sliding_min = self.last_sequence.saturating_sub(window_span);
+        if sliding_min > self.min_allowed_sequence {
+            sliding_min
+        } else {
+            self.min_allowed_sequence
         }
     }
 
@@ -1448,8 +1519,8 @@ impl PeerReplayState {
             return Err(ReplayError::Replay { peer, seq });
         }
 
-        let max_acceptable_oldness = seq.saturating_add(tolerance_window as u64);
-        if max_acceptable_oldness <= self.last_sequence {
+        let min_window = self.min_window_sequence(tolerance_window);
+        if seq < min_window {
             return Err(ReplayError::TooOld {
                 peer,
                 seq,
@@ -1473,12 +1544,13 @@ impl PeerReplayState {
             self.last_sequence = seq;
         }
 
-        self.prune_old_sequences(self.last_sequence.saturating_sub(tolerance_window as u64));
+        let min_window = self.min_window_sequence(tolerance_window);
+        self.prune_old_sequences(min_window);
         Ok(())
     }
 
-    fn prune_old_sequences(&mut self, threshold: u64) {
-        self.recent_sequences.retain(|&s| s > threshold);
+    fn prune_old_sequences(&mut self, min_window: u64) {
+        self.recent_sequences.retain(|&s| s >= min_window);
     }
 }
 

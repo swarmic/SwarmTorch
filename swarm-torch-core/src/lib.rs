@@ -32,6 +32,7 @@ pub mod crypto;
 #[cfg(feature = "alloc")]
 pub mod dataops;
 pub mod dp;
+pub mod dp_enclosure;
 #[cfg(feature = "alloc")]
 pub mod execution;
 pub mod identity;

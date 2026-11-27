@@ -17,6 +17,8 @@
 #[cfg(feature = "alloc")]
 use alloc::collections::BTreeSet;
 #[cfg(feature = "alloc")]
+use alloc::string::{String, ToString};
+#[cfg(feature = "alloc")]
 use alloc::vec;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -24,9 +26,23 @@ use alloc::vec::Vec;
 use crate::crypto::{
     sha256_slices, CryptoError, PrivacyAccountantHook, RdpBudgetDescriptorV1, Sha256CounterDrbgV1,
 };
+pub use crate::dp_enclosure::{
+    add_rdp_upper_v2, compose_rdp_schedules_upper_v2, compute_round_rdp_schedule_enclosure_v2,
+    compute_sgm_rdp_integer_order_enclosure_v2, convert_rdp_to_approx_dp_enclosure_v2,
+    exact_binomial_u64, full_gaussian_rdp_upper_v2, validate_dp_numerical_contract_version_v2,
+    DpApproxConversionV2, DpBoundMethodV2, DpOrderUpperBoundV2, DpRoundScheduleEnclosureV2,
+    BALLE_C_ALPHA_UPPER_V2, DP_MAX_CHARGED_ATTEMPTS_V2, DP_MAX_INTEGER_RENYI_ORDER_V2,
+    DP_MAX_SIGMA_EFF_V2, DP_MAX_SUBSAMPLING_Q_V2, DP_MAX_TARGET_DELTA_V2,
+    DP_MIN_INTEGER_RENYI_ORDER_V2, DP_MIN_SIGMA_EFF_V2, DP_MIN_SUBSAMPLING_Q_V2,
+    DP_MIN_TARGET_DELTA_V2, DP_NUMERICAL_CONTRACT_VERSION_V2,
+};
+#[cfg(feature = "alloc")]
+pub use crate::dp_enclosure::{
+    decode_f32_canonical_le_hex, decode_f64_canonical_le_hex, encode_f32_canonical_le_hex,
+    encode_f64_canonical_le_hex, format_outward_decimal_upper_v2,
+};
 #[cfg(feature = "alloc")]
 use crate::num::sqrt_f64_soft;
-use crate::num::{abs_f64, ln_f64_soft, log_sum_exp_pair_f64};
 #[cfg(feature = "alloc")]
 use crate::traits::{GradientUpdate, PeerId};
 
@@ -96,8 +112,9 @@ pub enum DpConversionFormulaV1 {
     /// Standard Mironov (2017) Proposition 3 bound:
     /// $\varepsilon(\delta) = \min_{\alpha} \left(\rho(\alpha) + \frac{\ln(1/\delta)}{\alpha - 1}\right)$.
     Mironov2017,
-    /// Tight Balle et al. (AISTATS 2020) Theorem 21 bound:
-    /// $\varepsilon(\delta) = \min_{\alpha} \max\left(0, \rho(\alpha) + \frac{\ln(1/\delta) + (\alpha - 1)\ln(1 - 1/\alpha) - \ln(\alpha)}{\alpha - 1}\right)$.
+    /// Improved closed-form Balle et al. (AISTATS 2020 Theorem 20 / `arXiv:1905.09982` Theorem 21)
+    /// conversion (tighter than Mironov 2017, though not generally optimal across all mechanisms):
+    /// $\varepsilon(\delta) = \min_{\alpha} \max\left(0, \rho(\alpha) + \frac{\ln(1/\delta)}{\alpha - 1} + \ln\left(\frac{\alpha - 1}{\alpha}\right) - \frac{\ln(\alpha)}{\alpha - 1}\right)$.
     Balle2020Tight,
 }
 
@@ -153,15 +170,17 @@ impl DpMechanismProfileV1 {
         )
     }
 
-    /// Validate all privacy mechanism parameters.
+    /// Validate all privacy mechanism parameters against the frozen Wave 17B-1 domain.
     pub fn validate(&self) -> Result<(), CryptoError> {
+        let sigma_eff = self.effective_noise_multiplier();
         if !self.clipping_radius_tau.is_finite()
             || self.clipping_radius_tau <= 0.0
             || !self.noise_multiplier.is_finite()
             || self.noise_multiplier <= 0.0
+            || !sigma_eff.is_finite()
+            || !(DP_MIN_SIGMA_EFF_V2..=DP_MAX_SIGMA_EFF_V2).contains(&sigma_eff)
             || !self.target_delta.is_finite()
-            || self.target_delta <= 0.0
-            || self.target_delta >= 1.0
+            || !(DP_MIN_TARGET_DELTA_V2..=DP_MAX_TARGET_DELTA_V2).contains(&self.target_delta)
             || !self.max_epsilon.is_finite()
             || self.max_epsilon <= 0.0
         {
@@ -170,10 +189,12 @@ impl DpMechanismProfileV1 {
         Ok(())
     }
 
-    /// Effective noise-to-sensitivity ratio $\sigma_{\text{eff}} = \sigma_{\text{std}} / \Delta_2$.
+    /// Effective noise-to-sensitivity scale parameter $\sigma_{\text{eff}} = s / \Delta_2$.
     ///
     /// Under `AddRemoveOne`, $\Delta_2 = \tau$ so $\sigma_{\text{eff}} = \sigma$.
     /// Under `ReplaceOne`, $\Delta_2 = 2\tau$ so $\sigma_{\text{eff}} = \sigma / 2$.
+    /// For discrete Gaussian $\mathcal{N}_{\mathbb{Z}}(0, s^2)$, $s$ is a scale parameter whose
+    /// actual standard deviation is strictly smaller than $s$.
     #[inline]
     pub fn effective_noise_multiplier(&self) -> f64 {
         match self.adjacency {
@@ -186,7 +207,7 @@ impl DpMechanismProfileV1 {
 /// Returns `true` iff `(adjacency, subsampling_rate_q)` is backed by a proven closed-form
 /// discrete-Gaussian RDP bound under [`PrivacyAccountingClassificationV1::VerifiedMechanismProtected`]:
 ///
-/// - [`DpAdjacencyV1::AddRemoveOne`] with any $q \in (0, 1]$ (`Canonne, Kamath, & Steinke 2020`,
+/// - [`DpAdjacencyV1::AddRemoveOne`] with any $q \in [2^{-76}, 1]$ (`Canonne, Kamath, & Steinke 2020`,
 ///   `arXiv:2004.00010` Prop. 5 / JPC Prop. 2.4 + tensorization + `Mironov, Talwar, & Zhang 2019`
 ///   §3.3 binomial expansion & Theorem 5 via discrete lattice involution $\nu(y) = \Delta - y$),
 /// - [`DpAdjacencyV1::ReplaceOne`] strictly under full participation $q = 1.0$ (`Canonne et al. 2020`
@@ -199,7 +220,9 @@ pub fn verified_dp_adjacency_subsampling_supported_v1(
     adjacency: DpAdjacencyV1,
     subsampling_rate_q: f64,
 ) -> bool {
-    if !subsampling_rate_q.is_finite() || subsampling_rate_q <= 0.0 || subsampling_rate_q > 1.0 {
+    if !subsampling_rate_q.is_finite()
+        || !(DP_MIN_SUBSAMPLING_Q_V2..=DP_MAX_SUBSAMPLING_Q_V2).contains(&subsampling_rate_q)
+    {
         return false;
     }
     match adjacency {
@@ -208,186 +231,94 @@ pub fn verified_dp_adjacency_subsampling_supported_v1(
     }
 }
 
-/// Computes $\ln \binom{k}{j}$ for integer $0 \le j \le k \le 64$ using exact integer arithmetic
-/// before taking [`ln_f64_soft`].
-#[inline]
-fn ln_binomial_u32(k: u32, j: u32) -> f64 {
-    if j == 0 || j == k {
-        return 0.0;
-    }
-    let j_sym = if j > k - j { k - j } else { j };
-    let mut ln_acc = 0.0f64;
-    for i in 1..=j_sym {
-        let num = (k - j_sym + i) as f64;
-        let den = i as f64;
-        ln_acc += ln_f64_soft(num) - ln_f64_soft(den);
-    }
-    ln_acc
-}
-
-/// Computes the exact integer-order Rényi divergence $\rho_{\text{SGM}}(k, q, \sigma_{\text{eff}})$
-/// for $k \in \{2, \dots, 64\}$ under Poisson subsampling (`Mironov et al. 2019` §3):
+/// Computes a certified outward-enclosure upper bound on the integer-order Rényi divergence
+/// $\rho_{\text{SGM}}(k, q, \sigma_{\text{eff}})$ for $k \in \{2, \dots, 64\}$ under Poisson
+/// subsampling (`Mironov et al. 2019` §3.3, `Wave 17B-1` Amendment C).
 ///
-/// $$\rho_{\text{SGM}}(k, q, \sigma) = \frac{1}{k - 1} \ln \left( \sum_{j=0}^{k} \binom{k}{j} (1 - q)^{k - j} q^j \exp\left(\frac{j(j - 1)}{2\sigma^2}\right) \right)$$
+/// Executes the identical `no_std` outward-enclosure kernel in [`crate::dp_enclosure`] across both
+/// `std` and `no_std` builds, guaranteeing $\text{math RDP} \le \text{returned upper} < \infty$.
 pub fn compute_sgm_rdp_integer_order(k: u32, q: f64, sigma_eff: f64) -> Result<f64, CryptoError> {
-    if k < 2
-        || !q.is_finite()
-        || !(0.0..=1.0).contains(&q)
-        || !sigma_eff.is_finite()
-        || sigma_eff <= 0.0
-    {
-        return Err(CryptoError::InvalidPrivacyParameter);
-    }
-    if q == 0.0 {
-        return Ok(0.0);
-    }
-    let full_gaussian = (k as f64) / (2.0 * sigma_eff * sigma_eff);
-    if q == 1.0 {
-        return Ok(full_gaussian);
-    }
-
-    let ln_q = ln_f64_soft(q);
-    let ln_one_minus_q = ln_f64_soft(1.0 - q);
-    let inv_two_sigma_sq = 1.0 / (2.0 * sigma_eff * sigma_eff);
-
-    let mut log_moment = f64::NEG_INFINITY;
-    for j in 0..=k {
-        let ln_comb = ln_binomial_u32(k, j);
-        let term = ln_comb
-            + ((k - j) as f64) * ln_one_minus_q
-            + (j as f64) * ln_q
-            + ((j as f64) * ((j as f64) - 1.0)) * inv_two_sigma_sq;
-        log_moment = log_sum_exp_pair_f64(log_moment, term);
-    }
-
-    let rdp = log_moment / ((k - 1) as f64);
-    if !rdp.is_finite() {
-        return Ok(full_gaussian);
-    }
-    // Enforce non-negativity and subsampling monotonicity (rdp <= full_gaussian).
-    Ok(rdp.clamp(0.0, full_gaussian))
+    compute_sgm_rdp_integer_order_enclosure_v2(k, q, sigma_eff).map(|b| b.upper)
 }
 
-/// Computes the 16-order Rényi divergence increment $\Delta\rho(\alpha)$ across [`RDP_ALPHA_GRID_V1`]
-/// for a single round with cohort subsampling rate $q \in (0, 1]$ and effective noise multiplier $\sigma_{\text{eff}} > 0$.
+/// Computes the certified outward-enclosure 16-order Rényi divergence increment
+/// $\Delta\rho^U(\alpha)$ across [`RDP_ALPHA_GRID_V1`] for a single round with cohort subsampling
+/// rate $q \in [2^{-76}, 1]$ and effective noise scale $\sigma_{\text{eff}} \in [2^{-17}, 2^{24}]$.
+///
+/// Fractional orders $\{1.25, 1.5, 1.75\}$ use monotonicity $\rho(\alpha) \le \rho(2)$, and
+/// $\alpha = 2.5$ uses **convexity** of the cumulant generating function
+/// $K(\alpha) = (\alpha - 1)\rho(\alpha)$ ($\rho(2.5) \le (\rho(2) + 2\rho(3))/3$), all computed
+/// with outward-rounded arithmetic.
 pub fn compute_round_rdp_schedule_v1(
     q: f64,
     sigma_eff: f64,
 ) -> Result<[f64; RDP_GRID_LEN], CryptoError> {
-    if !q.is_finite() || q <= 0.0 || q > 1.0 || !sigma_eff.is_finite() || sigma_eff <= 0.0 {
-        return Err(CryptoError::InvalidPrivacyParameter);
-    }
-
-    let mut out = [0.0f64; RDP_GRID_LEN];
-    if q == 1.0 {
-        let denom = 2.0 * sigma_eff * sigma_eff;
-        for (i, &alpha) in RDP_ALPHA_GRID_V1.iter().enumerate() {
-            out[i] = alpha / denom;
-        }
-        return Ok(out);
-    }
-
-    // First compute exact integer orders in the grid:
-    // indices: 3->2.0, 5->3.0, 6->4.0, 7->5.0, 8->6.0, 9->8.0, 10->12.0, 11->16.0, 12->24.0, 13->32.0, 14->48.0, 15->64.0
-    let integer_slots: [(usize, u32); 12] = [
-        (3, 2),
-        (5, 3),
-        (6, 4),
-        (7, 5),
-        (8, 6),
-        (9, 8),
-        (10, 12),
-        (11, 16),
-        (12, 24),
-        (13, 32),
-        (14, 48),
-        (15, 64),
-    ];
-    for &(slot, k) in &integer_slots {
-        out[slot] = compute_sgm_rdp_integer_order(k, q, sigma_eff)?;
-    }
-
-    // Fractional orders via log-convexity of the cumulant generating function K(alpha) = (alpha - 1) * rho(alpha):
-    // - For alpha in {1.25, 1.5, 1.75} in (1, 2): monotonicity of rho(alpha) implies rho(alpha) <= min(rho(2), alpha / (2*sigma^2)).
-    let rho_2 = out[3];
-    let rho_3 = out[5];
-    let inv_two_sigma_sq = 1.0 / (2.0 * sigma_eff * sigma_eff);
-    for slot in 0..3 {
-        let alpha = RDP_ALPHA_GRID_V1[slot];
-        let full_gauss = alpha * inv_two_sigma_sq;
-        out[slot] = if rho_2 < full_gauss {
-            rho_2
-        } else {
-            full_gauss
-        };
-    }
-
-    // - For alpha = 2.5 in (2, 3): K(2.5) <= 0.5 * K(2) + 0.5 * K(3) => 1.5 * rho(2.5) <= 0.5 * rho(2) + 1.0 * rho(3)
-    //   => rho(2.5) <= (rho(2) + 2 * rho(3)) / 3.
-    let interp_2_5 = (rho_2 + 2.0 * rho_3) / 3.0;
-    let full_2_5 = 2.5 * inv_two_sigma_sq;
-    out[4] = if interp_2_5 < full_2_5 {
-        interp_2_5
-    } else {
-        full_2_5
-    };
-
-    Ok(out)
+    compute_round_rdp_schedule_enclosure_v2(q, sigma_eff).map(|s| s.orders)
 }
 
-/// Converts a 16-order Rényi divergence schedule `rdp_orders` into the tightest $(\varepsilon(\delta), \alpha^*)$ pair
-/// under `formula` (`ADR-0023` §4.2).
+/// Converts a 16-order Rényi divergence schedule `rdp_orders` into the tightest outward-enclosure
+/// $(\varepsilon^U(\delta), \alpha^*)$ pair under `formula` (`ADR-0023` §4.2, `Wave 17B-1`).
 pub fn convert_rdp_to_approx_dp_v1(
     rdp_orders: &[f64; RDP_GRID_LEN],
     target_delta: f64,
     formula: DpConversionFormulaV1,
 ) -> Result<(f64, f64), CryptoError> {
-    if !target_delta.is_finite() || target_delta <= 0.0 || target_delta >= 1.0 {
-        return Err(CryptoError::InvalidPrivacyParameter);
-    }
-    let ln_inv_delta = -ln_f64_soft(target_delta);
-
-    let mut best_eps = f64::INFINITY;
-    let mut best_alpha = RDP_ALPHA_GRID_V1[0];
-
-    for (i, &alpha) in RDP_ALPHA_GRID_V1.iter().enumerate() {
-        let rho = rdp_orders[i];
-        if !rho.is_finite() || rho < 0.0 {
-            return Err(CryptoError::InvalidPrivacyParameter);
-        }
-        let eps_candidate = match formula {
-            DpConversionFormulaV1::Mironov2017 => rho + ln_inv_delta / (alpha - 1.0),
-            DpConversionFormulaV1::Balle2020Tight => {
-                let term = (ln_inv_delta + (alpha - 1.0) * ln_f64_soft(1.0 - 1.0 / alpha)
-                    - ln_f64_soft(alpha))
-                    / (alpha - 1.0);
-                let raw = rho + term;
-                if raw > 0.0 {
-                    raw
-                } else {
-                    0.0
-                }
-            }
-        };
-        if eps_candidate < best_eps {
-            best_eps = eps_candidate;
-            best_alpha = alpha;
-        }
-    }
-
-    if !best_eps.is_finite() {
-        return Err(CryptoError::InvalidPrivacyParameter);
-    }
-    Ok((best_eps, best_alpha))
+    convert_rdp_to_approx_dp_enclosure_v2(rdp_orders, target_delta, formula)
+        .map(|c| (c.epsilon_upper, c.optimal_alpha))
 }
 
-/// Stateful Rényi Differential Privacy accountant (`ADR-0023` §4.2, `W12-03`).
+/// Unvalidated bit-exact persistence DTO for [`RdpAccountantV1`] (`MED-DP-03`, `Wave 17B-1`).
+///
+/// Uses canonical little-endian IEEE-754 hex bit encodings for all floating-point fields so JSON
+/// roundtrips never lose a single ULP (even without `serde_json/float_roundtrip`). Live
+/// [`RdpAccountantV1`] deliberately does NOT derive `Deserialize`; deserialized snapshots MUST
+/// pass through [`RdpAccountantV1::try_from_dto`] to validate the numerical contract version,
+/// mechanism profile, finiteness, `(committed_rounds == 0) == all_zero`, conversion agreement,
+/// and budget ceiling.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RdpAccountantDtoV1 {
+    /// Numerical contract version identifier (`DP_NUMERICAL_CONTRACT_VERSION_V2`).
+    pub numerical_contract_version: String,
+    /// Unit of privacy (`ClientLevel` or `ExampleLevel`).
+    pub unit: DpUnitV1,
+    /// Adjacency relation (`AddRemoveOne` or `ReplaceOne`).
+    pub adjacency: DpAdjacencyV1,
+    /// Conversion formula (`Mironov2017` or `Balle2020Tight`).
+    pub conversion_formula: DpConversionFormulaV1,
+    /// Accounting classification.
+    pub classification: PrivacyAccountingClassificationV1,
+    /// Exact little-endian IEEE-754 hex bits for `clipping_radius_tau: f32`.
+    pub clipping_radius_tau_hex: String,
+    /// Exact little-endian IEEE-754 hex bits for `noise_multiplier: f32`.
+    pub noise_multiplier_hex: String,
+    /// Exact little-endian IEEE-754 hex bits for `target_delta: f64`.
+    pub target_delta_hex: String,
+    /// Exact little-endian IEEE-754 hex bits for `max_epsilon: f64`.
+    pub max_epsilon_hex: String,
+    /// Exact little-endian IEEE-754 hex bits for each of the 16 cumulative RDP orders.
+    pub cumulative_rdp_orders_hex: Vec<String>,
+    /// Monotonic count of charged attempts (committed rounds + crash-abandoned attempts).
+    pub committed_rounds: u64,
+    /// Deterministic grid index in `0..RDP_GRID_LEN` achieving `last_converted_epsilon`.
+    pub last_optimal_order_index: usize,
+    /// Exact little-endian IEEE-754 hex bits for `last_optimal_alpha: f64`.
+    pub last_optimal_alpha_hex: String,
+    /// Exact little-endian IEEE-754 hex bits for `last_converted_epsilon: f64`.
+    pub last_converted_epsilon_hex: String,
+}
+
+/// Stateful Rényi Differential Privacy accountant (`ADR-0023` §4.2, `W12-03`, `Wave 17B-1`).
+///
+/// Intentionally does NOT implement `serde::Deserialize` directly (`MED-DP-03`); construct via
+/// [`Self::new`], [`Self::new_verified_mechanism`], [`Self::restore_from_orders`],
+/// [`Self::restore_verified_mechanism_from_orders`], or [`Self::try_from_dto`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "alloc", derive(serde::Serialize, serde::Deserialize))]
 pub struct RdpAccountantV1 {
     profile: DpMechanismProfileV1,
     cumulative_rdp_orders: [f64; RDP_GRID_LEN],
     committed_rounds: u64,
+    last_optimal_order_index: usize,
     last_optimal_alpha: f64,
     last_converted_epsilon: f64,
 }
@@ -409,6 +340,7 @@ impl RdpAccountantV1 {
             profile,
             cumulative_rdp_orders: [0.0; RDP_GRID_LEN],
             committed_rounds: 0,
+            last_optimal_order_index: 0,
             last_optimal_alpha: RDP_ALPHA_GRID_V1[0],
             last_converted_epsilon: 0.0,
         })
@@ -418,8 +350,8 @@ impl RdpAccountantV1 {
     ///
     /// Requires `profile.classification == PrivacyAccountingClassificationV1::VerifiedMechanismProtected`
     /// and `profile.unit == DpUnitV1::ClientLevel`. Subsequent rounds can ONLY be recorded via
-    /// [`Self::record_verified_mechanism_round`] with a sealed [`VerifiedDpMechanismRoundV1`] proof;
-    /// calling [`PrivacyAccountantHook::record_clipped_round`] fails closed.
+    /// [`Self::record_verified_mechanism_round`] (or [`Self::record_abandoned_attempt_spend_v2`]
+    /// for crash-abandoned debits); calling [`PrivacyAccountantHook::record_clipped_round`] fails closed.
     pub fn new_verified_mechanism(profile: DpMechanismProfileV1) -> Result<Self, CryptoError> {
         profile.validate()?;
         if profile.classification != PrivacyAccountingClassificationV1::VerifiedMechanismProtected
@@ -432,15 +364,86 @@ impl RdpAccountantV1 {
             profile,
             cumulative_rdp_orders: [0.0; RDP_GRID_LEN],
             committed_rounds: 0,
+            last_optimal_order_index: 0,
             last_optimal_alpha: RDP_ALPHA_GRID_V1[0],
             last_converted_epsilon: 0.0,
         })
     }
 
+    /// Export a bit-exact serializable persistence snapshot [`RdpAccountantDtoV1`] (`MED-DP-03`).
+    #[cfg(feature = "alloc")]
+    pub fn to_dto(&self) -> Result<RdpAccountantDtoV1, CryptoError> {
+        let mut cumulative_rdp_orders_hex = Vec::with_capacity(RDP_GRID_LEN);
+        for &rho in &self.cumulative_rdp_orders {
+            cumulative_rdp_orders_hex.push(encode_f64_canonical_le_hex(rho)?);
+        }
+        Ok(RdpAccountantDtoV1 {
+            numerical_contract_version: DP_NUMERICAL_CONTRACT_VERSION_V2.to_string(),
+            unit: self.profile.unit,
+            adjacency: self.profile.adjacency,
+            conversion_formula: self.profile.conversion_formula,
+            classification: self.profile.classification,
+            clipping_radius_tau_hex: encode_f32_canonical_le_hex(self.profile.clipping_radius_tau)?,
+            noise_multiplier_hex: encode_f32_canonical_le_hex(self.profile.noise_multiplier)?,
+            target_delta_hex: encode_f64_canonical_le_hex(self.profile.target_delta)?,
+            max_epsilon_hex: encode_f64_canonical_le_hex(self.profile.max_epsilon)?,
+            cumulative_rdp_orders_hex,
+            committed_rounds: self.committed_rounds,
+            last_optimal_order_index: self.last_optimal_order_index,
+            last_optimal_alpha_hex: encode_f64_canonical_le_hex(self.last_optimal_alpha)?,
+            last_converted_epsilon_hex: encode_f64_canonical_le_hex(self.last_converted_epsilon)?,
+        })
+    }
+
+    /// Validate and construct a live [`RdpAccountantV1`] from a deserialized [`RdpAccountantDtoV1`]
+    /// (`MED-DP-03`, Amendment C Case 12).
+    #[cfg(feature = "alloc")]
+    pub fn try_from_dto(dto: RdpAccountantDtoV1) -> Result<Self, CryptoError> {
+        validate_dp_numerical_contract_version_v2(&dto.numerical_contract_version)?;
+        if dto.cumulative_rdp_orders_hex.len() != RDP_GRID_LEN {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        let profile = DpMechanismProfileV1 {
+            unit: dto.unit,
+            adjacency: dto.adjacency,
+            clipping_radius_tau: decode_f32_canonical_le_hex(&dto.clipping_radius_tau_hex)?,
+            noise_multiplier: decode_f32_canonical_le_hex(&dto.noise_multiplier_hex)?,
+            target_delta: decode_f64_canonical_le_hex(&dto.target_delta_hex)?,
+            max_epsilon: decode_f64_canonical_le_hex(&dto.max_epsilon_hex)?,
+            conversion_formula: dto.conversion_formula,
+            classification: dto.classification,
+        };
+        let mut cumulative_rdp_orders = [0.0f64; RDP_GRID_LEN];
+        for (slot, hex) in dto.cumulative_rdp_orders_hex.iter().enumerate() {
+            cumulative_rdp_orders[slot] = decode_f64_canonical_le_hex(hex)?;
+        }
+        let dto_opt_alpha = decode_f64_canonical_le_hex(&dto.last_optimal_alpha_hex)?;
+        let dto_eps = decode_f64_canonical_le_hex(&dto.last_converted_epsilon_hex)?;
+        let restored = match profile.classification {
+            PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly => {
+                Self::restore_from_orders(profile, cumulative_rdp_orders, dto.committed_rounds)?
+            }
+            PrivacyAccountingClassificationV1::VerifiedMechanismProtected => {
+                Self::restore_verified_mechanism_from_orders(
+                    profile,
+                    cumulative_rdp_orders,
+                    dto.committed_rounds,
+                )?
+            }
+        };
+        if dto.last_optimal_order_index != restored.last_optimal_order_index
+            || dto_opt_alpha.to_bits() != restored.last_optimal_alpha.to_bits()
+            || dto_eps.to_bits() != restored.last_converted_epsilon.to_bits()
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        Ok(restored)
+    }
+
     /// Reconstruct a certified [`RdpAccountantV1`] from persisted durable ledger state (`dp/ledger.ndjson`).
     ///
     /// Requires `VerifiedMechanismProtected` + `ClientLevel`, finite/non-negative cumulative RDP
-    /// orders, consistent `(committed_rounds == 0) == all_zero`, and converted $\varepsilon \le \varepsilon_{\max}$.
+    /// orders, consistent `(committed_rounds == 0) == all_zero`, and converted $\varepsilon^U \le \varepsilon_{\max}$.
     pub fn restore_verified_mechanism_from_orders(
         profile: DpMechanismProfileV1,
         cumulative_rdp_orders: [f64; RDP_GRID_LEN],
@@ -461,8 +464,11 @@ impl RdpAccountantV1 {
         cumulative_rdp_orders: [f64; RDP_GRID_LEN],
         committed_rounds: u64,
     ) -> Result<Self, CryptoError> {
+        if committed_rounds > DP_MAX_CHARGED_ATTEMPTS_V2 {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
         for &rho in &cumulative_rdp_orders {
-            if !rho.is_finite() || rho < 0.0 {
+            if !rho.is_finite() || rho.is_sign_negative() {
                 return Err(CryptoError::InvalidPrivacyParameter);
             }
         }
@@ -470,23 +476,28 @@ impl RdpAccountantV1 {
         if (committed_rounds == 0) != all_zero {
             return Err(CryptoError::InvalidPrivacyParameter);
         }
-        let (converted_eps, opt_alpha) = if committed_rounds == 0 && all_zero {
-            (0.0, RDP_ALPHA_GRID_V1[0])
+        let (converted_eps, opt_alpha, opt_idx) = if committed_rounds == 0 && all_zero {
+            (0.0, RDP_ALPHA_GRID_V1[0], 0usize)
         } else {
-            let (eps, alpha) = convert_rdp_to_approx_dp_v1(
+            let conv = convert_rdp_to_approx_dp_enclosure_v2(
                 &cumulative_rdp_orders,
                 profile.target_delta,
                 profile.conversion_formula,
             )?;
-            if eps > profile.max_epsilon {
+            if conv.epsilon_upper > profile.max_epsilon {
                 return Err(CryptoError::PrivacyBudgetExhausted);
             }
-            (eps, alpha)
+            (
+                conv.epsilon_upper,
+                conv.optimal_alpha,
+                conv.optimal_order_index,
+            )
         };
         Ok(Self {
             profile,
             cumulative_rdp_orders,
             committed_rounds,
+            last_optimal_order_index: opt_idx,
             last_optimal_alpha: opt_alpha,
             last_converted_epsilon: converted_eps,
         })
@@ -495,7 +506,7 @@ impl RdpAccountantV1 {
     /// Reconstruct an [`RdpAccountantV1`] from persisted durable ledger state (`dp/ledger.ndjson`).
     ///
     /// Verifies that `profile` and every persisted `cumulative_rdp_orders[i]` are finite and $\ge 0$,
-    /// recomputes $(\varepsilon(\delta), \alpha^*)$, and fails closed with [`CryptoError::PrivacyBudgetExhausted`]
+    /// recomputes $(\varepsilon^U(\delta), \alpha^*)$, and fails closed with [`CryptoError::PrivacyBudgetExhausted`]
     /// if the replayed cumulative spend already exceeds `profile.max_epsilon`, or [`CryptoError::InvalidPrivacyParameter`]
     /// if `profile.classification` claims [`PrivacyAccountingClassificationV1::VerifiedMechanismProtected`].
     pub fn restore_from_orders(
@@ -527,17 +538,23 @@ impl RdpAccountantV1 {
         )
     }
 
-    /// Return the cumulative Rényi divergence array $\sum_t \rho_t(\alpha)$ across [`RDP_ALPHA_GRID_V1`].
+    /// Return the cumulative Rényi divergence array $\sum_t \rho_t^U(\alpha)$ across [`RDP_ALPHA_GRID_V1`].
     pub const fn cumulative_rdp_orders(&self) -> &[f64; RDP_GRID_LEN] {
         &self.cumulative_rdp_orders
     }
 
-    /// Return the number of rounds debited from the accountant.
+    /// Return the number of charged attempts (committed rounds plus crash-abandoned attempts).
     pub const fn committed_rounds(&self) -> u64 {
         self.committed_rounds
     }
 
-    /// Return the current converted $(\varepsilon(\delta), \delta)$ privacy expenditure and optimal order $\alpha^*$.
+    /// Return the deterministic optimal grid index in `0..RDP_GRID_LEN`.
+    pub const fn optimal_order_index(&self) -> usize {
+        self.last_optimal_order_index
+    }
+
+    /// Return the current converted outward-enclosure $(\varepsilon^U(\delta), \delta)$ expenditure
+    /// and optimal order $\alpha^*$.
     pub const fn current_approx_dp(&self) -> (f64, f64, f64) {
         (
             self.last_converted_epsilon,
@@ -546,20 +563,36 @@ impl RdpAccountantV1 {
         )
     }
 
-    /// Preview the privacy budget after one additional round with clipping radius `tau` and
-    /// subsampling rate `subsampling_rate_q` **without** mutating state.
+    /// Preview the privacy budget after one additional charged attempt with clipping radius `tau`
+    /// and subsampling rate `subsampling_rate_q` **without** mutating state.
     ///
     /// Fails closed with:
     /// - [`CryptoError::InvalidPrivacyParameter`] if `tau` is non-finite, $\le 0$, or exceeds
-    ///   `profile.clipping_radius_tau` (which would violate the calibrated noise ratio $\sigma$),
-    ///   or if `subsampling_rate_q` $\notin (0, 1]$.
-    /// - [`CryptoError::PrivacyBudgetExhausted`] if the resulting converted $\varepsilon(\delta)$
-    ///   exceeds `profile.max_epsilon`.
+    ///   `profile.clipping_radius_tau`, or if `subsampling_rate_q` $\notin [2^{-76}, 1]$.
+    /// - [`CryptoError::PrivacyBudgetExhausted`] if `committed_rounds >= DP_MAX_CHARGED_ATTEMPTS_V2`,
+    ///   if outward composition overflows, or if converted $\varepsilon^U(\delta) > \varepsilon_{\max}$.
     pub fn preview_clipped_round(
         &self,
         tau: f32,
         subsampling_rate_q: f64,
     ) -> Result<(RdpBudgetDescriptorV1, [f64; RDP_GRID_LEN], f64), CryptoError> {
+        let (desc, next_orders, conv) =
+            self.preview_clipped_round_with_index(tau, subsampling_rate_q)?;
+        Ok((desc, next_orders, conv.epsilon_upper))
+    }
+
+    fn preview_clipped_round_with_index(
+        &self,
+        tau: f32,
+        subsampling_rate_q: f64,
+    ) -> Result<
+        (
+            RdpBudgetDescriptorV1,
+            [f64; RDP_GRID_LEN],
+            DpApproxConversionV2,
+        ),
+        CryptoError,
+    > {
         if !tau.is_finite() || tau <= 0.0 || tau > self.profile.clipping_radius_tau {
             return Err(CryptoError::InvalidPrivacyParameter);
         }
@@ -572,39 +605,38 @@ impl RdpAccountantV1 {
         {
             return Err(CryptoError::InvalidPrivacyParameter);
         }
-        let sigma_eff = self.profile.effective_noise_multiplier();
-        let step_rdp = compute_round_rdp_schedule_v1(subsampling_rate_q, sigma_eff)?;
-
-        let mut next_orders = [0.0f64; RDP_GRID_LEN];
-        for i in 0..RDP_GRID_LEN {
-            next_orders[i] = self.cumulative_rdp_orders[i] + step_rdp[i];
-            if !next_orders[i].is_finite() {
-                return Err(CryptoError::PrivacyBudgetExhausted);
-            }
+        if self.committed_rounds >= DP_MAX_CHARGED_ATTEMPTS_V2 {
+            return Err(CryptoError::PrivacyBudgetExhausted);
         }
 
-        let (converted_eps, opt_alpha) = convert_rdp_to_approx_dp_v1(
+        let sigma_eff = self.profile.effective_noise_multiplier();
+        let step_sched = compute_round_rdp_schedule_enclosure_v2(subsampling_rate_q, sigma_eff)?;
+        let next_orders =
+            compose_rdp_schedules_upper_v2(&self.cumulative_rdp_orders, &step_sched.orders)
+                .map_err(|e| match e {
+                    CryptoError::PrivacyNumericalEnclosureFailed => {
+                        CryptoError::PrivacyBudgetExhausted
+                    }
+                    other => other,
+                })?;
+
+        let conv = convert_rdp_to_approx_dp_enclosure_v2(
             &next_orders,
             self.profile.target_delta,
             self.profile.conversion_formula,
         )?;
-        if converted_eps > self.profile.max_epsilon {
+        if conv.epsilon_upper > self.profile.max_epsilon {
             return Err(CryptoError::PrivacyBudgetExhausted);
         }
 
-        let opt_idx = RDP_ALPHA_GRID_V1
-            .iter()
-            .position(|&a| abs_f64(a - opt_alpha) < 1e-12)
-            .unwrap_or(0);
-
         let desc = RdpBudgetDescriptorV1 {
-            alpha: opt_alpha,
-            epsilon_alpha: next_orders[opt_idx],
+            alpha: conv.optimal_alpha,
+            epsilon_alpha: next_orders[conv.optimal_order_index],
             target_delta: self.profile.target_delta,
             clipping_radius_tau: self.profile.clipping_radius_tau,
             noise_multiplier: self.profile.noise_multiplier,
         };
-        Ok((desc, next_orders, converted_eps))
+        Ok((desc, next_orders, conv))
     }
 
     /// Preview a certified `DpFedAvgMechanismV1` round without mutating accountant state,
@@ -627,33 +659,66 @@ impl RdpAccountantV1 {
     }
 
     /// Commit a certified `DpFedAvgMechanismV1` round into this accountant using a sealed
-    /// [`VerifiedDpMechanismRoundV1`] proof token (`ST-02`, `Wave 16B`).
+    /// [`VerifiedDpMechanismRoundV1`] proof token (`ST-02`, `Wave 16B`, `Wave 17B-1`).
     pub fn record_verified_mechanism_round(
         &mut self,
         proof: &VerifiedDpMechanismRoundV1,
     ) -> Result<(), CryptoError> {
-        let (desc, next_orders, converted_eps) = self.preview_verified_mechanism_round(proof)?;
+        if self.profile.classification
+            != PrivacyAccountingClassificationV1::VerifiedMechanismProtected
+            || proof.profile != self.profile
+            || !verified_dp_adjacency_subsampling_supported_v1(
+                self.profile.adjacency,
+                proof.subsampling_rate_q,
+            )
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        let (_desc, next_orders, conv) = self.preview_clipped_round_with_index(
+            proof.profile.clipping_radius_tau,
+            proof.subsampling_rate_q,
+        )?;
         let next_rounds = self
             .committed_rounds
             .checked_add(1)
             .ok_or(CryptoError::PrivacyBudgetExhausted)?;
         self.cumulative_rdp_orders = next_orders;
         self.committed_rounds = next_rounds;
-        self.last_optimal_alpha = desc.alpha;
-        self.last_converted_epsilon = converted_eps;
+        self.last_optimal_order_index = conv.optimal_order_index;
+        self.last_optimal_alpha = conv.optimal_alpha;
+        self.last_converted_epsilon = conv.epsilon_upper;
         Ok(())
+    }
+
+    /// Record permanent privacy expenditure for a charged-but-abandoned attempt (Amendment C
+    /// Case 10 / Amendment D `SpentAbandoned`), advancing cumulative RDP orders and counting
+    /// directly toward `DP_MAX_CHARGED_ATTEMPTS_V2`.
+    pub fn record_abandoned_attempt_spend_v2(
+        &mut self,
+        subsampling_rate_q: f64,
+    ) -> Result<DpApproxConversionV2, CryptoError> {
+        let (_desc, next_orders, conv) = self.preview_clipped_round_with_index(
+            self.profile.clipping_radius_tau,
+            subsampling_rate_q,
+        )?;
+        let next_rounds = self
+            .committed_rounds
+            .checked_add(1)
+            .ok_or(CryptoError::PrivacyBudgetExhausted)?;
+        self.cumulative_rdp_orders = next_orders;
+        self.committed_rounds = next_rounds;
+        self.last_optimal_order_index = conv.optimal_order_index;
+        self.last_optimal_alpha = conv.optimal_alpha;
+        self.last_converted_epsilon = conv.epsilon_upper;
+        Ok(conv)
     }
 }
 
 impl PrivacyAccountantHook for RdpAccountantV1 {
     fn current_budget(&self) -> RdpBudgetDescriptorV1 {
-        let opt_idx = RDP_ALPHA_GRID_V1
-            .iter()
-            .position(|&a| abs_f64(a - self.last_optimal_alpha) < 1e-12)
-            .unwrap_or(0);
         RdpBudgetDescriptorV1 {
             alpha: self.last_optimal_alpha,
-            epsilon_alpha: self.cumulative_rdp_orders[opt_idx],
+            epsilon_alpha: self.cumulative_rdp_orders[self.last_optimal_order_index],
             target_delta: self.profile.target_delta,
             clipping_radius_tau: self.profile.clipping_radius_tau,
             noise_multiplier: self.profile.noise_multiplier,
@@ -670,16 +735,17 @@ impl PrivacyAccountantHook for RdpAccountantV1 {
         {
             return Err(CryptoError::InvalidPrivacyParameter);
         }
-        let (desc, next_orders, converted_eps) =
-            self.preview_clipped_round(tau, subsampling_rate_q)?;
+        let (_desc, next_orders, conv) =
+            self.preview_clipped_round_with_index(tau, subsampling_rate_q)?;
         let next_rounds = self
             .committed_rounds
             .checked_add(1)
             .ok_or(CryptoError::PrivacyBudgetExhausted)?;
         self.cumulative_rdp_orders = next_orders;
         self.committed_rounds = next_rounds;
-        self.last_optimal_alpha = desc.alpha;
-        self.last_converted_epsilon = converted_eps;
+        self.last_optimal_order_index = conv.optimal_order_index;
+        self.last_optimal_alpha = conv.optimal_alpha;
+        self.last_converted_epsilon = conv.epsilon_upper;
         Ok(())
     }
 }
@@ -1354,12 +1420,14 @@ impl VerifiedDpMechanismRoundV1 {
         self.discrete_lattice_radius_b
     }
 
-    /// Integer Discrete Gaussian scale $\sigma_{\mathbb{Z}} = \lceil \sigma \cdot B \rceil$.
+    /// Integer Discrete Gaussian scale parameter $s = \sigma_{\mathbb{Z}} = \lceil \sigma \cdot B \rceil$
+    /// (actual discrete standard deviation is strictly smaller than $s$).
     pub const fn discrete_sigma_z(&self) -> u64 {
         self.discrete_sigma_z
     }
 
-    /// Effective post-division per-coordinate noise standard deviation $(\sigma_{\mathbb{Z}} / B) \cdot \tau / (q N)$.
+    /// Effective post-division per-coordinate noise scale parameter $(\sigma_{\mathbb{Z}} / B) \cdot \tau / (q N)$,
+    /// which is a conservative upper bound on the actual discrete Gaussian per-coordinate standard deviation.
     pub const fn per_coordinate_noise_stddev(&self) -> f64 {
         self.per_coordinate_noise_stddev
     }
@@ -1437,9 +1505,11 @@ pub struct DpFedAvgSanitizedOutcomeV1 {
     pub fixed_sensitivity_denominator: f64,
     /// Integer lattice radius $B$.
     pub discrete_lattice_radius_b: u64,
-    /// Integer Discrete Gaussian scale $\sigma_{\mathbb{Z}} = \lceil \sigma \cdot B \rceil$.
+    /// Integer Discrete Gaussian scale parameter $s = \sigma_{\mathbb{Z}} = \lceil \sigma \cdot B \rceil$
+    /// (strictly greater than the actual discrete standard deviation).
     pub discrete_sigma_z: u64,
-    /// Effective post-division per-coordinate noise standard deviation.
+    /// Effective post-division per-coordinate noise scale parameter (conservative upper bound on
+    /// the actual discrete Gaussian per-coordinate standard deviation).
     pub per_coordinate_noise_stddev: f64,
     /// Sealed proof required to advance [`RdpAccountantV1`] and debit `dp/ledger.ndjson`.
     pub proof: VerifiedDpMechanismRoundV1,

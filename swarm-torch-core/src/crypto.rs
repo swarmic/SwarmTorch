@@ -262,8 +262,12 @@ pub enum CryptoError {
     VerificationFailed,
     /// Cumulative differential privacy $(\varepsilon, \delta)$ budget exhausted (`ADR-0023` §4.2).
     PrivacyBudgetExhausted,
-    /// Invalid differential privacy hyperparameter ($\tau \le 0$, $\sigma \le 0$, $q \notin (0, 1]$, or $\delta \notin (0, 1)$).
+    /// Invalid differential privacy hyperparameter ($\tau \le 0$, $\sigma \le 0$, $q \notin [2^{-76}, 1]$, $k \notin [2, 64]$, or $\delta \notin [2^{-100}, 1 - 2^{-53}]$).
     InvalidPrivacyParameter,
+    /// Conservative outward-enclosure DP evaluation failed to produce a finite upper bound (`Wave 17B-1`).
+    PrivacyNumericalEnclosureFailed,
+    /// Unknown or unsupported DP numerical contract version identifier (`Wave 17B-1`).
+    UnsupportedPrivacyContractVersion,
 }
 
 impl core::fmt::Display for CryptoError {
@@ -278,6 +282,15 @@ impl core::fmt::Display for CryptoError {
             }
             Self::InvalidPrivacyParameter => {
                 write!(f, "invalid differential privacy parameter")
+            }
+            Self::PrivacyNumericalEnclosureFailed => {
+                write!(f, "differential privacy numerical enclosure failed")
+            }
+            Self::UnsupportedPrivacyContractVersion => {
+                write!(
+                    f,
+                    "unsupported differential privacy numerical contract version"
+                )
             }
         }
     }

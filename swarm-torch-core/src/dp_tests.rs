@@ -1,4 +1,5 @@
 use super::*;
+use crate::num::abs_f64;
 
 #[test]
 fn exact_gaussian_rdp_and_composition_match_analytical_closed_form() {
@@ -158,13 +159,29 @@ fn restore_from_orders_rejects_inconsistent_round_count_and_handles_round_overfl
     );
 
     let valid_sched = compute_round_rdp_schedule_v1(0.05, 1.5).unwrap();
-    let mut maxed = RdpAccountantV1::restore_from_orders(profile, valid_sched, u64::MAX)
-        .expect("finite schedule with non-zero count restores cleanly");
+    // Above T_max (= DP_MAX_CHARGED_ATTEMPTS_V2) and non-canonical -0.0 must fail closed on restore.
+    assert_eq!(
+        RdpAccountantV1::restore_from_orders(profile, valid_sched, DP_MAX_CHARGED_ATTEMPTS_V2 + 1)
+            .unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    assert_eq!(
+        RdpAccountantV1::restore_from_orders(profile, valid_sched, u64::MAX).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    assert_eq!(
+        RdpAccountantV1::restore_from_orders(profile, [-0.0; RDP_GRID_LEN], 0).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+
+    let mut maxed =
+        RdpAccountantV1::restore_from_orders(profile, valid_sched, DP_MAX_CHARGED_ATTEMPTS_V2)
+            .expect("finite schedule at exact T_max restores cleanly");
     assert_eq!(
         maxed.record_clipped_round(1.0, 0.05).unwrap_err(),
         CryptoError::PrivacyBudgetExhausted
     );
-    assert_eq!(maxed.committed_rounds(), u64::MAX);
+    assert_eq!(maxed.committed_rounds(), DP_MAX_CHARGED_ATTEMPTS_V2);
 }
 
 #[test]
@@ -1164,16 +1181,33 @@ fn dp_fedavg_sealing_redaction_empty_draw_and_fail_closed_matrix() {
         CryptoError::InvalidPrivacyParameter
     );
     let valid_sched = compute_round_rdp_schedule_v1(0.25, 1.5).unwrap();
-    let mut restored_max =
-        RdpAccountantV1::restore_verified_mechanism_from_orders(profile, valid_sched, u64::MAX)
-            .unwrap();
+    assert_eq!(
+        RdpAccountantV1::restore_verified_mechanism_from_orders(
+            profile,
+            valid_sched,
+            DP_MAX_CHARGED_ATTEMPTS_V2 + 1
+        )
+        .unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    assert_eq!(
+        RdpAccountantV1::restore_verified_mechanism_from_orders(profile, [-0.0; RDP_GRID_LEN], 0)
+            .unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    let mut restored_max = RdpAccountantV1::restore_verified_mechanism_from_orders(
+        profile,
+        valid_sched,
+        DP_MAX_CHARGED_ATTEMPTS_V2,
+    )
+    .unwrap();
     assert_eq!(
         restored_max
             .record_verified_mechanism_round(&empty_draw_out.proof)
             .unwrap_err(),
         CryptoError::PrivacyBudgetExhausted
     );
-    assert_eq!(restored_max.committed_rounds(), u64::MAX);
+    assert_eq!(restored_max.committed_rounds(), DP_MAX_CHARGED_ATTEMPTS_V2);
 }
 
 #[cfg(feature = "alloc")]
@@ -1688,9 +1722,9 @@ fn verified_dp_adjacency_subsampling_supported_boundary_matrix_no_std() {
     let one_minus_ulp = f64::from_bits(1.0_f64.to_bits() - 1);
     let one_plus_ulp = f64::from_bits(1.0_f64.to_bits() + 1);
 
-    // AddRemoveOne supports all finite q in (0, 1].
+    // AddRemoveOne supports all finite q in frozen Wave 17B-1 domain [2^-76, 1.0].
     for q in [
-        f64::MIN_POSITIVE,
+        DP_MIN_SUBSAMPLING_Q_V2,
         0.5,
         1.0 - f64::EPSILON,
         one_minus_ulp,
@@ -1707,19 +1741,27 @@ fn verified_dp_adjacency_subsampling_supported_boundary_matrix_no_std() {
         DpAdjacencyV1::ReplaceOne,
         1.0
     ));
-    for q in [f64::MIN_POSITIVE, 0.5, 1.0 - f64::EPSILON, one_minus_ulp] {
+    for q in [
+        DP_MIN_SUBSAMPLING_Q_V2,
+        0.5,
+        1.0 - f64::EPSILON,
+        one_minus_ulp,
+    ] {
         assert!(!verified_dp_adjacency_subsampling_supported_v1(
             DpAdjacencyV1::ReplaceOne,
             q
         ));
     }
 
-    // Both adjacencies fail closed on out-of-range / non-finite q.
+    // Both adjacencies fail closed on out-of-range / below-2^-76 / non-finite q.
+    let below_q_min = crate::dp_enclosure::next_down_f64(DP_MIN_SUBSAMPLING_Q_V2);
     for adj in [DpAdjacencyV1::AddRemoveOne, DpAdjacencyV1::ReplaceOne] {
         for bad_q in [
             0.0,
             -0.0,
             -0.5,
+            f64::MIN_POSITIVE,
+            below_q_min,
             one_plus_ulp,
             1.5,
             f64::NAN,
@@ -1757,4 +1799,553 @@ fn verified_dp_adjacency_subsampling_supported_boundary_matrix_no_std() {
     };
     let exp_acc = RdpAccountantV1::new(exp_replace).unwrap();
     assert!(exp_acc.preview_clipped_round(1.0, 0.5).is_ok());
+}
+
+#[test]
+fn wave17b1_four_512bit_mpfr_least_binary64_upper_fixtures_all_succeed_and_enclose() {
+    // Exact IEEE-754 binary64 least-upper-bound fixtures independently confirmed at >= 512-bit MPFR:
+    // 1. (k=2,  q=5e-9,  sigma=2.0)   -> 0x1.05f79afba7e6dp-57
+    // 2. (k=2,  q=1e-5,  sigma=256.0) -> 0x1.b7ced984c3f74p-50
+    // 3. (k=64, q=0.01,  sigma=1.0)   -> 0x1.b525d052747dbp+4
+    // 4. (k=64, q=2^-30, sigma=1.0)   -> 0x1.5c0436fa97945p+3
+    let fixtures: [(u32, f64, f64, u64, DpBoundMethodV2); 4] = [
+        (
+            2,
+            5e-9,
+            2.0,
+            0x3c60_5f79_afba_7e6d,
+            DpBoundMethodV2::DirectPositiveTermOutward,
+        ),
+        (
+            2,
+            1e-5,
+            256.0,
+            0x3cdb_7ced_984c_3f74,
+            DpBoundMethodV2::DirectPositiveTermOutward,
+        ),
+        (
+            64,
+            0.01,
+            1.0,
+            0x403b_525d_0527_47db,
+            DpBoundMethodV2::ScaledLogDomainOutward,
+        ),
+        (
+            64,
+            f64::from_bits(0x3e10_0000_0000_0000), // exact 2^-30
+            1.0,
+            0x4025_c043_6fa9_7945,
+            DpBoundMethodV2::ScaledLogDomainOutward,
+        ),
+    ];
+
+    for (k, q, sigma, least_upper_bits, expected_method) in fixtures {
+        let least_upper = f64::from_bits(least_upper_bits);
+        let bound = compute_sgm_rdp_integer_order_enclosure_v2(k, q, sigma)
+            .expect("admitted MPFR fixture must succeed via direct or scaled path");
+        assert_eq!(
+            bound.method, expected_method,
+            "fixture ({k}, {q:e}, {sigma}) used unexpected path {:?}",
+            bound.method
+        );
+        assert!(bound.upper.is_finite() && bound.upper > 0.0);
+        assert!(
+            bound.upper >= least_upper,
+            "UNDERBOUND on ({k}, {q:e}, {sigma}): got {:e} (0x{:016x}) < least_upper {:e} (0x{:016x})",
+            bound.upper,
+            bound.upper.to_bits(),
+            least_upper,
+            least_upper_bits
+        );
+        // Tightness sanity check: outward bound stays within 1e-12 relative error of 512-bit truth.
+        let rel_excess = (bound.upper - least_upper) / least_upper;
+        assert!(
+            rel_excess < 1e-12,
+            "excessively loose bound on ({k}, {q:e}, {sigma}): rel_excess={rel_excess:e}"
+        );
+        // Existing public API returns identical bits.
+        assert_eq!(
+            compute_sgm_rdp_integer_order(k, q, sigma)
+                .unwrap()
+                .to_bits(),
+            bound.upper.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave17b1_domain_rejection_before_fast_paths_and_unknown_version_error() {
+    // Amendment C Case 3: k > 64 must be rejected EVEN on q == 1.0 fast path.
+    for bad_k in [0u32, 1, 65, 128, u32::MAX] {
+        for q in [1.0, 0.5, 1e-5] {
+            assert_eq!(
+                compute_sgm_rdp_integer_order(bad_k, q, 1.0).unwrap_err(),
+                CryptoError::InvalidPrivacyParameter
+            );
+            assert_eq!(
+                compute_sgm_rdp_integer_order_enclosure_v2(bad_k, q, 1.0).unwrap_err(),
+                CryptoError::InvalidPrivacyParameter
+            );
+        }
+    }
+
+    // Subsampling domain q in [2^-76, 1.0]: reject 0.0, negative, below 2^-76, > 1.0, NaN, Inf.
+    let below_q_min = crate::dp_enclosure::next_down_f64(DP_MIN_SUBSAMPLING_Q_V2);
+    for bad_q in [
+        0.0,
+        -0.0,
+        -1e-6,
+        below_q_min,
+        1.0001,
+        f64::NAN,
+        f64::INFINITY,
+    ] {
+        assert_eq!(
+            compute_sgm_rdp_integer_order(2, bad_q, 1.0).unwrap_err(),
+            CryptoError::InvalidPrivacyParameter
+        );
+        assert_eq!(
+            compute_round_rdp_schedule_v1(bad_q, 1.0).unwrap_err(),
+            CryptoError::InvalidPrivacyParameter
+        );
+    }
+    // Boundary q == 2^-76 succeeds and stays strictly positive.
+    let at_q_min = compute_sgm_rdp_integer_order_enclosure_v2(2, DP_MIN_SUBSAMPLING_Q_V2, 1.0)
+        .expect("q == 2^-76 is inside frozen domain");
+    assert!(at_q_min.upper.is_finite() && at_q_min.upper > 0.0);
+
+    // Out-of-domain sigma_eff rejected.
+    let below_sigma = crate::dp_enclosure::next_down_f64(DP_MIN_SIGMA_EFF_V2);
+    let above_sigma = crate::dp_enclosure::next_up_f64(DP_MAX_SIGMA_EFF_V2);
+    for bad_sigma in [0.0, -1.0, below_sigma, above_sigma, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            compute_sgm_rdp_integer_order(2, 0.5, bad_sigma).unwrap_err(),
+            CryptoError::InvalidPrivacyParameter
+        );
+    }
+
+    // Target delta domain [2^-100, 1 - 2^-53]: reject out-of-domain values.
+    let sched = compute_round_rdp_schedule_v1(0.1, 2.0).unwrap();
+    let below_delta = crate::dp_enclosure::next_down_f64(DP_MIN_TARGET_DELTA_V2);
+    for bad_delta in [0.0, -1e-5, below_delta, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            convert_rdp_to_approx_dp_enclosure_v2(
+                &sched,
+                bad_delta,
+                DpConversionFormulaV1::Balle2020Tight
+            )
+            .unwrap_err(),
+            CryptoError::InvalidPrivacyParameter
+        );
+    }
+    assert!(convert_rdp_to_approx_dp_enclosure_v2(
+        &sched,
+        DP_MIN_TARGET_DELTA_V2,
+        DpConversionFormulaV1::Balle2020Tight
+    )
+    .is_ok());
+    assert!(convert_rdp_to_approx_dp_enclosure_v2(
+        &sched,
+        DP_MAX_TARGET_DELTA_V2,
+        DpConversionFormulaV1::Balle2020Tight
+    )
+    .is_ok());
+
+    // Reject numerical/invalid orders BEFORE minimizing (even if order 0 has finite tiny candidate).
+    let mut bad_sched = sched;
+    bad_sched[RDP_GRID_LEN - 1] = f64::INFINITY;
+    assert_eq!(
+        convert_rdp_to_approx_dp_enclosure_v2(
+            &bad_sched,
+            1e-5,
+            DpConversionFormulaV1::Balle2020Tight
+        )
+        .unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+
+    // Amendment C Case 12: Unknown numerical contract version returns explicit error.
+    assert!(validate_dp_numerical_contract_version_v2(DP_NUMERICAL_CONTRACT_VERSION_V2).is_ok());
+    assert_eq!(
+        validate_dp_numerical_contract_version_v2("swarmtorch.dp.numerical.v99").unwrap_err(),
+        CryptoError::UnsupportedPrivacyContractVersion
+    );
+}
+
+#[test]
+fn wave17b1_outward_composition_tiny_step_fractional_balle_zero_and_t_max() {
+    // Amendment C Case 4: Tiny positive step added to large cumulative value strictly advances.
+    let large = 1.0e6_f64;
+    let tiny = 1.0e-20_f64;
+    assert_eq!(large + tiny, large, "plain f64 absorbs tiny step");
+    let advanced = add_rdp_upper_v2(large, tiny).unwrap();
+    assert!(
+        advanced > large,
+        "AddUpper_v must strictly advance large cumulative value on positive step"
+    );
+    assert_eq!(add_rdp_upper_v2(large, 0.0).unwrap(), large);
+    assert_eq!(
+        add_rdp_upper_v2(f64::MAX, 1.0).unwrap_err(),
+        CryptoError::PrivacyNumericalEnclosureFailed
+    );
+
+    // Exact u64 binomial C(64, 32) = 1_832_624_140_942_590_534.
+    assert_eq!(
+        exact_binomial_u64(64, 32).unwrap(),
+        1_832_624_140_942_590_534
+    );
+    assert_eq!(
+        exact_binomial_u64(65, 1).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+
+    // Amendment C Case 5: Fractional orders {1.25, 1.5, 1.75, 2.5} conservative bounds + deterministic tie break.
+    let enc = compute_round_rdp_schedule_enclosure_v2(0.05, 1.2).unwrap();
+    let rho_2 = enc.orders[3];
+    let rho_3 = enc.orders[5];
+    for slot in 0..3 {
+        assert!(enc.orders[slot] <= rho_2);
+        assert!(enc.orders[slot] > 0.0);
+    }
+    assert!(enc.orders[4] >= (rho_2 + 2.0 * rho_3) / 3.0);
+
+    // Amendment C Case 11: Legitimate converted epsilon == 0.0 under Balle 2020 with positive RDP.
+    // With delta = 0.5 and tiny positive rho = 1e-9, at alpha = 2.0:
+    // ln(1/0.5) / 1 + c_2 = ln(2) - 2*ln(2) = -ln(2) < 0 => raw < 0 => clamped to exact 0.0!
+    let tiny_pos = [1.0e-9_f64; RDP_GRID_LEN];
+    let conv_zero = convert_rdp_to_approx_dp_enclosure_v2(
+        &tiny_pos,
+        0.5,
+        DpConversionFormulaV1::Balle2020Tight,
+    )
+    .unwrap();
+    assert_eq!(conv_zero.epsilon_upper, 0.0);
+    // Earliest grid index achieving 0.0 wins ties deterministically.
+    assert!(conv_zero.optimal_order_index < RDP_GRID_LEN);
+
+    let zero_eps_profile = DpMechanismProfileV1 {
+        unit: DpUnitV1::ClientLevel,
+        adjacency: DpAdjacencyV1::AddRemoveOne,
+        clipping_radius_tau: 1.0,
+        noise_multiplier: 10.0,
+        target_delta: 0.5,
+        max_epsilon: 0.1,
+        conversion_formula: DpConversionFormulaV1::Balle2020Tight,
+        classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
+    };
+    let restored_zero_eps =
+        RdpAccountantV1::restore_from_orders(zero_eps_profile, tiny_pos, 1).unwrap();
+    assert_eq!(restored_zero_eps.current_approx_dp().0, 0.0);
+
+    // Amendment C Case 10: Crash-abandoned attempts count toward cumulative spend and T_max.
+    let mut t_max_acc = RdpAccountantV1::restore_from_orders(
+        DpMechanismProfileV1 {
+            target_delta: 1e-5,
+            max_epsilon: 100.0,
+            ..zero_eps_profile
+        },
+        tiny_pos,
+        DP_MAX_CHARGED_ATTEMPTS_V2 - 1,
+    )
+    .unwrap();
+    let conv_last = t_max_acc.record_abandoned_attempt_spend_v2(0.05).unwrap();
+    assert_eq!(t_max_acc.committed_rounds(), DP_MAX_CHARGED_ATTEMPTS_V2);
+    assert!(conv_last.epsilon_upper > 0.0);
+    // Exceeding T_max fails closed with PrivacyBudgetExhausted.
+    assert_eq!(
+        t_max_acc
+            .record_abandoned_attempt_spend_v2(0.05)
+            .unwrap_err(),
+        CryptoError::PrivacyBudgetExhausted
+    );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn wave17b1_dto_validation_rejects_malformed_state_and_outward_decimal_never_underbounds() {
+    let profile = DpMechanismProfileV1 {
+        unit: DpUnitV1::ClientLevel,
+        adjacency: DpAdjacencyV1::AddRemoveOne,
+        clipping_radius_tau: 1.0,
+        noise_multiplier: 2.0,
+        target_delta: 1e-5,
+        max_epsilon: 5.0,
+        conversion_formula: DpConversionFormulaV1::Balle2020Tight,
+        classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
+    };
+    let mut acc = RdpAccountantV1::new(profile).unwrap();
+    acc.record_clipped_round(1.0, 0.1).unwrap();
+    let dto = acc.to_dto().unwrap();
+    let json = serde_json::to_string(&dto).unwrap();
+    let parsed_dto: RdpAccountantDtoV1 = serde_json::from_str(&json).unwrap();
+    let roundtrip = RdpAccountantV1::try_from_dto(parsed_dto.clone()).unwrap();
+    assert_eq!(roundtrip, acc);
+
+    // Reject unknown numerical contract version.
+    let mut bad_ver = parsed_dto.clone();
+    bad_ver.numerical_contract_version = "swarmtorch.dp.numerical.v1".to_string();
+    assert_eq!(
+        RdpAccountantV1::try_from_dto(bad_ver).unwrap_err(),
+        CryptoError::UnsupportedPrivacyContractVersion
+    );
+
+    // Reject tampered epsilon (1 ULP downward) and uppercase/nonfinite hex.
+    let mut bad_eps = parsed_dto.clone();
+    let lowered_eps = crate::dp_enclosure::next_down_f64(acc.current_approx_dp().0);
+    bad_eps.last_converted_epsilon_hex = encode_f64_canonical_le_hex(lowered_eps).unwrap();
+    assert_eq!(
+        RdpAccountantV1::try_from_dto(bad_eps).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    let mut upper_hex = parsed_dto.clone();
+    upper_hex.target_delta_hex = upper_hex.target_delta_hex.to_uppercase();
+    assert_eq!(
+        RdpAccountantV1::try_from_dto(upper_hex).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    // Reject -0.0 and NaN bit patterns in canonical hex decoder.
+    assert_eq!(
+        decode_f64_canonical_le_hex("0000000000000080").unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    assert_eq!(
+        decode_f64_canonical_le_hex("000000000000f87f").unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    assert_eq!(
+        encode_f64_canonical_le_hex(-0.0).unwrap(),
+        "0000000000000000"
+    );
+
+    // Reject committed_rounds == 0 with non-zero orders.
+    let mut bad_zero = parsed_dto.clone();
+    bad_zero.committed_rounds = 0;
+    assert_eq!(
+        RdpAccountantV1::try_from_dto(bad_zero).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+
+    // Reject wrong optimal index and committed_rounds > T_max in try_from_dto.
+    let mut bad_tmax = parsed_dto.clone();
+    bad_tmax.committed_rounds = DP_MAX_CHARGED_ATTEMPTS_V2 + 1;
+    assert_eq!(
+        RdpAccountantV1::try_from_dto(bad_tmax).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+    let mut ok_tmax = parsed_dto.clone();
+    ok_tmax.committed_rounds = DP_MAX_CHARGED_ATTEMPTS_V2;
+    let restored_tmax = RdpAccountantV1::try_from_dto(ok_tmax).unwrap();
+    assert_eq!(restored_tmax.committed_rounds(), DP_MAX_CHARGED_ATTEMPTS_V2);
+
+    let mut bad_idx = parsed_dto;
+    bad_idx.last_optimal_order_index = (bad_idx.last_optimal_order_index + 1) % RDP_GRID_LEN;
+    assert_eq!(
+        RdpAccountantV1::try_from_dto(bad_idx).unwrap_err(),
+        CryptoError::InvalidPrivacyParameter
+    );
+
+    // Outward decimal formatting never rounds downward, preserves exact dyadics, and never emits "inf".
+    for val in [
+        0.0,
+        f64::from_bits(1),
+        1e-12,
+        0.25,
+        1.000_000_1,
+        0.123_456_7,
+        2.0,
+        27.321_731_874_551_78,
+        1.0e20,
+        crate::dp_enclosure::next_down_f64(f64::MAX),
+    ] {
+        let s = format_outward_decimal_upper_v2(val, 4).unwrap();
+        assert!(!s.contains("inf") && !s.contains("NaN"), "bad format: {s}");
+        let reparsed: f64 = s.parse().unwrap();
+        assert!(
+            reparsed >= val,
+            "outward decimal format underbounded {val}: formatted '{s}' -> {reparsed}"
+        );
+    }
+    let max_fmt = format_outward_decimal_upper_v2(f64::MAX, 4).unwrap();
+    assert_eq!(max_fmt, "1.7976931348623158e308");
+    assert_eq!(format_outward_decimal_upper_v2(2.0, 2).unwrap(), "2.00");
+    assert_eq!(format_outward_decimal_upper_v2(0.25, 2).unwrap(), "0.25");
+    assert_eq!(
+        format_outward_decimal_upper_v2(crate::dp_enclosure::next_up_f64(0.25), 2).unwrap(),
+        "0.26"
+    );
+    assert_eq!(format_outward_decimal_upper_v2(1.0001, 2).unwrap(), "1.01");
+    assert_eq!(format_outward_decimal_upper_v2(0.0, 4).unwrap(), "0.0000");
+    assert!(format_outward_decimal_upper_v2(f64::NAN, 4).is_none());
+    assert!(format_outward_decimal_upper_v2(-0.1, 4).is_none());
+}
+
+#[test]
+fn wave17b1_bit_identical_canonical_digest_across_std_and_no_std() {
+    // Amendment C Case 9: Compute SHA-256 over raw IEEE-754 bit patterns of schedules + conversions
+    // across direct, scaled, full-participation, and extreme domain corner regimes so
+    // `--no-default-features`, `--features alloc`, and `--features std` are verified bit-identical
+    // against a single pinned 32-byte digest.
+    let cases: [(f64, f64, f64); 7] = [
+        (5e-9, 2.0, 1e-5),
+        (1e-5, 256.0, 1e-7),
+        (0.01, 1.0, 1e-5),
+        (f64::from_bits(0x3e10_0000_0000_0000), 1.0, 1e-9),
+        (1.0, 1.5, 1e-6),
+        (
+            DP_MIN_SUBSAMPLING_Q_V2,
+            DP_MIN_SIGMA_EFF_V2,
+            DP_MIN_TARGET_DELTA_V2,
+        ),
+        (
+            f64::from_bits(0x3fef_ffff_ffff_ffff),
+            DP_MAX_SIGMA_EFF_V2,
+            DP_MAX_TARGET_DELTA_V2,
+        ),
+    ];
+    let mut h = sha2::Sha256::new();
+    use sha2::Digest;
+    for (q, sigma, delta) in cases {
+        let sched = compute_round_rdp_schedule_v1(q, sigma).unwrap();
+        for &r in &sched {
+            h.update(r.to_le_bytes());
+        }
+        let m = convert_rdp_to_approx_dp_enclosure_v2(
+            &sched,
+            delta,
+            DpConversionFormulaV1::Mironov2017,
+        )
+        .unwrap();
+        let b = convert_rdp_to_approx_dp_enclosure_v2(
+            &sched,
+            delta,
+            DpConversionFormulaV1::Balle2020Tight,
+        )
+        .unwrap();
+        h.update(m.epsilon_upper.to_le_bytes());
+        h.update((m.optimal_order_index as u64).to_le_bytes());
+        h.update(b.epsilon_upper.to_le_bytes());
+        h.update((b.optimal_order_index as u64).to_le_bytes());
+    }
+    let digest: [u8; 32] = h.finalize().into();
+    // Pinned 32-byte SHA-256 commitment verified across `--no-default-features`, `--features alloc`,
+    // and `--features std` builds to prove true cross-build bit identity.
+    const PINNED_WAVE17B1_CANONICAL_DIGEST: [u8; 32] = [
+        91, 221, 72, 175, 116, 68, 18, 222, 174, 98, 235, 125, 77, 220, 121, 134, 51, 34, 37, 172,
+        4, 195, 155, 243, 147, 86, 81, 26, 152, 106, 96, 213,
+    ];
+    assert_eq!(digest, PINNED_WAVE17B1_CANONICAL_DIGEST);
+
+    // Pin exact IEEE-754 bit patterns of all Rust 1.75 decimal-literal constants against their
+    // 260-digit certified hex representations.
+    assert_eq!(DP_MIN_SUBSAMPLING_Q_V2.to_bits(), 0x3b30_0000_0000_0000);
+    assert_eq!(DP_MIN_SIGMA_EFF_V2.to_bits(), 0x3ee0_0000_0000_0000);
+    assert_eq!(DP_MAX_SIGMA_EFF_V2.to_bits(), 0x4170_0000_0000_0000);
+    assert_eq!(DP_MIN_TARGET_DELTA_V2.to_bits(), 0x39b0_0000_0000_0000);
+    assert_eq!(DP_MAX_TARGET_DELTA_V2.to_bits(), 0x3fef_ffff_ffff_ffff);
+    let expected_balle_bits: [u64; RDP_GRID_LEN] = [
+        0xc004_041e_eddd_6d22,
+        0xbffe_8d7c_710c_cf30,
+        0xbff9_7ec7_c7d0_2d2c,
+        0xbff6_2e42_fefa_39ef,
+        0xbff1_f26d_22e0_d4fb,
+        0xbfee_8d7c_710c_cf30,
+        0xbfe7_fe33_07eb_e9be,
+        0xbfe4_041e_eddd_6d22,
+        0xbfe1_4d32_6889_ff38,
+        0xbfdb_8edc_1ba1_4878,
+        0xbfd4_06bf_f9c8_c412,
+        0xbfcf_eb9c_59b7_e357,
+        0xbfc7_225a_58f2_d137,
+        0xbfc2_5fbc_6a12_feb3,
+        0xbfba_79b1_69e4_0ddd,
+        0xbfb4_ee61_0314_3f29,
+    ];
+    for (i, &expected_bits) in expected_balle_bits.iter().enumerate() {
+        assert_eq!(
+            crate::dp_enclosure::BALLE_C_ALPHA_UPPER_V2[i].to_bits(),
+            expected_bits,
+            "BALLE_C_ALPHA_UPPER_V2[{i}] bit pattern mismatch"
+        );
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn wave17b1_oracle_export_vector_sweep() {
+    // Consumed by `scripts/dp_mpfr_oracle.py` to verify every Rust enclosure output against
+    // an independent >= 512-bit outward-rounded oracle with zero underbounds.
+    let ks = [2u32, 3, 4, 8, 16, 32, 48, 64];
+    let qs = [
+        DP_MIN_SUBSAMPLING_Q_V2,               // 2^-76
+        f64::from_bits(0x3e10_0000_0000_0000), // 2^-30
+        5e-9,
+        1e-5,
+        0.01,
+        0.1,
+        0.25,
+        0.5,
+        0.9,
+        f64::from_bits(0x3fef_ffff_ffff_ffff), // 1 - 2^-53
+        1.0,
+    ];
+    let sigmas = [
+        DP_MIN_SIGMA_EFF_V2, // 2^-17
+        0.5_f64,
+        1.0,
+        2.0,
+        10.0,
+        256.0,
+        DP_MAX_SIGMA_EFF_V2, // 2^24
+    ];
+    for &k in &ks {
+        for &q in &qs {
+            for &sigma in &sigmas {
+                let bound = compute_sgm_rdp_integer_order_enclosure_v2(k, q, sigma).unwrap();
+                std::println!(
+                    "ORACLE_SGM k={k} q_bits={:016x} sigma_bits={:016x} u_bits={:016x} method={:?}",
+                    q.to_bits(),
+                    sigma.to_bits(),
+                    bound.upper.to_bits(),
+                    bound.method
+                );
+            }
+        }
+    }
+
+    let deltas = [
+        DP_MIN_TARGET_DELTA_V2,
+        1e-12,
+        1e-7,
+        1e-5,
+        1e-2,
+        0.5,
+        DP_MAX_TARGET_DELTA_V2,
+    ];
+    for &(q, sigma) in &[
+        (5e-9, 2.0),
+        (1e-5, 256.0),
+        (0.01, 1.0),
+        (0.25, 1.5),
+        (1.0, 2.0),
+    ] {
+        let sched = compute_round_rdp_schedule_v1(q, sigma).unwrap();
+        let orders_hex: std::vec::Vec<std::string::String> = sched
+            .iter()
+            .map(|r| std::format!("{:016x}", r.to_bits()))
+            .collect();
+        let orders_csv = orders_hex.join(",");
+        for &delta in &deltas {
+            for formula in [
+                DpConversionFormulaV1::Mironov2017,
+                DpConversionFormulaV1::Balle2020Tight,
+            ] {
+                let conv = convert_rdp_to_approx_dp_enclosure_v2(&sched, delta, formula).unwrap();
+                std::println!(
+                    "ORACLE_CONV formula={formula:?} delta_bits={:016x} orders={orders_csv} eps_bits={:016x}",
+                    delta.to_bits(),
+                    conv.epsilon_upper.to_bits()
+                );
+            }
+        }
+    }
 }

@@ -1,11 +1,16 @@
 //! Deterministic, `no_std`-compatible floating-point math helpers.
 //!
 //! Under `no_std`, Rust `core` on MSRV 1.75 does not provide `f64::abs`, `f32::abs`,
-//! `f64::sqrt`, or `f32::sqrt`.
-//! [`abs_f64`], [`abs_f32`], [`sqrt_f64`], and [`sqrt_f32`] provide IEEE-754 bit-level
-//! and Newton-Raphson implementations that preserve `+0.0`, `-0.0`, `+Inf`, and `NaN`
-//! semantics and achieve full precision across the finite domain, including subnormals
-//! and `f64::MAX`.
+//! `f64::sqrt`, `f32::sqrt`, `f64::next_up`, or `f64::next_down`.
+//! [`abs_f64`], [`abs_f32`], [`sqrt_f64`], [`sqrt_f32`], [`next_up_f64`], and [`next_down_f64`]
+//! provide IEEE-754 bit-level and Newton-Raphson implementations that preserve `+0.0`, `-0.0`,
+//! `+Inf`, and `NaN` semantics across the finite domain, including subnormals and `f64::MAX`.
+//!
+//! Certified Differential Privacy accounting does **not** use `exp_f64`/`ln_f64` directly; it
+//! executes the identical `no_std` outward-enclosure kernel in [`crate::dp_enclosure`] across
+//! both `std` and `no_std` builds.
+
+pub use crate::dp_enclosure::{next_down_f64, next_up_f64};
 
 /// Computes $|x|$ for `f64` in both `std` and `no_std` builds without relying on
 /// `std`-only float methods on MSRV 1.75.

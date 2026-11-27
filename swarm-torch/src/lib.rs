@@ -29,15 +29,14 @@
 //! ## Feature Flags
 //!
 //! - `std` (default): Standard library support
-//! - `tokio-runtime` (default): Use Tokio for async
-//! - `embassy-runtime`: Enable Embassy runtime adapter (experimental; not in Rust 1.75 conformance gate)
+//! - `tokio-runtime` (default): Use Tokio for async (Embassy lives in standalone `adapters/swarm-torch-runtime-embassy`)
 //! - `robust-aggregation` (default): Byzantine-resilient aggregators
 //!
 //! ## Crate Structure
 //!
 //! - [`swarm_torch_core`]: Core algorithms and traits (no_std compatible)
 //! - [`swarm_torch_net`]: Network transport abstractions
-//! - [`swarm_torch_runtime`]: Async runtime glue (Tokio/Embassy)
+//! - [`swarm_torch_runtime`]: Portable async runtime traits, Tokio, and mock scheduler
 //! - [`swarm_torch_models`]: Reference models, analytical losses, and optimizers
 
 #![cfg_attr(not(feature = "std"), no_std)]

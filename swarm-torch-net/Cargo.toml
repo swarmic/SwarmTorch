@@ -42,8 +42,5 @@ postcard = { workspace = true }
 # Async runtime (optional, only activated by tcp-transport / udp-transport)
 tokio = { workspace = true, optional = true }
 
-# For embedded transports
-embassy-time = { workspace = true, optional = true }
-
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }

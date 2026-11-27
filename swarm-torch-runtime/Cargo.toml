@@ -1,6 +1,6 @@
 [package]
 name = "swarm-torch-runtime"
-description = "Async runtime abstractions for SwarmTorch (Tokio/Embassy)"
+description = "Portable async runtime traits, Tokio runtime, and deterministic mock scheduler for SwarmTorch"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "../README.md"
-keywords = ["async", "runtime", "embedded", "tokio", "embassy"]
+keywords = ["async", "runtime", "embedded", "tokio", "no-std"]
 categories = ["asynchronous", "embedded", "no-std"]
 
 [package.metadata.docs.rs]
@@ -23,19 +23,12 @@ path = "src/lib.rs"
 [features]
 default = ["tokio"]
 tokio = ["dep:tokio", "std", "tokio/rt", "tokio/rt-multi-thread", "tokio/time", "tokio/sync", "tokio/macros"]
-embassy = ["dep:embassy-executor", "dep:embassy-time"]
-embassy-std-test = ["embassy", "std", "embassy-executor/arch-std", "embassy-executor/executor-thread", "embassy-time/generic-queue-8"]
-std = ["alloc", "embassy-time?/std"]
+std = ["alloc"]
 alloc = []
 
-# Async runtime (Embassy/Tokio optional deps)
 [dependencies]
 # Tokio runtime (for std builds)
 tokio = { workspace = true, optional = true }
-
-# Embassy runtime (for embedded builds)
-embassy-executor = { workspace = true, optional = true }
-embassy-time = { workspace = true, optional = true }
 
 # Race-free 64-bit atomics on 32-bit targets lacking native 64-bit hardware CAS/atomics (`Decision A6`).
 # Uses both `fallback` (32-bit CAS lock sharding, e.g. thumbv7em) and `critical-section` (e.g. thumbv6m / riscv32i).

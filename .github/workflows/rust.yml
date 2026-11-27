@@ -139,6 +139,7 @@ jobs:
 
       - name: cargo deny standalone adapters (blocking)
         run: |
+          cargo deny --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-features --locked check
           cargo deny --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-features --locked check
           cargo deny --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-features --locked check
           cargo deny --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-features --locked check
@@ -195,11 +196,11 @@ jobs:
       - name: Check portable crates alloc no_std (32-bit RISC-V riscv32imc portable-atomic)
         run: cargo check -p swarm-torch-core -p swarm-torch-models -p swarm-torch-net -p swarm-torch-runtime --target riscv32imc-unknown-none-elf --no-default-features --features alloc --locked
 
-      - name: Check Embassy runtime minimal no_std (thumbv6m)
-        run: cargo check -p swarm-torch-runtime --target thumbv6m-none-eabi --no-default-features --features embassy --locked
+      - name: Check Embassy runtime adapter minimal no_std (thumbv6m)
+        run: cargo check --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --target thumbv6m-none-eabi --no-default-features --locked
 
-      - name: Check Embassy runtime alloc no_std (thumbv7em)
-        run: cargo check -p swarm-torch-runtime --target thumbv7em-none-eabihf --no-default-features --features "alloc,embassy" --locked
+      - name: Check Embassy runtime adapter alloc + queue-utils no_std (thumbv7em)
+        run: cargo check --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --target thumbv7em-none-eabihf --no-default-features --features "alloc,queue-utils" --locked
 
       - name: Check LoRa & BLE radio transports no_std (thumbv6m / thumbv7em / riscv32imc)
         run: |
@@ -222,7 +223,18 @@ jobs:
         run: bash .github/scripts/check-locked-lockfiles.sh
 
       # Each lane runs even if an earlier lane failed, so one broken adapter can
-      # never hide the other four behind `skipped`.
+      # never hide the others behind `skipped`.
+      - name: Conformance (adapters/swarm-torch-runtime-embassy)
+        id: embassy
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo clippy --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-targets --all-features --locked -- -D warnings
+          cargo test --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-features --locked 2>&1 | tee "$RUNNER_TEMP/embassy.log"
+          # Declared rust-version = "1.88" (`heapless 0.9.4` + `embassy-executor 0.10.0` / `embassy-time 0.5.1`).
+          rustup toolchain install 1.88.0 --profile minimal --no-self-update
+          cargo +1.88.0 check --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-targets --all-features --locked
+
       - name: Conformance (adapters/swarm-torch-wasm)
         id: wasm
         if: ${{ !cancelled() }}
@@ -280,11 +292,12 @@ jobs:
           rustup toolchain install 1.92.0 --profile minimal --no-self-update
           cargo +1.92.0 check --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-targets --all-features --locked
 
-      - name: Require all five adapter lanes executed
+      - name: Require all six adapter lanes executed
         if: ${{ always() }}
         shell: bash
         env:
           LANES: >-
+            embassy=${{ steps.embassy.outcome }}
             wasm=${{ steps.wasm.outcome }}
             mcp=${{ steps.mcp.outcome }}
             iroh=${{ steps.iroh.outcome }}

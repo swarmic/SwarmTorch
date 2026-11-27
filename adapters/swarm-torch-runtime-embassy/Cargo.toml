@@ -1,0 +1,40 @@
+[package]
+name = "swarm-torch-runtime-embassy"
+version = "0.1.0"
+edition = "2021"
+# Verified across the complete resolved graph (`heapless 0.9.4` declares Rust 1.88;
+# `embassy-executor 0.10.0` and `embassy-time 0.5.1` declare edition 2024).
+rust-version = "1.88"
+license = "MPL-2.0"
+publish = false
+description = "Isolated Embassy async runtime adapter (embassy-executor 0.10 / embassy-time 0.5) for SwarmTorch"
+
+[workspace]
+
+[features]
+default = []
+alloc = ["swarm-torch-runtime/alloc"]
+std = ["alloc", "swarm-torch-runtime/std", "embassy-time/std"]
+queue-utils = ["dep:embassy-time-queue-utils", "dep:heapless"]
+# Host-only integration test profile (`generic-queue-8` stays scoped to host tests;
+# firmware applications own production executor platform, timer driver, and queue sizing).
+std-test = [
+    "std",
+    "queue-utils",
+    "embassy-executor/platform-std",
+    "embassy-executor/executor-thread",
+    "embassy-time/generic-queue-8",
+]
+
+[dependencies]
+swarm-torch-runtime = { path = "../../swarm-torch-runtime", default-features = false }
+embassy-executor = { version = "0.10.0", default-features = false }
+embassy-time = { version = "0.5.1", default-features = false }
+embassy-time-driver = { version = "0.2.2", default-features = false }
+embassy-time-queue-utils = { version = "0.3.2", default-features = false, optional = true }
+heapless = { version = "0.9.4", default-features = false, optional = true }
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+embassy-executor = { version = "0.10.0", features = ["platform-std", "executor-thread"] }
+embassy-time = { version = "0.5.1", features = ["std", "generic-queue-8"] }

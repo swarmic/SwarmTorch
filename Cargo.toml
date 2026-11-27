@@ -9,6 +9,7 @@ members = [
 ]
 exclude = [
     "adapters/swarm-torch-backends",
+    "adapters/swarm-torch-runtime-embassy",
     "adapters/swarm-torch-transport-iroh",
     "adapters/swarm-torch-transport-zenoh",
     "adapters/swarm-torch-mcp",
@@ -33,9 +34,8 @@ serde = { version = "1.0", default-features = false, features = ["derive"] }
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 
 # Async runtimes (narrow feature selection per crate; no workspace-wide "full")
+# Embassy runtime lives in isolated `adapters/swarm-torch-runtime-embassy` (`ADR-0002`, `ADR-0003`).
 tokio = { version = "1.35", default-features = false }
-embassy-executor = { version = "0.5", default-features = false }
-embassy-time = { version = "0.3", default-features = false }
 
 # Cryptography
 ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["alloc"] }

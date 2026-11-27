@@ -110,6 +110,8 @@ pub enum WasmSandboxError {
         out_ptr: i32,
         out_len: i32,
     },
+    /// Bounded executor admission limit (active executions, compilations, or waiters) was reached (`ADR-0025`).
+    ExecutorCapacityExhausted { resource: String, limit: usize },
 }
 
 impl fmt::Display for WasmSandboxError {
@@ -193,6 +195,10 @@ impl fmt::Display for WasmSandboxError {
             } => write!(
                 f,
                 "wasm guest output [{out_ptr}..+{out_len}) invalidly aliases input [{in_ptr}..+{in_len})"
+            ),
+            Self::ExecutorCapacityExhausted { resource, limit } => write!(
+                f,
+                "wasm executor capacity exhausted for {resource} (limit {limit})"
             ),
         }
     }
@@ -535,6 +541,7 @@ pub(crate) fn wasm_error_to_io(err: WasmSandboxError) -> std::io::Error {
         | WasmSandboxError::ForbiddenImport { .. }
         | WasmSandboxError::ExportNotAllowed(_) => io::ErrorKind::PermissionDenied,
         WasmSandboxError::ExecutionTimeout { .. } => io::ErrorKind::TimedOut,
+        WasmSandboxError::ExecutorCapacityExhausted { .. } => io::ErrorKind::WouldBlock,
         WasmSandboxError::ModuleTooLarge { .. }
         | WasmSandboxError::InvalidWasmHeader
         | WasmSandboxError::MalformedSectionOrLeb128
@@ -2511,6 +2518,14 @@ mod tests {
         });
         assert_eq!(io_alias.kind(), std::io::ErrorKind::InvalidInput);
         assert!(io_alias.to_string().contains("4106"));
+
+        let io_cap = wasm_error_to_io(WasmSandboxError::ExecutorCapacityExhausted {
+            resource: "active_executions".to_string(),
+            limit: 4,
+        });
+        assert_eq!(io_cap.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(io_cap.to_string().contains("active_executions"));
+        assert!(io_cap.to_string().contains("4"));
 
         // 4. Canonical preflight_wasm_extension_v1 must reject reserved ABI lifecycle exports
         //    under SwarmTorchAllocV1 (prevents Scheduler admission, scalar bypass, and pre-validation start execution).

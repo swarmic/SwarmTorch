@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
-//! Isolated `wasmi 2.0` WebAssembly extension sandbox adapter for SwarmTorch (`ST-09`, `Decision A2`, `ADR-0025`).
+//! Isolated `wasmi 2.0.3` WebAssembly extension sandbox adapter for SwarmTorch (`ST-09`, `Decision A2`, `ADR-0025`).
 //!
 //! **Maturity Tier:** `Adversarial conformance passed` (scoped to `RawMem0V0` and `SwarmTorchAllocV1`) —
-//! integrates `wasmi 2.0.0` behind [`swarm_torch::wasm_sandbox::WasmExtensionExecutor`] with end-to-end
+//! integrates `wasmi 2.0.3` behind [`swarm_torch::wasm_sandbox::WasmExtensionExecutor`] with end-to-end
 //! `Scheduler` + `NativeOpRunner` tests.
 //!
-//! **Guest ABI & `wasmi 2.0.0` Engine Scope (`Decision A2`, `ADR-0025`):**
+//! **Engine Lifetime & Guest ABI (`ADR-0025`, Wave `17A-4`):**
+//! - Each compiled module is owned by a dedicated hardened `wasmi::Engine` (never a process-wide
+//!   `OnceLock<Engine>` whose internal `CodeMap` grows monotonically across distinct modules).
+//! - Structural same-engine and same-store pairing is enforced by private `WasmiInvocationV1`,
+//!   constructing `Store` and `Linker` exclusively from `module.engine()` and driving resumable
+//!   fuel-sliced execution strictly on that owned `Store`.
 //! - Byte-transform exports (`execute_byte_transform`) support two explicit ABI contracts via
 //!   [`SandboxedExtensionPolicyV1::guest_abi`](swarm_torch::wasm_sandbox::SandboxedExtensionPolicyV1::guest_abi):
 //!   1. [`WasmGuestAbiV1::RawMem0V0`]: legacy scratch-offset-`0` contract (`export(ptr: i32, len: i32) -> i32`).
@@ -13,15 +18,15 @@
 //!      (`swarmtorch_alloc(len: i32) -> i32`, `export(in_ptr: i32, in_len: i32) -> i64`,
 //!      `swarmtorch_dealloc(ptr: i32, len: i32)`), preserving `.rodata`/`.data` segments at offset `0`
 //!      and enforcing strict ownership/aliasing and `max_output_bytes` bounds before host allocation.
-//! - `wasmi 2.0.0` executes `Module::new` (eager compilation) and `Linker::instantiate_and_start`
+//! - `wasmi 2.0.3` executes `Module::new` (eager compilation) and `Linker::instantiate_and_start`
 //!   synchronously without streaming compile interruption or resumable `start` ticks; `timeout_ms`
 //!   is checked pre-compile, post-compile, post-start, and between resumable `FUEL_SLICE_UNITS`
 //!   export slices, while synchronous `start` execution is bounded explicitly by
 //!   [`WasmStoreLimitsV1::max_start_fuel`](swarm_torch::wasm_sandbox::WasmStoreLimitsV1::max_start_fuel).
 //! - Both exported and un-exported internal tables/memories are enforced via `StoreLimits` + stack
-//!   depth (`DEFAULT_WASM_MAX_CALL_DEPTH`) and value-stack (`64 KiB`) engine hardening.
+//!   depth (`DEFAULT_WASM_MAX_CALL_DEPTH`) and value-stack (`64 KiB`) engine hardening; `simd`
+//!   remains disabled at compile time.
 
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use swarm_torch::wasm_sandbox::{
@@ -45,20 +50,106 @@ const DEFAULT_WASM_MIN_STACK_HEIGHT_BYTES: usize = 1_024;
 /// Maximum `wasmi` value stack height (64 KiB, tightened from wasmi's 1 MiB default).
 const DEFAULT_WASM_MAX_STACK_HEIGHT_BYTES: usize = 64 * 1024;
 
-static HARDENED_ENGINE: OnceLock<Engine> = OnceLock::new();
+/// Maximum cached value stacks retained per `wasmi::Engine` (`ADR-0025`).
+const DEFAULT_WASM_MAX_CACHED_STACKS: usize = 1;
 
-fn shared_hardened_engine() -> &'static Engine {
-    HARDENED_ENGINE.get_or_init(build_hardened_engine)
-}
-
-/// Isolated `wasmi 2.0` implementation of [`WasmExtensionExecutor`] (`ST-09`).
-#[derive(Debug, Clone, Copy, Default)]
+/// Isolated `wasmi 2.0.3` implementation of [`WasmExtensionExecutor`] (`ST-09`, `ADR-0025`).
+///
+/// Uses one dedicated hardened `wasmi::Engine` per compiled module so engine-owned `CodeMap`
+/// storage is released as soon as the invocation's owners drop.
+#[derive(Debug, Clone, Default)]
 pub struct WasmiExtensionExecutorV1;
 
 impl WasmiExtensionExecutorV1 {
-    /// Construct a stateless `wasmi` extension executor.
+    /// Construct a `wasmi` extension executor with fresh per-call engine ownership.
     pub const fn new() -> Self {
         Self
+    }
+
+    fn execute_byte_transform_inner(
+        &self,
+        policy: &SandboxedExtensionPolicyV1,
+        wasm_bytes: &[u8],
+        export_name: &str,
+        input_payload: &[u8],
+        #[cfg(test)] engine_observer: Option<&dyn Fn(wasmi::EngineWeak)>,
+    ) -> Result<WasmExecutionReceiptV1, WasmSandboxError> {
+        let expected_abi = match policy.guest_abi {
+            WasmGuestAbiV1::RawMem0V0 => ExpectedExportAbi::ByteTransformRawMem0V0,
+            WasmGuestAbiV1::SwarmTorchAllocV1 => ExpectedExportAbi::ByteTransformAllocV1,
+        };
+        let mut invocation = prepare_fresh_invocation(
+            policy,
+            wasm_bytes,
+            export_name,
+            expected_abi,
+            #[cfg(test)]
+            engine_observer,
+        )?;
+        let memory = invocation.find_single_memory().ok_or_else(|| {
+            WasmSandboxError::ExecutionTrap(format!(
+                "byte-transform export '{export_name}' requires an exported linear memory"
+            ))
+        })?;
+
+        match policy.guest_abi {
+            WasmGuestAbiV1::RawMem0V0 => execute_byte_transform_raw_mem0_v0(
+                &mut invocation,
+                memory,
+                policy,
+                export_name,
+                input_payload,
+            ),
+            WasmGuestAbiV1::SwarmTorchAllocV1 => execute_byte_transform_alloc_v1(
+                &mut invocation,
+                memory,
+                policy,
+                export_name,
+                input_payload,
+            ),
+        }
+    }
+
+    fn execute_scalar_i32_inner(
+        &self,
+        policy: &SandboxedExtensionPolicyV1,
+        wasm_bytes: &[u8],
+        export_name: &str,
+        arg: i32,
+        #[cfg(test)] engine_observer: Option<&dyn Fn(wasmi::EngineWeak)>,
+    ) -> Result<(i32, WasmExecutionReceiptV1), WasmSandboxError> {
+        let mut invocation = prepare_fresh_invocation(
+            policy,
+            wasm_bytes,
+            export_name,
+            ExpectedExportAbi::ScalarI32,
+            #[cfg(test)]
+            engine_observer,
+        )?;
+        let memory = invocation.find_single_memory();
+        let func = invocation
+            .instance
+            .get_func(&invocation.store, export_name)
+            .ok_or_else(|| WasmSandboxError::ExportNotAllowed(export_name.to_string()))?;
+        let typed = func
+            .typed::<i32, i32>(&invocation.store)
+            .map_err(|_| WasmSandboxError::ExportSignatureMismatch(export_name.to_string()))?;
+
+        let (ret, fuel_consumed) = invocation.call_typed(memory.as_ref(), policy, |store| {
+            typed.call_resumable(store, arg)
+        })?;
+
+        let peak_memory_bytes = memory
+            .as_ref()
+            .map_or(0, |mem| mem.data_size(&invocation.store));
+        let receipt = WasmExecutionReceiptV1 {
+            module_sha256: invocation.module_sha256,
+            fuel_consumed,
+            peak_memory_bytes,
+            return_code: ret,
+            output_bytes: Vec::new(),
+        };
+        Ok((ret, receipt))
     }
 }
 
@@ -70,33 +161,14 @@ impl WasmExtensionExecutor for WasmiExtensionExecutorV1 {
         export_name: &str,
         input_payload: &[u8],
     ) -> Result<WasmExecutionReceiptV1, WasmSandboxError> {
-        let expected_abi = match policy.guest_abi {
-            WasmGuestAbiV1::RawMem0V0 => ExpectedExportAbi::ByteTransformRawMem0V0,
-            WasmGuestAbiV1::SwarmTorchAllocV1 => ExpectedExportAbi::ByteTransformAllocV1,
-        };
-        let mut prepared = prepare_instance(policy, wasm_bytes, export_name, expected_abi)?;
-        let memory = find_single_memory(&prepared.instance, &prepared.store).ok_or_else(|| {
-            WasmSandboxError::ExecutionTrap(format!(
-                "byte-transform export '{export_name}' requires an exported linear memory"
-            ))
-        })?;
-
-        match policy.guest_abi {
-            WasmGuestAbiV1::RawMem0V0 => execute_byte_transform_raw_mem0_v0(
-                &mut prepared,
-                memory,
-                policy,
-                export_name,
-                input_payload,
-            ),
-            WasmGuestAbiV1::SwarmTorchAllocV1 => execute_byte_transform_alloc_v1(
-                &mut prepared,
-                memory,
-                policy,
-                export_name,
-                input_payload,
-            ),
-        }
+        self.execute_byte_transform_inner(
+            policy,
+            wasm_bytes,
+            export_name,
+            input_payload,
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn execute_scalar_i32(
@@ -106,58 +178,167 @@ impl WasmExtensionExecutor for WasmiExtensionExecutorV1 {
         export_name: &str,
         arg: i32,
     ) -> Result<(i32, WasmExecutionReceiptV1), WasmSandboxError> {
-        let mut prepared = prepare_instance(
+        self.execute_scalar_i32_inner(
             policy,
             wasm_bytes,
             export_name,
-            ExpectedExportAbi::ScalarI32,
-        )?;
-        let memory = find_single_memory(&prepared.instance, &prepared.store);
-        let func = prepared
-            .instance
-            .get_func(&prepared.store, export_name)
-            .ok_or_else(|| WasmSandboxError::ExportNotAllowed(export_name.to_string()))?;
-        let typed = func
-            .typed::<i32, i32>(&prepared.store)
-            .map_err(|_| WasmSandboxError::ExportSignatureMismatch(export_name.to_string()))?;
-
-        let (ret, fuel_consumed) = call_typed_with_limits(
-            &mut prepared.store,
-            memory.as_ref(),
-            policy,
-            prepared.started_at,
-            |store| typed.call_resumable(store, arg),
-        )?;
-
-        let peak_memory_bytes = memory
-            .as_ref()
-            .map_or(0, |mem| mem.data_size(&prepared.store));
-        let receipt = WasmExecutionReceiptV1 {
-            module_sha256: prepared.module_sha256,
-            fuel_consumed,
-            peak_memory_bytes,
-            return_code: ret,
-            output_bytes: Vec::new(),
-        };
-        Ok((ret, receipt))
+            arg,
+            #[cfg(test)]
+            None,
+        )
     }
 }
 
-struct PreparedModule {
+/// Private invocation container structurally enforcing `wasmi 2.0.3` same-engine and same-store
+/// pairing (`ADR-0025`).
+///
+/// Retaining `_module` binds the invocation to the module's owning `Engine`; `Store` and `Linker`
+/// are constructed strictly from `module.engine()`, and all fuel-sliced resumable calls execute
+/// through [`Self::call_typed`] against `self.store`.
+struct WasmiInvocationV1 {
     module_sha256: [u8; 32],
+    _module: Module,
     started_at: Instant,
     store: Store<StoreLimits>,
     instance: Instance,
 }
 
+impl WasmiInvocationV1 {
+    fn instantiate_from_module(
+        module_sha256: [u8; 32],
+        module: Module,
+        policy: &SandboxedExtensionPolicyV1,
+        export_name: &str,
+        expected_abi: ExpectedExportAbi,
+        started_at: Instant,
+    ) -> Result<Self, WasmSandboxError> {
+        validate_module_for_policy(&module, policy, export_name, expected_abi)?;
+        check_timeout(started_at, policy.limits.timeout_ms)?;
+
+        let engine = module.engine();
+        let max_memory_bytes = usize::try_from(policy.limits.max_memory_pages)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(WASM_PAGE_BYTES);
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(max_memory_bytes)
+            .table_elements(policy.limits.max_table_elements as usize)
+            .memories(policy.limits.max_memories.min(1) as usize)
+            .tables(policy.limits.max_tables.min(1) as usize)
+            .instances(1)
+            .trap_on_grow_failure(policy.limits.trap_on_grow_failure)
+            .build();
+
+        let mut store = Store::new(engine, store_limits);
+        store.limiter(|limits| limits);
+        let start_fuel_cap = policy.limits.max_fuel.min(policy.limits.max_start_fuel);
+        store
+            .set_fuel(start_fuel_cap)
+            .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
+
+        let linker = Linker::<StoreLimits>::new(engine);
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|err| map_instantiation_error(err, policy, start_fuel_cap))?;
+
+        check_timeout(started_at, policy.limits.timeout_ms)?;
+        let unspent_start_fuel = store.get_fuel().unwrap_or(0);
+        let start_consumed = start_fuel_cap.saturating_sub(unspent_start_fuel);
+        let remaining_after_start = policy.limits.max_fuel.saturating_sub(start_consumed);
+        store
+            .set_fuel(remaining_after_start)
+            .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
+
+        Ok(Self {
+            module_sha256,
+            _module: module,
+            started_at,
+            store,
+            instance,
+        })
+    }
+
+    fn find_single_memory(&self) -> Option<Memory> {
+        if let Some(Extern::Memory(mem)) = self.instance.get_export(&self.store, "memory") {
+            return Some(mem);
+        }
+        for export in self.instance.exports(&self.store) {
+            if let Some(mem) = export.into_memory() {
+                return Some(mem);
+            }
+        }
+        None
+    }
+
+    fn call_typed<R, F>(
+        &mut self,
+        memory: Option<&Memory>,
+        policy: &SandboxedExtensionPolicyV1,
+        invoke: F,
+    ) -> Result<(R, u64), WasmSandboxError>
+    where
+        R: wasmi::WasmResults,
+        F: FnOnce(&mut Store<StoreLimits>) -> Result<TypedResumableCall<R>, wasmi::Error>,
+    {
+        check_timeout(self.started_at, policy.limits.timeout_ms)?;
+        let fuel_limit = policy.limits.max_fuel;
+        let total_available = self.store.get_fuel().unwrap_or(0);
+        let mut remaining_budget = total_available;
+        let first_slice = remaining_budget.min(FUEL_SLICE_UNITS);
+        remaining_budget -= first_slice;
+        self.store
+            .set_fuel(first_slice)
+            .map_err(|e| WasmSandboxError::ExecutionTrap(e.to_string()))?;
+
+        let mut step = invoke(&mut self.store);
+        loop {
+            match step {
+                Ok(TypedResumableCall::Finished(val)) => {
+                    let unspent_in_slice = self.store.get_fuel().unwrap_or(0);
+                    let total_remaining = remaining_budget.saturating_add(unspent_in_slice);
+                    self.store
+                        .set_fuel(total_remaining)
+                        .map_err(|e| WasmSandboxError::ExecutionTrap(e.to_string()))?;
+                    let fuel_consumed = fuel_limit.saturating_sub(total_remaining);
+                    return Ok((val, fuel_consumed));
+                }
+                Ok(TypedResumableCall::OutOfFuel(invocation)) => {
+                    check_timeout(self.started_at, policy.limits.timeout_ms)?;
+                    let unspent_in_slice = self.store.get_fuel().unwrap_or(0);
+                    if remaining_budget == 0 {
+                        return Err(WasmSandboxError::OutOfFuel {
+                            consumed: fuel_limit.saturating_sub(unspent_in_slice),
+                            limit: fuel_limit,
+                        });
+                    }
+                    let next_slice = remaining_budget.min(FUEL_SLICE_UNITS);
+                    remaining_budget -= next_slice;
+                    let refilled = unspent_in_slice.saturating_add(next_slice);
+                    self.store
+                        .set_fuel(refilled)
+                        .map_err(|e| WasmSandboxError::ExecutionTrap(e.to_string()))?;
+                    step = invocation.resume(&mut self.store);
+                }
+                Ok(TypedResumableCall::HostTrap(trap)) => {
+                    return Err(WasmSandboxError::ExecutionTrap(format!(
+                        "unexpected host trap in zero-import sandbox: {trap:?}"
+                    )));
+                }
+                Err(err) => {
+                    return Err(map_execution_error(err, &self.store, memory, policy));
+                }
+            }
+        }
+    }
+}
+
 fn execute_byte_transform_raw_mem0_v0(
-    prepared: &mut PreparedModule,
+    invocation: &mut WasmiInvocationV1,
     memory: Memory,
     policy: &SandboxedExtensionPolicyV1,
     export_name: &str,
     input_payload: &[u8],
 ) -> Result<WasmExecutionReceiptV1, WasmSandboxError> {
-    let mem_len = memory.data_size(&prepared.store);
+    let mem_len = memory.data_size(&invocation.store);
     if input_payload.len() > mem_len {
         return Err(WasmSandboxError::OutOfBoundsMemoryAccess {
             addr: 0,
@@ -173,28 +354,24 @@ fn execute_byte_transform_raw_mem0_v0(
         }
     })?;
     memory
-        .write(&mut prepared.store, 0, input_payload)
+        .write(&mut invocation.store, 0, input_payload)
         .map_err(|_| WasmSandboxError::OutOfBoundsMemoryAccess {
             addr: 0,
             len: input_payload.len(),
             mem_len,
         })?;
 
-    let func = prepared
+    let func = invocation
         .instance
-        .get_func(&prepared.store, export_name)
+        .get_func(&invocation.store, export_name)
         .ok_or_else(|| WasmSandboxError::ExportNotAllowed(export_name.to_string()))?;
     let typed = func
-        .typed::<(i32, i32), i32>(&prepared.store)
+        .typed::<(i32, i32), i32>(&invocation.store)
         .map_err(|_| WasmSandboxError::ExportSignatureMismatch(export_name.to_string()))?;
 
-    let (return_code, fuel_consumed) = call_typed_with_limits(
-        &mut prepared.store,
-        Some(&memory),
-        policy,
-        prepared.started_at,
-        |store| typed.call_resumable(store, (0, input_len_i32)),
-    )?;
+    let (return_code, fuel_consumed) = invocation.call_typed(Some(&memory), policy, |store| {
+        typed.call_resumable(store, (0, input_len_i32))
+    })?;
 
     if return_code < 0 {
         return Err(WasmSandboxError::ExecutionTrap(format!(
@@ -208,11 +385,11 @@ fn execute_byte_transform_raw_mem0_v0(
             max: policy.limits.max_output_bytes,
         });
     }
-    let output_bytes = read_guest_slice(memory.data(&prepared.store), 0, return_code)?;
-    let peak_memory_bytes = memory.data_size(&prepared.store);
+    let output_bytes = read_guest_slice(memory.data(&invocation.store), 0, return_code)?;
+    let peak_memory_bytes = memory.data_size(&invocation.store);
 
     Ok(WasmExecutionReceiptV1 {
-        module_sha256: prepared.module_sha256,
+        module_sha256: invocation.module_sha256,
         fuel_consumed,
         peak_memory_bytes,
         return_code,
@@ -221,7 +398,7 @@ fn execute_byte_transform_raw_mem0_v0(
 }
 
 fn execute_byte_transform_alloc_v1(
-    prepared: &mut PreparedModule,
+    invocation: &mut WasmiInvocationV1,
     memory: Memory,
     policy: &SandboxedExtensionPolicyV1,
     export_name: &str,
@@ -233,37 +410,39 @@ fn execute_byte_transform_alloc_v1(
         return Err(WasmSandboxError::ExportNotAllowed(export_name.to_string()));
     }
 
-    let alloc_func = prepared
+    let alloc_func = invocation
         .instance
-        .get_func(&prepared.store, SWARMTORCH_WASM_ALLOC_EXPORT_V1)
+        .get_func(&invocation.store, SWARMTORCH_WASM_ALLOC_EXPORT_V1)
         .ok_or_else(|| {
             WasmSandboxError::ExportNotAllowed(SWARMTORCH_WASM_ALLOC_EXPORT_V1.to_string())
         })?;
-    let alloc_typed = alloc_func.typed::<i32, i32>(&prepared.store).map_err(|_| {
-        WasmSandboxError::ExportSignatureMismatch(SWARMTORCH_WASM_ALLOC_EXPORT_V1.to_string())
-    })?;
+    let alloc_typed = alloc_func
+        .typed::<i32, i32>(&invocation.store)
+        .map_err(|_| {
+            WasmSandboxError::ExportSignatureMismatch(SWARMTORCH_WASM_ALLOC_EXPORT_V1.to_string())
+        })?;
 
-    let dealloc_func = prepared
+    let dealloc_func = invocation
         .instance
-        .get_func(&prepared.store, SWARMTORCH_WASM_DEALLOC_EXPORT_V1)
+        .get_func(&invocation.store, SWARMTORCH_WASM_DEALLOC_EXPORT_V1)
         .ok_or_else(|| {
             WasmSandboxError::ExportNotAllowed(SWARMTORCH_WASM_DEALLOC_EXPORT_V1.to_string())
         })?;
     let dealloc_typed = dealloc_func
-        .typed::<(i32, i32), ()>(&prepared.store)
+        .typed::<(i32, i32), ()>(&invocation.store)
         .map_err(|_| {
             WasmSandboxError::ExportSignatureMismatch(SWARMTORCH_WASM_DEALLOC_EXPORT_V1.to_string())
         })?;
 
-    let transform_func = prepared
+    let transform_func = invocation
         .instance
-        .get_func(&prepared.store, export_name)
+        .get_func(&invocation.store, export_name)
         .ok_or_else(|| WasmSandboxError::ExportNotAllowed(export_name.to_string()))?;
     let transform_typed = transform_func
-        .typed::<(i32, i32), i64>(&prepared.store)
+        .typed::<(i32, i32), i64>(&invocation.store)
         .map_err(|_| WasmSandboxError::ExportSignatureMismatch(export_name.to_string()))?;
 
-    let initial_mem_len = memory.data_size(&prepared.store);
+    let initial_mem_len = memory.data_size(&invocation.store);
     let input_len_i32 = i32::try_from(input_payload.len()).map_err(|_| {
         WasmSandboxError::OutOfBoundsMemoryAccess {
             addr: 0,
@@ -273,14 +452,10 @@ fn execute_byte_transform_alloc_v1(
     })?;
 
     let in_ptr = if input_len_i32 > 0 {
-        let (ptr, _) = call_typed_with_limits(
-            &mut prepared.store,
-            Some(&memory),
-            policy,
-            prepared.started_at,
-            |store| alloc_typed.call_resumable(store, input_len_i32),
-        )?;
-        let mem_len = memory.data_size(&prepared.store);
+        let (ptr, _) = invocation.call_typed(Some(&memory), policy, |store| {
+            alloc_typed.call_resumable(store, input_len_i32)
+        })?;
+        let mem_len = memory.data_size(&invocation.store);
         if ptr <= 0 {
             return Err(WasmSandboxError::OutOfBoundsMemoryAccess {
                 addr: if ptr < 0 { ptr as u64 } else { 0 },
@@ -303,7 +478,7 @@ fn execute_byte_transform_alloc_v1(
             });
         }
         memory
-            .write(&mut prepared.store, ptr as usize, input_payload)
+            .write(&mut invocation.store, ptr as usize, input_payload)
             .map_err(|_| WasmSandboxError::OutOfBoundsMemoryAccess {
                 addr: ptr as u64,
                 len: input_payload.len(),
@@ -314,15 +489,12 @@ fn execute_byte_transform_alloc_v1(
         0
     };
 
-    let mut peak_memory_bytes = memory.data_size(&prepared.store);
-    let (packed_ret, mut fuel_consumed) = call_typed_with_limits(
-        &mut prepared.store,
-        Some(&memory),
-        policy,
-        prepared.started_at,
-        |store| transform_typed.call_resumable(store, (in_ptr, input_len_i32)),
-    )?;
-    peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&prepared.store));
+    let mut peak_memory_bytes = memory.data_size(&invocation.store);
+    let (packed_ret, mut fuel_consumed) =
+        invocation.call_typed(Some(&memory), policy, |store| {
+            transform_typed.call_resumable(store, (in_ptr, input_len_i32))
+        })?;
+    peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&invocation.store));
 
     let (out_ptr, out_len) = unpack_guest_ptr_len_i64(packed_ret).map_err(|err| match err {
         WasmSandboxError::GuestTransformFailed { code, .. } => {
@@ -335,7 +507,7 @@ fn execute_byte_transform_alloc_v1(
             WasmSandboxError::OutOfBoundsMemoryAccess {
                 addr,
                 len,
-                mem_len: memory.data_size(&prepared.store),
+                mem_len: memory.data_size(&invocation.store),
             }
         }
         other => other,
@@ -353,15 +525,11 @@ fn execute_byte_transform_alloc_v1(
     let output_bytes = if out_len == 0 {
         // Case 1: empty output -> free input once (if allocated), never free (out_ptr, 0).
         if input_len_i32 > 0 {
-            let (_, f) = call_typed_with_limits(
-                &mut prepared.store,
-                Some(&memory),
-                policy,
-                prepared.started_at,
-                |store| dealloc_typed.call_resumable(store, (in_ptr, input_len_i32)),
-            )?;
+            let (_, f) = invocation.call_typed(Some(&memory), policy, |store| {
+                dealloc_typed.call_resumable(store, (in_ptr, input_len_i32))
+            })?;
             fuel_consumed = f;
-            peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&prepared.store));
+            peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&invocation.store));
         }
         Vec::new()
     } else if input_len_i32 > 0 {
@@ -373,16 +541,12 @@ fn execute_byte_transform_alloc_v1(
         if out_ptr == in_ptr && out_len <= input_len_i32 {
             // Case 2: exact or prefix-shortened in-place reuse of input buffer ->
             // read output slice, then free (in_ptr, in_len) ONCE with original input_len_i32!
-            let bytes = read_guest_slice(memory.data(&prepared.store), out_ptr, out_len)?;
-            let (_, f) = call_typed_with_limits(
-                &mut prepared.store,
-                Some(&memory),
-                policy,
-                prepared.started_at,
-                |store| dealloc_typed.call_resumable(store, (in_ptr, input_len_i32)),
-            )?;
+            let bytes = read_guest_slice(memory.data(&invocation.store), out_ptr, out_len)?;
+            let (_, f) = invocation.call_typed(Some(&memory), policy, |store| {
+                dealloc_typed.call_resumable(store, (in_ptr, input_len_i32))
+            })?;
             fuel_consumed = f;
-            peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&prepared.store));
+            peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&invocation.store));
             bytes
         } else if out_end <= in_start || in_end <= out_start {
             // Case 3: disjoint fresh output buffer -> reject null/offset-0 pointer, read slice,
@@ -391,26 +555,18 @@ fn execute_byte_transform_alloc_v1(
                 return Err(WasmSandboxError::OutOfBoundsMemoryAccess {
                     addr: 0,
                     len: out_len_usize,
-                    mem_len: memory.data_size(&prepared.store),
+                    mem_len: memory.data_size(&invocation.store),
                 });
             }
-            let bytes = read_guest_slice(memory.data(&prepared.store), out_ptr, out_len)?;
-            let (_, _) = call_typed_with_limits(
-                &mut prepared.store,
-                Some(&memory),
-                policy,
-                prepared.started_at,
-                |store| dealloc_typed.call_resumable(store, (in_ptr, input_len_i32)),
-            )?;
-            let (_, f) = call_typed_with_limits(
-                &mut prepared.store,
-                Some(&memory),
-                policy,
-                prepared.started_at,
-                |store| dealloc_typed.call_resumable(store, (out_ptr, out_len)),
-            )?;
+            let bytes = read_guest_slice(memory.data(&invocation.store), out_ptr, out_len)?;
+            let (_, _) = invocation.call_typed(Some(&memory), policy, |store| {
+                dealloc_typed.call_resumable(store, (in_ptr, input_len_i32))
+            })?;
+            let (_, f) = invocation.call_typed(Some(&memory), policy, |store| {
+                dealloc_typed.call_resumable(store, (out_ptr, out_len))
+            })?;
             fuel_consumed = f;
-            peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&prepared.store));
+            peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&invocation.store));
             bytes
         } else {
             // Case 4: interior pointer, partial overlap, or overgrown in-place buffer.
@@ -428,24 +584,20 @@ fn execute_byte_transform_alloc_v1(
             return Err(WasmSandboxError::OutOfBoundsMemoryAccess {
                 addr: 0,
                 len: out_len_usize,
-                mem_len: memory.data_size(&prepared.store),
+                mem_len: memory.data_size(&invocation.store),
             });
         }
-        let bytes = read_guest_slice(memory.data(&prepared.store), out_ptr, out_len)?;
-        let (_, f) = call_typed_with_limits(
-            &mut prepared.store,
-            Some(&memory),
-            policy,
-            prepared.started_at,
-            |store| dealloc_typed.call_resumable(store, (out_ptr, out_len)),
-        )?;
+        let bytes = read_guest_slice(memory.data(&invocation.store), out_ptr, out_len)?;
+        let (_, f) = invocation.call_typed(Some(&memory), policy, |store| {
+            dealloc_typed.call_resumable(store, (out_ptr, out_len))
+        })?;
         fuel_consumed = f;
-        peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&prepared.store));
+        peak_memory_bytes = peak_memory_bytes.max(memory.data_size(&invocation.store));
         bytes
     };
 
     Ok(WasmExecutionReceiptV1 {
-        module_sha256: prepared.module_sha256,
+        module_sha256: invocation.module_sha256,
         fuel_consumed,
         peak_memory_bytes,
         return_code: out_len,
@@ -460,20 +612,44 @@ enum ExpectedExportAbi {
     ByteTransformAllocV1,
 }
 
-fn prepare_instance(
+fn prepare_fresh_invocation(
     policy: &SandboxedExtensionPolicyV1,
     wasm_bytes: &[u8],
     export_name: &str,
     expected_abi: ExpectedExportAbi,
-) -> Result<PreparedModule, WasmSandboxError> {
+    #[cfg(test)] engine_observer: Option<&dyn Fn(wasmi::EngineWeak)>,
+) -> Result<WasmiInvocationV1, WasmSandboxError> {
     let module_sha256 = preflight_wasm_extension_v1(policy, wasm_bytes, export_name)?;
     let started_at = Instant::now();
     check_timeout(started_at, policy.limits.timeout_ms)?;
 
-    let engine = shared_hardened_engine();
-    let module = Module::new(engine, wasm_bytes).map_err(map_compile_error)?;
+    // Central ownership invariant (`ADR-0025`): each `Engine` receives at most one module
+    // compilation attempt so compiled `CodeMap` storage is reclaimed when the engine drops.
+    let engine = build_hardened_engine();
+    #[cfg(test)]
+    if let Some(observer) = engine_observer {
+        observer(engine.weak());
+    }
+    let module = Module::new(&engine, wasm_bytes).map_err(map_compile_error)?;
+    drop(engine);
     check_timeout(started_at, policy.limits.timeout_ms)?;
 
+    WasmiInvocationV1::instantiate_from_module(
+        module_sha256,
+        module,
+        policy,
+        export_name,
+        expected_abi,
+        started_at,
+    )
+}
+
+fn validate_module_for_policy(
+    module: &Module,
+    policy: &SandboxedExtensionPolicyV1,
+    export_name: &str,
+    expected_abi: ExpectedExportAbi,
+) -> Result<(), WasmSandboxError> {
     if let Some(import) = module.imports().next() {
         return Err(WasmSandboxError::ForbiddenImport {
             module: import.module().to_string(),
@@ -603,119 +779,7 @@ fn prepare_instance(
             "byte-transform export '{export_name}' requires an exported linear memory"
         )));
     }
-
-    let max_memory_bytes = usize::try_from(policy.limits.max_memory_pages)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(WASM_PAGE_BYTES);
-    let store_limits = StoreLimitsBuilder::new()
-        .memory_size(max_memory_bytes)
-        .table_elements(policy.limits.max_table_elements as usize)
-        .memories(policy.limits.max_memories.min(1) as usize)
-        .tables(policy.limits.max_tables.min(1) as usize)
-        .instances(1)
-        .trap_on_grow_failure(policy.limits.trap_on_grow_failure)
-        .build();
-
-    let mut store = Store::new(engine, store_limits);
-    store.limiter(|limits| limits);
-    let start_fuel_cap = policy.limits.max_fuel.min(policy.limits.max_start_fuel);
-    store
-        .set_fuel(start_fuel_cap)
-        .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
-
-    let linker = Linker::<StoreLimits>::new(engine);
-    let instance = linker
-        .instantiate_and_start(&mut store, &module)
-        .map_err(|err| map_instantiation_error(err, policy, start_fuel_cap))?;
-
-    check_timeout(started_at, policy.limits.timeout_ms)?;
-    let unspent_start_fuel = store.get_fuel().unwrap_or(0);
-    let start_consumed = start_fuel_cap.saturating_sub(unspent_start_fuel);
-    let remaining_after_start = policy.limits.max_fuel.saturating_sub(start_consumed);
-    store
-        .set_fuel(remaining_after_start)
-        .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
-
-    Ok(PreparedModule {
-        module_sha256,
-        started_at,
-        store,
-        instance,
-    })
-}
-
-fn find_single_memory(instance: &Instance, store: &Store<StoreLimits>) -> Option<Memory> {
-    if let Some(Extern::Memory(mem)) = instance.get_export(store, "memory") {
-        return Some(mem);
-    }
-    for export in instance.exports(store) {
-        if let Some(mem) = export.into_memory() {
-            return Some(mem);
-        }
-    }
-    None
-}
-
-fn call_typed_with_limits<R, F>(
-    store: &mut Store<StoreLimits>,
-    memory: Option<&Memory>,
-    policy: &SandboxedExtensionPolicyV1,
-    started_at: Instant,
-    invoke: F,
-) -> Result<(R, u64), WasmSandboxError>
-where
-    R: wasmi::WasmResults,
-    F: FnOnce(&mut Store<StoreLimits>) -> Result<TypedResumableCall<R>, wasmi::Error>,
-{
-    check_timeout(started_at, policy.limits.timeout_ms)?;
-    let fuel_limit = policy.limits.max_fuel;
-    let total_available = store.get_fuel().unwrap_or(0);
-    let mut remaining_budget = total_available;
-    let first_slice = remaining_budget.min(FUEL_SLICE_UNITS);
-    remaining_budget -= first_slice;
-    store
-        .set_fuel(first_slice)
-        .map_err(|e| WasmSandboxError::ExecutionTrap(e.to_string()))?;
-
-    let mut step = invoke(store);
-    loop {
-        match step {
-            Ok(TypedResumableCall::Finished(val)) => {
-                let unspent_in_slice = store.get_fuel().unwrap_or(0);
-                let total_remaining = remaining_budget.saturating_add(unspent_in_slice);
-                store
-                    .set_fuel(total_remaining)
-                    .map_err(|e| WasmSandboxError::ExecutionTrap(e.to_string()))?;
-                let fuel_consumed = fuel_limit.saturating_sub(total_remaining);
-                return Ok((val, fuel_consumed));
-            }
-            Ok(TypedResumableCall::OutOfFuel(invocation)) => {
-                check_timeout(started_at, policy.limits.timeout_ms)?;
-                let unspent_in_slice = store.get_fuel().unwrap_or(0);
-                if remaining_budget == 0 {
-                    return Err(WasmSandboxError::OutOfFuel {
-                        consumed: fuel_limit.saturating_sub(unspent_in_slice),
-                        limit: fuel_limit,
-                    });
-                }
-                let next_slice = remaining_budget.min(FUEL_SLICE_UNITS);
-                remaining_budget -= next_slice;
-                let refilled = unspent_in_slice.saturating_add(next_slice);
-                store
-                    .set_fuel(refilled)
-                    .map_err(|e| WasmSandboxError::ExecutionTrap(e.to_string()))?;
-                step = invocation.resume(&mut *store);
-            }
-            Ok(TypedResumableCall::HostTrap(trap)) => {
-                return Err(WasmSandboxError::ExecutionTrap(format!(
-                    "unexpected host trap in zero-import sandbox: {trap:?}"
-                )));
-            }
-            Err(err) => {
-                return Err(map_execution_error(err, store, memory, policy));
-            }
-        }
-    }
+    Ok(())
 }
 
 fn check_timeout(started_at: Instant, limit_ms: u64) -> Result<(), WasmSandboxError> {
@@ -741,6 +805,7 @@ fn build_hardened_engine() -> Engine {
     config.wasm_custom_page_sizes(false);
     config.set_min_stack_height(DEFAULT_WASM_MIN_STACK_HEIGHT_BYTES);
     config.set_max_stack_height(DEFAULT_WASM_MAX_STACK_HEIGHT_BYTES);
+    config.set_max_cached_stacks(DEFAULT_WASM_MAX_CACHED_STACKS);
     config.set_max_recursion_depth(DEFAULT_WASM_MAX_CALL_DEPTH);
     config.enforced_limits(EnforcedLimits::strict());
     Engine::new(&config)
@@ -1782,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn wasmi_enforces_64kib_value_stack_height_below_call_depth_and_reuses_shared_engine() {
+    fn wasmi_enforces_64kib_value_stack_height_below_call_depth_and_concurrent_isolation() {
         let exec = WasmiExtensionExecutorV1::new();
 
         // Depth-8 recursion where each frame allocates 1,500 i64 locals (~12 KiB/frame):
@@ -1836,7 +1901,7 @@ mod tests {
             "expected value stack overflow ExecutionTrap before fuel/recursion exhaustion, got {err:?}"
         );
 
-        // Concurrent reuse of the shared OnceLock<Engine> across threads must remain isolated and deterministic.
+        // Concurrent per-call hardened Engine execution across threads must remain isolated and deterministic.
         let byte_mod = Arc::new(build_ascii_xor_wasm());
         let byte_policy = Arc::new(SandboxedExtensionPolicyV1::with_allowed_hash(
             SandboxedExtensionPolicyV1::sha256_module(&byte_mod),
@@ -4050,6 +4115,148 @@ mod tests {
                     if msg.contains("requires an exported linear memory")
             ),
             "missing exported linear memory must fail BEFORE executing (start), got {no_mem_err:?}"
+        );
+    }
+
+    #[test]
+    fn wave17a4_step1_fresh_engine_reclaims_on_success_compile_failure_and_post_compile_rejection()
+    {
+        use std::sync::Mutex;
+
+        let exec = WasmiExtensionExecutorV1::new();
+
+        // 1. Uncached successful scalar call releases its private Engine once invocation drops.
+        let scalar_wasm = build_single_export_wasm(
+            &[0x7f],
+            &[0x7f],
+            None,
+            0,
+            "inc",
+            &[0x20, 0x00, 0x41, 0x01, 0x6a],
+        );
+        let scalar_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&scalar_wasm),
+        );
+        let weak_slot: Mutex<Option<wasmi::EngineWeak>> = Mutex::new(None);
+        let observer = |w: wasmi::EngineWeak| {
+            // Engine MUST be alive when created inside prepare_fresh_invocation.
+            assert!(w.upgrade().is_some());
+            *weak_slot.lock().unwrap() = Some(w);
+        };
+        let (ret, receipt) = exec
+            .execute_scalar_i32_inner(&scalar_policy, &scalar_wasm, "inc", 41, Some(&observer))
+            .expect("valid scalar invocation must succeed");
+        assert_eq!(ret, 42);
+        assert_eq!(receipt.return_code, 42);
+        let w_success = weak_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("engine observer must be invoked");
+        assert!(
+            w_success.upgrade().is_none(),
+            "uncached successful call must release its private Engine after invocation drops"
+        );
+
+        // 2. Uncached successful byte-transform call also releases its private Engine on return.
+        let raw_wasm = build_single_export_wasm(
+            &[0x7f, 0x7f],
+            &[0x7f],
+            Some((1, Some(1))),
+            0,
+            "echo",
+            &[0x20, 0x01],
+        );
+        let raw_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&raw_wasm),
+        );
+        let raw_receipt = exec
+            .execute_byte_transform_inner(&raw_policy, &raw_wasm, "echo", b"hi", Some(&observer))
+            .expect("valid raw byte-transform invocation must succeed");
+        assert_eq!(raw_receipt.output_bytes, b"hi");
+        let w_raw = weak_slot.lock().unwrap().take().unwrap();
+        assert!(
+            w_raw.upgrade().is_none(),
+            "uncached byte-transform call must release its private Engine after drop"
+        );
+
+        // 3. Compilation failure (malformed section after valid header) releases its private Engine.
+        let mut malformed = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
+        malformed.extend_from_slice(&[0x01, 0x7f, 0x00]); // declared len 127, truncated body
+        let malformed_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&malformed),
+        );
+        let err = exec
+            .execute_scalar_i32_inner(&malformed_policy, &malformed, "inc", 0, Some(&observer))
+            .unwrap_err();
+        assert_eq!(err, WasmSandboxError::MalformedSectionOrLeb128);
+        let w_compile_fail = weak_slot.lock().unwrap().take().unwrap();
+        assert!(
+            w_compile_fail.upgrade().is_none(),
+            "failed compilation must release its private Engine with zero shared retention"
+        );
+
+        // 4. Post-compilation policy rejection (forbidden import & wrong export signature)
+        //    releases its private Engine.
+        let mut import_wasm = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
+        push_section(&mut import_wasm, 1, &[1, 0x60, 0, 0]);
+        let mut sec2 = vec![1];
+        push_name(&mut sec2, "env");
+        push_name(&mut sec2, "host_fn");
+        sec2.extend_from_slice(&[0x00, 0x00]);
+        push_section(&mut import_wasm, 2, &sec2);
+        let import_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&import_wasm),
+        );
+        let imp_err = exec
+            .execute_scalar_i32_inner(&import_policy, &import_wasm, "inc", 0, Some(&observer))
+            .unwrap_err();
+        assert!(matches!(imp_err, WasmSandboxError::ForbiddenImport { .. }));
+        let w_import_fail = weak_slot.lock().unwrap().take().unwrap();
+        assert!(
+            w_import_fail.upgrade().is_none(),
+            "post-compilation ForbiddenImport rejection must release its private Engine"
+        );
+
+        // 5. Wrong export signature rejection releases its private Engine.
+        let sig_err = exec
+            .execute_scalar_i32_inner(&raw_policy, &raw_wasm, "echo", 0, Some(&observer))
+            .unwrap_err();
+        assert_eq!(
+            sig_err,
+            WasmSandboxError::ExportSignatureMismatch("echo".to_string())
+        );
+        let w_sig_fail = weak_slot.lock().unwrap().take().unwrap();
+        assert!(
+            w_sig_fail.upgrade().is_none(),
+            "post-compilation ExportSignatureMismatch rejection must release its private Engine"
+        );
+
+        // 6. Instantiation / start trap rejection releases its private Engine.
+        let mut trap_start = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
+        push_section(&mut trap_start, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0]);
+        push_section(&mut trap_start, 3, &[2, 0, 1]);
+        let mut sec7 = vec![1];
+        push_name(&mut sec7, "inc");
+        sec7.extend_from_slice(&[0x00, 0x00]);
+        push_section(&mut trap_start, 7, &sec7);
+        push_section(&mut trap_start, 8, &[1]); // start -> func 1
+        push_section(
+            &mut trap_start,
+            10,
+            &[2, 4, 0, 0x20, 0x00, 0x0b, 3, 0, 0x00, 0x0b],
+        );
+        let trap_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&trap_start),
+        );
+        let start_err = exec
+            .execute_scalar_i32_inner(&trap_policy, &trap_start, "inc", 1, Some(&observer))
+            .unwrap_err();
+        assert!(matches!(start_err, WasmSandboxError::ExecutionTrap(_)));
+        let w_start_fail = weak_slot.lock().unwrap().take().unwrap();
+        assert!(
+            w_start_fail.upgrade().is_none(),
+            "failed start instantiation must release its private Engine"
         );
     }
 }

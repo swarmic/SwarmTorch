@@ -25,12 +25,16 @@ jobs:
         rust: [stable, "1.81", "1.75"]
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
+
+      - name: Version cohort & adapter inventory gate (stable only)
+        if: matrix.rust == 'stable'
+        run: bash .github/scripts/check-workspace-versions.sh
 
       - name: Build (stable workspace)
         if: matrix.rust == 'stable'
@@ -78,11 +82,11 @@ jobs:
         if: matrix.rust == 'stable'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-      - name: Docs (stable only, deny warnings)
+      - name: Docs (stable only, all-features, deny warnings)
         if: matrix.rust == 'stable'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps --locked
+        run: cargo doc --workspace --all-features --no-deps --locked
 
       - name: no_std & radio feature matrix gate (stable only)
         if: matrix.rust == 'stable'
@@ -106,11 +110,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
 
       - name: Install supply-chain tools
         run: |
@@ -134,35 +138,56 @@ jobs:
             fi
           fi
 
-      - name: cargo deny (blocking)
-        run: cargo deny check
+      - name: cargo deny root workspace (blocking, all-features, locked)
+        run: cargo deny --all-features --locked check
 
-      - name: cargo deny standalone adapters (blocking)
+      - name: cargo deny standalone adapters (blocking, narrow per-adapter configs)
         run: |
-          cargo deny --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-features --locked check
-          cargo deny --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-features --locked check
-          cargo deny --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-features --locked check
-          cargo deny --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-features --locked check
-          cargo deny --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all-features --locked check
-          cargo deny --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-features --locked check
+          cargo deny --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-features --locked check --config adapters/swarm-torch-runtime-embassy/deny.toml
+          cargo deny --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-features --locked check --config adapters/swarm-torch-wasm/deny.toml
+          cargo deny --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-features --locked check --config adapters/swarm-torch-mcp/deny.toml
+          cargo deny --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-features --locked check --config adapters/swarm-torch-transport-iroh/deny.toml
+          cargo deny --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all-features --locked check --config adapters/swarm-torch-transport-zenoh/deny.toml
+          cargo deny --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-features --locked check --config adapters/swarm-torch-backends/deny.toml
 
-      - name: cargo audit (blocking)
+      - name: cargo audit all 7 lockfiles (blocking)
         # Isolated DB path: cargo-deny leaves a non-git advisory layout under
         # ~/.cargo that cargo-audit (gix) refuses to clone into.
-        run: cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db"
+        # Adapter-scoped ignores are governed by supply-chain/adapter-advisory-exceptions.md.
+        run: |
+          cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db" --file Cargo.lock
+          cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db" --file adapters/swarm-torch-runtime-embassy/Cargo.lock
+          cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db" --file adapters/swarm-torch-wasm/Cargo.lock
+          cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db" --file adapters/swarm-torch-mcp/Cargo.lock
+          cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db" --file adapters/swarm-torch-transport-iroh/Cargo.lock
+          cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db" --file adapters/swarm-torch-transport-zenoh/Cargo.lock \
+            --ignore RUSTSEC-2026-0041
+          cargo audit --db "${RUNNER_TEMP}/rustsec-advisory-db" --file adapters/swarm-torch-backends/Cargo.lock \
+            --ignore RUSTSEC-2026-0367 \
+            --ignore RUSTSEC-2026-0368 \
+            --ignore RUSTSEC-2026-0369 \
+            --ignore RUSTSEC-2026-0429 \
+            --ignore RUSTSEC-2026-0545 \
+            --ignore RUSTSEC-2026-0546 \
+            --ignore RUSTSEC-2026-0547 \
+            --ignore RUSTSEC-2026-0548 \
+            --ignore RUSTSEC-2026-0403
 
-      - name: cargo vet (blocking)
-        run: cargo vet
+      - name: cargo vet (blocking, locked imports)
+        run: cargo vet --locked
+
+      - name: Supply-chain exception register & negative-control policy gate
+        run: bash .github/scripts/check-supply-chain-policy.sh
 
   windows_artifact_trust:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
 
       - name: Build workspace (Windows)
         run: cargo build --workspace --verbose --locked
@@ -177,12 +202,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: stable
           targets: thumbv6m-none-eabi,thumbv7em-none-eabihf,riscv32imc-unknown-none-elf
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
 
       - name: Check core minimal no_std (Cortex-M0+ thumbv6m)
         run: cargo check -p swarm-torch-core --target thumbv6m-none-eabi --no-default-features --locked
@@ -212,15 +237,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: stable
-          components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
 
-      - name: Lockfile gate (every --locked manifest has its Cargo.lock committed)
-        run: bash .github/scripts/check-locked-lockfiles.sh
+      - name: Lockfile & version-cohort gate (all 6 adapters & 7 lockfiles)
+        run: |
+          bash .github/scripts/check-locked-lockfiles.sh
+          bash .github/scripts/check-workspace-versions.sh
 
       # Each lane runs even if an earlier lane failed, so one broken adapter can
       # never hide the others behind `skipped`.
@@ -229,8 +256,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          cargo fmt --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all -- --check
+          cargo clippy --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --locked 2>&1 | tee "$RUNNER_TEMP/embassy.log"
           cargo clippy --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-targets --all-features --locked -- -D warnings
-          cargo test --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-features --locked 2>&1 | tee "$RUNNER_TEMP/embassy.log"
+          cargo test --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-features --locked 2>&1 | tee -a "$RUNNER_TEMP/embassy.log"
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-features --no-deps --locked
           # Declared rust-version = "1.88" (`heapless 0.9.4` + `embassy-executor 0.10.0` / `embassy-time 0.5.1`).
           rustup toolchain install 1.88.0 --profile minimal --no-self-update
           cargo +1.88.0 check --manifest-path adapters/swarm-torch-runtime-embassy/Cargo.toml --all-targets --all-features --locked
@@ -240,9 +271,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          cargo fmt --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all -- --check
           cargo clippy --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-targets --all-features --locked -- -D warnings
-          cargo test --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-features --locked 2>&1 | tee "$RUNNER_TEMP/wasm.log"
-          # Declared rust-version = "1.86" (`wasmi 2.0`).
+          cargo test --manifest-path adapters/swarm-torch-wasm/Cargo.toml --locked 2>&1 | tee "$RUNNER_TEMP/wasm.log"
+          cargo test --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-features --locked 2>&1 | tee -a "$RUNNER_TEMP/wasm.log"
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-features --no-deps --locked
+          # Declared rust-version = "1.86" (`wasmi 2.0.3`).
           rustup toolchain install 1.86.0 --profile minimal --no-self-update
           cargo +1.86.0 check --manifest-path adapters/swarm-torch-wasm/Cargo.toml --all-targets --all-features --locked
 
@@ -251,8 +285,11 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          cargo fmt --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all -- --check
           cargo clippy --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-targets --all-features --locked -- -D warnings
-          cargo test --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-features --locked 2>&1 | tee "$RUNNER_TEMP/mcp.log"
+          cargo test --manifest-path adapters/swarm-torch-mcp/Cargo.toml --locked 2>&1 | tee "$RUNNER_TEMP/mcp.log"
+          cargo test --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-features --locked 2>&1 | tee -a "$RUNNER_TEMP/mcp.log"
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-features --no-deps --locked
           # Declared rust-version = "1.88" (`rmcp 3.11`, Wave 15 decision A3).
           rustup toolchain install 1.88.0 --profile minimal --no-self-update
           cargo +1.88.0 check --manifest-path adapters/swarm-torch-mcp/Cargo.toml --all-targets --all-features --locked
@@ -262,8 +299,11 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          cargo fmt --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all -- --check
           cargo clippy --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-targets --all-features --locked -- -D warnings
-          cargo test --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-features --locked 2>&1 | tee "$RUNNER_TEMP/iroh.log"
+          cargo test --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --locked 2>&1 | tee "$RUNNER_TEMP/iroh.log"
+          cargo test --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-features --locked 2>&1 | tee -a "$RUNNER_TEMP/iroh.log"
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-features --no-deps --locked
           # Declared rust-version = "1.91" (`iroh 1.4`).
           rustup toolchain install 1.91.0 --profile minimal --no-self-update
           cargo +1.91.0 check --manifest-path adapters/swarm-torch-transport-iroh/Cargo.toml --all-targets --all-features --locked
@@ -273,8 +313,11 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          cargo fmt --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all -- --check
           cargo clippy --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all-targets --all-features --locked -- -D warnings
-          cargo test --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all-features --locked 2>&1 | tee "$RUNNER_TEMP/zenoh.log"
+          cargo test --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --locked 2>&1 | tee "$RUNNER_TEMP/zenoh.log"
+          cargo test --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all-features --locked 2>&1 | tee -a "$RUNNER_TEMP/zenoh.log"
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all-features --no-deps --locked
           # Declared rust-version = "1.88" (keeps `time` patched for RUSTSEC-2026-0009).
           rustup toolchain install 1.88.0 --profile minimal --no-self-update
           cargo +1.88.0 check --manifest-path adapters/swarm-torch-transport-zenoh/Cargo.toml --all-targets --all-features --locked
@@ -284,10 +327,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          cargo fmt --manifest-path adapters/swarm-torch-backends/Cargo.toml --all -- --check
           cargo clippy --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path adapters/swarm-torch-backends/Cargo.toml --locked 2>&1 | tee "$RUNNER_TEMP/backends.log"
           cargo clippy --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-targets --all-features --locked -- -D warnings
           cargo test --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-features --locked 2>&1 | tee -a "$RUNNER_TEMP/backends.log"
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-features --no-deps --locked
           # Declared rust-version = "1.92" (`burn 0.21`, Wave 15 decision A5).
           rustup toolchain install 1.92.0 --profile minimal --no-self-update
           cargo +1.92.0 check --manifest-path adapters/swarm-torch-backends/Cargo.toml --all-targets --all-features --locked

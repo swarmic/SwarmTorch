@@ -1,0 +1,40 @@
+# cargo-deny configuration for adapters/swarm-torch-transport-zenoh
+# Enforces yanked=deny, unsound=all, unused-ignored-advisory=deny, and the minimal verified
+# permissive SPDX allowlist required by zenoh 1.10.2.
+# All advisory ignores are governed by supply-chain/adapter-advisory-exceptions.md.
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
+unused-ignored-advisory = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0041", reason = "lz4_flex 0.10.0 block decompression bug via zenoh-transport 1.10.2; transport_compression feature is disabled (only transport_tcp enabled). See supply-chain/adapter-advisory-exceptions.md." },
+]
+
+[licenses]
+allow = [
+    "MPL-2.0",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -4,13 +4,18 @@
 [cargo-vet]
 version = "0.10"
 
+[imports.bytecode-alliance]
+url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml"
+
+[imports.google]
+url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
+
+[imports.mozilla]
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
 [[exemptions.aho-corasick]]
 version = "1.1.4"
 criteria = "safe-to-deploy"
-
-[[exemptions.anes]]
-version = "0.1.6"
-criteria = "safe-to-run"
 
 [[exemptions.anstyle]]
 version = "1.0.13"
@@ -32,33 +37,13 @@ criteria = "safe-to-deploy"
 version = "0.10.4"
 criteria = "safe-to-deploy"
 
-[[exemptions.bumpalo]]
-version = "3.19.1"
-criteria = "safe-to-run"
-
 [[exemptions.bytes]]
 version = "1.11.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.cast]]
-version = "0.3.0"
-criteria = "safe-to-run"
-
 [[exemptions.cfg-if]]
 version = "1.0.4"
 criteria = "safe-to-deploy"
-
-[[exemptions.ciborium]]
-version = "0.2.2"
-criteria = "safe-to-run"
-
-[[exemptions.ciborium-io]]
-version = "0.2.2"
-criteria = "safe-to-run"
-
-[[exemptions.ciborium-ll]]
-version = "0.2.2"
-criteria = "safe-to-run"
 
 [[exemptions.clap]]
 version = "4.5.54"
@@ -71,10 +56,6 @@ criteria = "safe-to-run"
 [[exemptions.clap_lex]]
 version = "0.7.6"
 criteria = "safe-to-run"
-
-[[exemptions.cobs]]
-version = "0.3.0"
-criteria = "safe-to-deploy"
 
 [[exemptions.const-oid]]
 version = "0.9.6"
@@ -124,28 +105,12 @@ criteria = "safe-to-deploy"
 version = "0.1.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.der]]
-version = "0.7.10"
-criteria = "safe-to-deploy"
-
 [[exemptions.digest]]
 version = "0.10.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.ed25519]]
 version = "2.2.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.either]]
-version = "1.15.0"
-criteria = "safe-to-run"
-
-[[exemptions.embedded-io]]
-version = "0.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.embedded-io]]
-version = "0.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.errno]]
@@ -172,10 +137,6 @@ criteria = "safe-to-run"
 version = "0.4.17"
 criteria = "safe-to-run"
 
-[[exemptions.itertools]]
-version = "0.10.5"
-criteria = "safe-to-run"
-
 [[exemptions.itoa]]
 version = "1.0.17"
 criteria = "safe-to-deploy"
@@ -200,21 +161,9 @@ criteria = "safe-to-deploy"
 version = "1.2.5"
 criteria = "safe-to-deploy"
 
-[[exemptions.num-traits]]
-version = "0.2.19"
-criteria = "safe-to-run"
-
 [[exemptions.once_cell]]
 version = "1.21.3"
 criteria = "safe-to-run"
-
-[[exemptions.oorandom]]
-version = "11.1.5"
-criteria = "safe-to-run"
-
-[[exemptions.pin-project-lite]]
-version = "0.2.16"
-criteria = "safe-to-deploy"
 
 [[exemptions.pkcs8]]
 version = "0.10.2"
@@ -240,10 +189,6 @@ criteria = "safe-to-deploy"
 version = "1.0.43"
 criteria = "safe-to-deploy"
 
-[[exemptions.rand_core]]
-version = "0.6.4"
-criteria = "safe-to-deploy"
-
 [[exemptions.rayon]]
 version = "1.11.0"
 criteria = "safe-to-run"
@@ -264,20 +209,12 @@ criteria = "safe-to-deploy"
 version = "0.8.8"
 criteria = "safe-to-deploy"
 
-[[exemptions.rustc_version]]
-version = "0.4.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.rustix]]
 version = "1.1.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.rustversion]]
 version = "1.0.22"
-criteria = "safe-to-run"
-
-[[exemptions.same-file]]
-version = "1.0.6"
 criteria = "safe-to-run"
 
 [[exemptions.semver]]
@@ -331,10 +268,6 @@ criteria = "safe-to-deploy"
 [[exemptions.thiserror-impl]]
 version = "2.0.17"
 criteria = "safe-to-deploy"
-
-[[exemptions.tinytemplate]]
-version = "1.2.1"
-criteria = "safe-to-run"
 
 [[exemptions.tokio]]
 version = "1.53.3"
@@ -403,10 +336,6 @@ criteria = "safe-to-run"
 [[exemptions.zerocopy-derive]]
 version = "0.8.33"
 criteria = "safe-to-run"
-
-[[exemptions.zeroize]]
-version = "1.8.2"
-criteria = "safe-to-deploy"
 
 [[exemptions.zmij]]
 version = "1.0.12"

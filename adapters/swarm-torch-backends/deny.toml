@@ -1,0 +1,47 @@
+# cargo-deny configuration for adapters/swarm-torch-backends
+# Enforces yanked=deny, unsound=all, unused-ignored-advisory=deny, and the minimal verified
+# permissive SPDX allowlist required by burn 0.21.0 + candle 0.10.2.
+# All advisory ignores are governed by supply-chain/adapter-advisory-exceptions.md.
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
+unused-ignored-advisory = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0367", reason = "zip 7.4.0 extraction bug via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+    { id = "RUSTSEC-2026-0368", reason = "zip 7.4.0 symlink extraction bug via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+    { id = "RUSTSEC-2026-0369", reason = "zip 7.4.0 symlink chmod bug via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+    { id = "RUSTSEC-2026-0429", reason = "zip 7.4.0 symlink OOM abort via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+    { id = "RUSTSEC-2026-0545", reason = "zip 7.4.0 AES truncation bug via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+    { id = "RUSTSEC-2026-0546", reason = "zip 7.4.0 chained-symlink extraction bug via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+    { id = "RUSTSEC-2026-0547", reason = "zip 7.4.0 legacy decoder preallocation bug via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+    { id = "RUSTSEC-2026-0548", reason = "zip 7.4.0 local-vs-central header mismatch via candle-core 0.10.2 (.npz support); SwarmTorch uses SafeTensors only and never invokes zip extraction. See supply-chain/adapter-advisory-exceptions.md." },
+]
+
+[licenses]
+allow = [
+    "MPL-2.0",
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

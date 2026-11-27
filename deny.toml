@@ -1,14 +1,15 @@
-# cargo-deny configuration
+# cargo-deny configuration (root workspace)
 # See: https://embarkstudios.github.io/cargo-deny/
 
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# cargo-deny 0.19 expects scope selection for unmaintained and unsound checks.
-# Use full graph coverage for unmaintained and workspace scope for unsound.
+yanked = "deny"
 unmaintained = "all"
-unsound = "workspace"
-# RUSTSEC-2025-0141 retired in Wave 9; RUSTSEC-2026-0441 retired in 17A-2; RUSTSEC-2026-0386 retired in 17A-3 (tokio >= 1.53.3).
+unsound = "all"
+unused-ignored-advisory = "deny"
+# Root workspace maintains zero advisory ignores.
+# Retired history: RUSTSEC-2025-0141 (Wave 9), RUSTSEC-2026-0441 (17A-2), RUSTSEC-2026-0386 (17A-3, tokio >= 1.53.3).
 ignore = []
 
 [licenses]
@@ -27,10 +28,6 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
-# Deny specific crates if needed:
-# deny = [
-#     { name = "some-crate", reason = "security concern" }
-# ]
 
 [sources]
 unknown-registry = "deny"

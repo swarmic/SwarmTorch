@@ -1,6 +1,6 @@
 [package]
 name = "swarm-torch-runtime-embassy"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 edition = "2021"
 # Verified across the complete resolved graph (`heapless 0.9.4` declares Rust 1.88;
 # `embassy-executor 0.10.0` and `embassy-time 0.5.1` declare edition 2024).
@@ -27,7 +27,7 @@ std-test = [
 ]
 
 [dependencies]
-swarm-torch-runtime = { path = "../../swarm-torch-runtime", default-features = false }
+swarm-torch-runtime = { path = "../../swarm-torch-runtime", version = "=0.3.0-alpha.17", default-features = false }
 embassy-executor = { version = "0.10.0", default-features = false }
 embassy-time = { version = "0.5.1", default-features = false }
 embassy-time-driver = { version = "0.2.2", default-features = false }

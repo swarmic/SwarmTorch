@@ -31,8 +31,6 @@ udp-transport = ["std", "dep:tokio", "tokio/net", "tokio/time", "tokio/sync"]
 # Hardware-agnostic no_std radio packet transports (HAL traits + simulated link tests; physical RF drivers out of tree)
 ble-transport = []
 lora-transport = []
-# Reserved Cargo feature flag for future WiFi transport (deferred).
-wifi-transport = []
 
 [dependencies]
 swarm-torch-core = { workspace = true }

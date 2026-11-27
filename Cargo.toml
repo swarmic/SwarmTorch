@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SwarmTorch Contributors"]
@@ -35,18 +35,12 @@ postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 
 # Async runtimes (narrow feature selection per crate; no workspace-wide "full")
 # Embassy runtime lives in isolated `adapters/swarm-torch-runtime-embassy` (`ADR-0002`, `ADR-0003`).
-tokio = { version = "1.35", default-features = false }
+# Floor 1.53.3 remediates RUSTSEC-2026-0386 while preserving Rust 1.75/1.81 MSRV.
+tokio = { version = "1.53.3", default-features = false }
 
 # Cryptography
 ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false }
-
-# Logging and telemetry
-tracing = { version = "0.1", default-features = false }
-defmt = "0.3"
-
-# Error handling
-thiserror = "1.0"
 
 # Filesystem advisory locking (std-only; MSRV 1.75)
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }
@@ -54,11 +48,11 @@ fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 # Testing
 criterion = { version = "0.5", features = ["html_reports"] }
 
-# Internal crates
-swarm-torch-core = { path = "swarm-torch-core", version = "0.1.0", default-features = false }
-swarm-torch-net = { path = "swarm-torch-net", version = "0.1.0", default-features = false }
-swarm-torch-runtime = { path = "swarm-torch-runtime", version = "0.1.0", default-features = false }
-swarm-torch-models = { path = "swarm-torch-models", version = "0.1.0", default-features = false }
+# Internal crates (coordinated prerelease cohort pins)
+swarm-torch-core = { path = "swarm-torch-core", version = "=0.3.0-alpha.17", default-features = false }
+swarm-torch-net = { path = "swarm-torch-net", version = "=0.3.0-alpha.17", default-features = false }
+swarm-torch-runtime = { path = "swarm-torch-runtime", version = "=0.3.0-alpha.17", default-features = false }
+swarm-torch-models = { path = "swarm-torch-models", version = "=0.3.0-alpha.17", default-features = false }
 
 [profile.release]
 lto = true

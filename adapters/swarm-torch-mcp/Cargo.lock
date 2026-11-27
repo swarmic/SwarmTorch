@@ -889,7 +889,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swarm-torch"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 dependencies = [
  "fs4",
  "regex",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-torch-core"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-torch-mcp"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 dependencies = [
  "rmcp",
  "serde",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-torch-models"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 dependencies = [
  "postcard",
  "serde",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-torch-net"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 dependencies = [
  "postcard",
  "serde",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-torch-runtime"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 dependencies = [
  "portable-atomic",
 ]

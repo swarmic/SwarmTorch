@@ -31,17 +31,14 @@ bulyan = ["krum"]
 trimmed-mean = []
 robust-aggregation = ["krum", "bulyan", "trimmed-mean"]
 
-# Telemetry
-telemetry = ["tracing"]
-defmt = ["dep:defmt"]
+# Telemetry (gates offline-first `telemetry` re-export surface without pulling external tracing deps)
+telemetry = []
 
 [dependencies]
 serde = { workspace = true }
 postcard = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
-tracing = { workspace = true, optional = true }
-defmt = { workspace = true, optional = true }
 
 # no_std compatible random
 rand_core = { version = "0.6", default-features = false }

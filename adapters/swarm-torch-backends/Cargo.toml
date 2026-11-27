@@ -1,6 +1,6 @@
 [package]
 name = "swarm-torch-backends"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 edition = "2021"
 # `burn 0.21` (`real-burn`) declares edition 2024 / Rust 1.92 (Wave 15 decision A5).
 rust-version = "1.92"
@@ -10,8 +10,6 @@ description = "Isolated external DL framework adapter bridges (Burn / Candle) fo
 
 [features]
 default = []
-burn = []
-candle = []
 real-burn = ["dep:burn"]
 real-burn-wgpu = ["real-burn", "dep:burn-wgpu", "dep:cubecl", "dep:wgpu"]
 real-candle = ["dep:candle-core", "dep:candle-nn"]
@@ -25,5 +23,5 @@ cubecl = { version = "0.10.0", optional = true, default-features = false, featur
 wgpu = { version = "29.0.4", optional = true }
 candle-core = { version = "0.10.2", optional = true }
 candle-nn = { version = "0.10.2", optional = true }
-swarm-torch-core = { path = "../../swarm-torch-core" }
-swarm-torch-models = { path = "../../swarm-torch-models" }
+swarm-torch-core = { path = "../../swarm-torch-core", version = "=0.3.0-alpha.17" }
+swarm-torch-models = { path = "../../swarm-torch-models", version = "=0.3.0-alpha.17" }

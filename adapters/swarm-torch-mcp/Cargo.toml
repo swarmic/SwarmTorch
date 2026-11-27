@@ -1,6 +1,6 @@
 [package]
 name = "swarm-torch-mcp"
-version = "0.1.0"
+version = "0.3.0-alpha.17"
 edition = "2021"
 # `rmcp 3.11` declares rust-version 1.88 (Wave 15 decision A3).
 # Regenerate Cargo.lock only with MSRV-aware resolution (`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`)
@@ -16,7 +16,7 @@ description = "Isolated read-only strict MCP inspector adapter for SwarmTorch on
 rmcp = { version = "3.11", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", default-features = false }
 serde_json = "1"
-swarm-torch = { path = "../../swarm-torch", default-features = false, features = ["std"] }
+swarm-torch = { path = "../../swarm-torch", version = "=0.3.0-alpha.17", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "sync", "macros", "io-std", "io-util"] }
 
 [dev-dependencies]

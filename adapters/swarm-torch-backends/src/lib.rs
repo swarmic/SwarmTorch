@@ -20,7 +20,7 @@ use swarm_torch_models::backend_bridge::{
 };
 use swarm_torch_models::safetensors_v1::ModelTensorSchemaV1;
 
-/// Minimal framework-facing trait implemented by downstream `Burn` module containers (`burn` feature).
+/// Minimal framework-facing trait implemented by downstream `Burn` module containers.
 pub trait BurnModuleOps: Send + Sync {
     /// Device placement (`Cpu` or `Wgpu { device_index }`).
     fn device_placement(&self) -> DevicePlacementV1;

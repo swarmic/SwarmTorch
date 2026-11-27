@@ -15,8 +15,7 @@
 //! - `std` (default): Enable standard library support
 //! - `alloc`: Enable allocator for dynamic memory (included with `std`)
 //! - `robust-aggregation`: Enable all robust aggregators
-//! - `telemetry`: Enable tracing-based telemetry
-//! - `defmt`: Enable defmt logging for embedded
+//! - `telemetry`: Enable optional offline-first observability re-export module (`telemetry`)
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]

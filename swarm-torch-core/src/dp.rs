@@ -67,6 +67,12 @@ pub const DP_NOISE_COMMITMENT_DOMAIN_V1: &[u8] = b"swarmtorch.dp_fedavg.noise.co
 /// Domain tag for binding the sanitized output vector inside [`VerifiedDpMechanismRoundV1`].
 pub const DP_OUTPUT_DIGEST_DOMAIN_V1: &[u8] = b"swarmtorch.dp_fedavg.output.digest.v1";
 
+/// Domain tag for narrow authenticated recovery rehydration of [`SampledDpCohortV1`] (`Amendment D`, `Wave 17B-3`).
+pub const DP_COHORT_RECOVERY_DOMAIN_V1: &[u8] = b"swarmtorch.dp_fedavg.cohort.recovery.v1";
+
+/// Domain tag for narrow authenticated recovery rehydration of [`VerifiedDpMechanismRoundV1`] (`Amendment D`, `Wave 17B-3`).
+pub const DP_PROOF_RECOVERY_DOMAIN_V1: &[u8] = b"swarmtorch.dp_fedavg.proof.recovery.v1";
+
 /// Fixed integer lattice $\ell_2$ clipping radius $B = 2^{16} = 65{,}536$ (`Wave 16B`).
 ///
 /// Every client update quantized onto $\mathbb{Z}^d$ is strictly checked in exact `u128` arithmetic
@@ -1354,6 +1360,174 @@ impl SampledDpCohortV1 {
     pub const fn sampling_provenance(&self) -> DpSamplingProvenanceV1 {
         self.sampling_provenance
     }
+
+    /// Export a canonical private recovery record for persistence inside the coordinator's
+    /// encrypted private authority journal (`Amendment D`, `Wave 17B-3`).
+    ///
+    /// **Observer Boundary Notice:** This record contains realized `sampled_peers` and MUST NEVER
+    /// be written into public run artifact bundles, viewer roots, or MCP resources.
+    pub fn to_recovery_record(&self) -> Result<SampledDpCohortRecoveryRecordV1, CryptoError> {
+        Ok(SampledDpCohortRecoveryRecordV1 {
+            run_id_bytes: self.run_id_bytes,
+            round_id: self.round_id,
+            authorized_cohort_size: self.authorized_cohort_size,
+            authorized_cohort_digest_sha256: self.authorized_cohort_digest_sha256,
+            subsampling_rate_q_hex: encode_f64_canonical_le_hex(self.subsampling_rate_q)?,
+            sampled_peers: self.sampled_peers.iter().copied().collect(),
+            sampled_cohort_digest_sha256: self.sampled_cohort_digest_sha256,
+            sampling_seed_commitment_sha256: self.sampling_seed_commitment_sha256,
+            sampling_provenance: self.sampling_provenance,
+        })
+    }
+
+    /// Narrow authenticated recovery rehydration for a persisted [`SampledDpCohortRecoveryRecordV1`]
+    /// signed by the coordinator's pinned Ed25519 private authority key (`Amendment D`, `Wave 17B-3`).
+    ///
+    /// Verifies the strict Ed25519 signature over [`SampledDpCohortRecoveryRecordV1::canonical_recovery_signing_bytes`],
+    /// validates `expected_authorized_peers` digest and membership, validates bit-exact `q` bounds,
+    /// and forbids forging `DeterministicFullCohort` or `OsCsprng` provenance without authority
+    /// authentication.
+    pub fn rehydrate_authenticated_v1(
+        record: &SampledDpCohortRecoveryRecordV1,
+        authority_public_key_bytes: &[u8; 32],
+        authority_signature_bytes: &[u8; 64],
+        expected_authorized_peers: &[PeerId],
+    ) -> Result<Self, CryptoError> {
+        use crate::crypto::{MessageAuth, Signature};
+
+        let signing_digest = record.canonical_recovery_signing_bytes()?;
+        MessageAuth::verify_prehashed_domain(
+            authority_public_key_bytes,
+            DP_COHORT_RECOVERY_DOMAIN_V1,
+            &signing_digest,
+            &Signature::from_bytes(*authority_signature_bytes),
+        )?;
+
+        let unique_auth = Self::validate_unique_authorized(expected_authorized_peers)?;
+        if unique_auth.len() != record.authorized_cohort_size {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        let expected_auth_digest = compute_peer_set_digest_v1(b"authorized", &unique_auth);
+        if expected_auth_digest != record.authorized_cohort_digest_sha256 {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+
+        let q = decode_f64_canonical_le_hex(&record.subsampling_rate_q_hex)?;
+        if !q.is_finite() || !(DP_MIN_SUBSAMPLING_Q_V2..=DP_MAX_SUBSAMPLING_Q_V2).contains(&q) {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        let expected_denom = q * (unique_auth.len() as f64);
+        if !expected_denom.is_finite() || expected_denom < 1.0 {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+
+        if record.sampled_cohort_digest_sha256 == [0u8; 32]
+            || record.sampling_seed_commitment_sha256 == [0u8; 32]
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+
+        let mut sampled_peers = BTreeSet::new();
+        let mut prev_peer: Option<PeerId> = None;
+        for &peer in &record.sampled_peers {
+            if let Some(prev) = prev_peer {
+                if peer <= prev {
+                    return Err(CryptoError::InvalidPrivacyParameter);
+                }
+            }
+            if !unique_auth.contains(&peer) || !sampled_peers.insert(peer) {
+                return Err(CryptoError::InvalidPrivacyParameter);
+            }
+            prev_peer = Some(peer);
+        }
+
+        match record.sampling_provenance {
+            DpSamplingProvenanceV1::DeterministicFullCohort => {
+                if q != 1.0 || sampled_peers != unique_auth {
+                    return Err(CryptoError::InvalidPrivacyParameter);
+                }
+                let expected_sampled_digest = compute_peer_set_digest_v1(b"sampled", &unique_auth);
+                let expected_commitment = sha256_slices(&[
+                    DP_POISSON_SEED_DOMAIN_V1,
+                    b"full_cohort_q1",
+                    &record.run_id_bytes,
+                    &record.round_id.to_le_bytes(),
+                    &expected_auth_digest,
+                ]);
+                if record.sampled_cohort_digest_sha256 != expected_sampled_digest
+                    || record.sampling_seed_commitment_sha256 != expected_commitment
+                {
+                    return Err(CryptoError::InvalidPrivacyParameter);
+                }
+            }
+            DpSamplingProvenanceV1::OsCsprng => {
+                if q == 1.0 {
+                    return Err(CryptoError::InvalidPrivacyParameter);
+                }
+            }
+            DpSamplingProvenanceV1::ExplicitSeedNonProduction => {}
+        }
+
+        Ok(Self {
+            run_id_bytes: record.run_id_bytes,
+            round_id: record.round_id,
+            authorized_cohort_size: record.authorized_cohort_size,
+            authorized_cohort_digest_sha256: record.authorized_cohort_digest_sha256,
+            subsampling_rate_q: q,
+            sampled_peers,
+            sampled_cohort_digest_sha256: record.sampled_cohort_digest_sha256,
+            sampling_seed_commitment_sha256: record.sampling_seed_commitment_sha256,
+            sampling_provenance: record.sampling_provenance,
+        })
+    }
+}
+
+/// Private serializable recovery record for [`SampledDpCohortV1`] (`Amendment D`, `Wave 17B-3`).
+///
+/// Rehydration back into a live [`SampledDpCohortV1`] strictly requires an authenticated Ed25519
+/// signature from the coordinator's pinned private authority key.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SampledDpCohortRecoveryRecordV1 {
+    pub run_id_bytes: [u8; 16],
+    pub round_id: u64,
+    pub authorized_cohort_size: usize,
+    pub authorized_cohort_digest_sha256: [u8; 32],
+    pub subsampling_rate_q_hex: String,
+    pub sampled_peers: Vec<PeerId>,
+    pub sampled_cohort_digest_sha256: [u8; 32],
+    pub sampling_seed_commitment_sha256: [u8; 32],
+    pub sampling_provenance: DpSamplingProvenanceV1,
+}
+
+#[cfg(feature = "alloc")]
+impl SampledDpCohortRecoveryRecordV1 {
+    /// Compute the canonical domain-separated SHA-256 digest signed by the private authority key.
+    pub fn canonical_recovery_signing_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        use sha2::{Digest, Sha256};
+        let q = decode_f64_canonical_le_hex(&self.subsampling_rate_q_hex)?;
+        let prov_tag: u8 = match self.sampling_provenance {
+            DpSamplingProvenanceV1::OsCsprng => 1,
+            DpSamplingProvenanceV1::DeterministicFullCohort => 2,
+            DpSamplingProvenanceV1::ExplicitSeedNonProduction => 3,
+        };
+        let mut h = Sha256::new();
+        h.update(DP_COHORT_RECOVERY_DOMAIN_V1);
+        h.update(self.run_id_bytes);
+        h.update(self.round_id.to_le_bytes());
+        h.update((self.authorized_cohort_size as u64).to_le_bytes());
+        h.update(self.authorized_cohort_digest_sha256);
+        h.update(q.to_bits().to_le_bytes());
+        h.update((self.sampled_peers.len() as u64).to_le_bytes());
+        for peer in &self.sampled_peers {
+            h.update(peer.as_bytes());
+        }
+        h.update(self.sampled_cohort_digest_sha256);
+        h.update(self.sampling_seed_commitment_sha256);
+        h.update([prov_tag]);
+        Ok(h.finalize().into())
+    }
 }
 
 /// Sealed proof token minted exclusively by `DpFedAvgMechanismV1::execute_round_v1` (`ST-02`, `Wave 16B`).
@@ -1465,6 +1639,259 @@ impl VerifiedDpMechanismRoundV1 {
                 self.sampling_provenance,
                 DpSamplingProvenanceV1::OsCsprng | DpSamplingProvenanceV1::DeterministicFullCohort
             )
+    }
+
+    /// Export a canonical private recovery record for persistence alongside the exact
+    /// `noisy_mean_update` inside `SanitizedDurable` (`Amendment D`, `Wave 17B-3`).
+    #[cfg(feature = "alloc")]
+    pub fn to_recovery_record(
+        &self,
+    ) -> Result<VerifiedDpMechanismRoundRecoveryRecordV1, CryptoError> {
+        Ok(VerifiedDpMechanismRoundRecoveryRecordV1 {
+            run_id_bytes: self.run_id_bytes,
+            round_id: self.round_id,
+            parent_digest_bytes: self.parent_digest_bytes,
+            unit: self.profile.unit,
+            adjacency: self.profile.adjacency,
+            conversion_formula: self.profile.conversion_formula,
+            classification: self.profile.classification,
+            clipping_radius_tau_hex: encode_f32_canonical_le_hex(self.profile.clipping_radius_tau)?,
+            noise_multiplier_hex: encode_f32_canonical_le_hex(self.profile.noise_multiplier)?,
+            target_delta_hex: encode_f64_canonical_le_hex(self.profile.target_delta)?,
+            max_epsilon_hex: encode_f64_canonical_le_hex(self.profile.max_epsilon)?,
+            subsampling_rate_q_hex: encode_f64_canonical_le_hex(self.subsampling_rate_q)?,
+            authorized_cohort_size: self.authorized_cohort_size,
+            fixed_sensitivity_denominator_hex: encode_f64_canonical_le_hex(
+                self.fixed_sensitivity_denominator,
+            )?,
+            discrete_lattice_radius_b: self.discrete_lattice_radius_b,
+            discrete_sigma_z: self.discrete_sigma_z,
+            per_coordinate_noise_stddev_hex: encode_f64_canonical_le_hex(
+                self.per_coordinate_noise_stddev,
+            )?,
+            sampled_cohort_digest_sha256: self.sampled_cohort_digest_sha256,
+            sanitized_output_digest_sha256: self.sanitized_output_digest_sha256,
+            noise_seed_commitment_sha256: self.noise_seed_commitment_sha256,
+            sampling_provenance: self.sampling_provenance,
+            noise_provenance: self.noise_provenance,
+        })
+    }
+
+    /// Narrow authenticated recovery rehydration for a persisted [`VerifiedDpMechanismRoundRecoveryRecordV1`]
+    /// bound to its exact `noisy_mean_update` vector and signed by the coordinator's pinned Ed25519
+    /// private authority key (`Amendment D`, `Wave 17B-3`).
+    ///
+    /// Recomputes and bit-verifies `sanitized_output_digest_sha256`, discrete lattice parameters,
+    /// fixed sensitivity denominator, per-coordinate noise scale, profile domain constraints, and
+    /// strict Ed25519 authority signature before minting a recovered proof token.
+    #[cfg(feature = "alloc")]
+    pub fn rehydrate_authenticated_v1(
+        record: &VerifiedDpMechanismRoundRecoveryRecordV1,
+        noisy_mean_update: &[f32],
+        authority_public_key_bytes: &[u8; 32],
+        authority_signature_bytes: &[u8; 64],
+    ) -> Result<Self, CryptoError> {
+        use crate::crypto::{MessageAuth, Signature};
+        use sha2::{Digest, Sha256};
+
+        let signing_digest = record.canonical_recovery_signing_bytes()?;
+        MessageAuth::verify_prehashed_domain(
+            authority_public_key_bytes,
+            DP_PROOF_RECOVERY_DOMAIN_V1,
+            &signing_digest,
+            &Signature::from_bytes(*authority_signature_bytes),
+        )?;
+
+        let profile = record.decode_profile()?;
+        profile.validate()?;
+        if profile.classification != PrivacyAccountingClassificationV1::VerifiedMechanismProtected
+            || profile.unit != DpUnitV1::ClientLevel
+            || noisy_mean_update.is_empty()
+            || record.authorized_cohort_size == 0
+            || record.sampled_cohort_digest_sha256 == [0u8; 32]
+            || record.noise_seed_commitment_sha256 == [0u8; 32]
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+
+        let q = decode_f64_canonical_le_hex(&record.subsampling_rate_q_hex)?;
+        let fixed_denom = decode_f64_canonical_le_hex(&record.fixed_sensitivity_denominator_hex)?;
+        let per_coord_std = decode_f64_canonical_le_hex(&record.per_coordinate_noise_stddev_hex)?;
+        if !verified_dp_adjacency_subsampling_supported_v1(profile.adjacency, q) {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+
+        let expected_sigma_z = compute_discrete_sigma_z_v1(profile.noise_multiplier)?;
+        let expected_denom = q * (record.authorized_cohort_size as f64);
+        if !expected_denom.is_finite() || expected_denom < 1.0 {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        let expected_per_coord_std = ((expected_sigma_z as f64)
+            / (DP_DISCRETE_LATTICE_RADIUS_V1 as f64))
+            * (profile.clipping_radius_tau as f64)
+            / expected_denom;
+        if record.discrete_lattice_radius_b != DP_DISCRETE_LATTICE_RADIUS_V1
+            || record.discrete_sigma_z != expected_sigma_z
+            || fixed_denom.to_bits() != expected_denom.to_bits()
+            || per_coord_std.to_bits() != expected_per_coord_std.to_bits()
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+
+        match record.sampling_provenance {
+            DpSamplingProvenanceV1::DeterministicFullCohort if q != 1.0 => {
+                return Err(CryptoError::InvalidPrivacyParameter);
+            }
+            DpSamplingProvenanceV1::OsCsprng if q == 1.0 => {
+                return Err(CryptoError::InvalidPrivacyParameter);
+            }
+            _ => {}
+        }
+
+        let mut out_hasher = Sha256::new();
+        out_hasher.update(DP_OUTPUT_DIGEST_DOMAIN_V1);
+        out_hasher.update(record.run_id_bytes);
+        out_hasher.update(record.round_id.to_le_bytes());
+        out_hasher.update((noisy_mean_update.len() as u64).to_le_bytes());
+        for &val in noisy_mean_update {
+            if !val.is_finite() || (val == 0.0 && val.is_sign_negative()) {
+                return Err(CryptoError::InvalidPrivacyParameter);
+            }
+            out_hasher.update(val.to_bits().to_le_bytes());
+        }
+        let expected_output_digest: [u8; 32] = out_hasher.finalize().into();
+        if expected_output_digest != record.sanitized_output_digest_sha256 {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+
+        Ok(Self {
+            run_id_bytes: record.run_id_bytes,
+            round_id: record.round_id,
+            parent_digest_bytes: record.parent_digest_bytes,
+            profile,
+            subsampling_rate_q: q,
+            authorized_cohort_size: record.authorized_cohort_size,
+            fixed_sensitivity_denominator: fixed_denom,
+            discrete_lattice_radius_b: record.discrete_lattice_radius_b,
+            discrete_sigma_z: record.discrete_sigma_z,
+            per_coordinate_noise_stddev: per_coord_std,
+            sampled_cohort_digest_sha256: record.sampled_cohort_digest_sha256,
+            sanitized_output_digest_sha256: record.sanitized_output_digest_sha256,
+            noise_seed_commitment_sha256: record.noise_seed_commitment_sha256,
+            sampling_provenance: record.sampling_provenance,
+            noise_provenance: record.noise_provenance,
+        })
+    }
+}
+
+/// Private serializable recovery record for [`VerifiedDpMechanismRoundV1`] (`Amendment D`, `Wave 17B-3`).
+///
+/// All floating-point profile and mechanism parameters are persisted as bit-exact canonical
+/// little-endian IEEE-754 hex strings so JSON roundtrips cannot drift by even 1 ULP without
+/// `serde_json/float_roundtrip`.
+///
+/// Rehydration strictly requires an authenticated Ed25519 signature from the coordinator's pinned
+/// private authority key and exact digest verification against the retained `noisy_mean_update`.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedDpMechanismRoundRecoveryRecordV1 {
+    pub run_id_bytes: [u8; 16],
+    pub round_id: u64,
+    pub parent_digest_bytes: [u8; 32],
+    pub unit: DpUnitV1,
+    pub adjacency: DpAdjacencyV1,
+    pub conversion_formula: DpConversionFormulaV1,
+    pub classification: PrivacyAccountingClassificationV1,
+    pub clipping_radius_tau_hex: String,
+    pub noise_multiplier_hex: String,
+    pub target_delta_hex: String,
+    pub max_epsilon_hex: String,
+    pub subsampling_rate_q_hex: String,
+    pub authorized_cohort_size: usize,
+    pub fixed_sensitivity_denominator_hex: String,
+    pub discrete_lattice_radius_b: u64,
+    pub discrete_sigma_z: u64,
+    pub per_coordinate_noise_stddev_hex: String,
+    pub sampled_cohort_digest_sha256: [u8; 32],
+    pub sanitized_output_digest_sha256: [u8; 32],
+    pub noise_seed_commitment_sha256: [u8; 32],
+    pub sampling_provenance: DpSamplingProvenanceV1,
+    pub noise_provenance: DpEntropyProvenanceV1,
+}
+
+#[cfg(feature = "alloc")]
+impl VerifiedDpMechanismRoundRecoveryRecordV1 {
+    /// Decode the canonical bit-exact [`DpMechanismProfileV1`] from hex-encoded fields.
+    pub fn decode_profile(&self) -> Result<DpMechanismProfileV1, CryptoError> {
+        let profile = DpMechanismProfileV1 {
+            unit: self.unit,
+            adjacency: self.adjacency,
+            conversion_formula: self.conversion_formula,
+            classification: self.classification,
+            clipping_radius_tau: decode_f32_canonical_le_hex(&self.clipping_radius_tau_hex)?,
+            noise_multiplier: decode_f32_canonical_le_hex(&self.noise_multiplier_hex)?,
+            target_delta: decode_f64_canonical_le_hex(&self.target_delta_hex)?,
+            max_epsilon: decode_f64_canonical_le_hex(&self.max_epsilon_hex)?,
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    /// Compute the canonical domain-separated SHA-256 digest signed by the private authority key.
+    pub fn canonical_recovery_signing_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        use sha2::{Digest, Sha256};
+        let profile = self.decode_profile()?;
+        let q = decode_f64_canonical_le_hex(&self.subsampling_rate_q_hex)?;
+        let fixed_denom = decode_f64_canonical_le_hex(&self.fixed_sensitivity_denominator_hex)?;
+        let per_coord_std = decode_f64_canonical_le_hex(&self.per_coordinate_noise_stddev_hex)?;
+        let unit_tag: u8 = match profile.unit {
+            DpUnitV1::ClientLevel => 1,
+            DpUnitV1::ExampleLevel => 2,
+        };
+        let adj_tag: u8 = match profile.adjacency {
+            DpAdjacencyV1::AddRemoveOne => 1,
+            DpAdjacencyV1::ReplaceOne => 2,
+        };
+        let conv_tag: u8 = match profile.conversion_formula {
+            DpConversionFormulaV1::Mironov2017 => 1,
+            DpConversionFormulaV1::Balle2020Tight => 2,
+        };
+        let cls_tag: u8 = match profile.classification {
+            PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly => 1,
+            PrivacyAccountingClassificationV1::VerifiedMechanismProtected => 2,
+        };
+        let samp_tag: u8 = match self.sampling_provenance {
+            DpSamplingProvenanceV1::OsCsprng => 1,
+            DpSamplingProvenanceV1::DeterministicFullCohort => 2,
+            DpSamplingProvenanceV1::ExplicitSeedNonProduction => 3,
+        };
+        let noise_tag: u8 = match self.noise_provenance {
+            DpEntropyProvenanceV1::OsCsprng => 1,
+            DpEntropyProvenanceV1::ExplicitSeedNonProduction => 2,
+        };
+
+        let mut h = Sha256::new();
+        h.update(DP_PROOF_RECOVERY_DOMAIN_V1);
+        h.update(self.run_id_bytes);
+        h.update(self.round_id.to_le_bytes());
+        h.update(self.parent_digest_bytes);
+        h.update([unit_tag, adj_tag, conv_tag, cls_tag]);
+        h.update(profile.clipping_radius_tau.to_bits().to_le_bytes());
+        h.update(profile.noise_multiplier.to_bits().to_le_bytes());
+        h.update(profile.target_delta.to_bits().to_le_bytes());
+        h.update(profile.max_epsilon.to_bits().to_le_bytes());
+        h.update(q.to_bits().to_le_bytes());
+        h.update((self.authorized_cohort_size as u64).to_le_bytes());
+        h.update(fixed_denom.to_bits().to_le_bytes());
+        h.update(self.discrete_lattice_radius_b.to_le_bytes());
+        h.update(self.discrete_sigma_z.to_le_bytes());
+        h.update(per_coord_std.to_bits().to_le_bytes());
+        h.update(self.sampled_cohort_digest_sha256);
+        h.update(self.sanitized_output_digest_sha256);
+        h.update(self.noise_seed_commitment_sha256);
+        h.update([samp_tag, noise_tag]);
+        Ok(h.finalize().into())
     }
 }
 

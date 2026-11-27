@@ -24,7 +24,8 @@ use swarm_torch_core::compression::{
     SparseRoundContextV1, SHARED_SEED_SAMPLER_VERSION_V1,
 };
 use swarm_torch_core::crypto::{
-    sha256_slices, KeyPair, MessageAuth, SessionHandshakeChallengeV2, Signature,
+    os_random_32_nonzero, sha256_slices, KeyPair, MessageAuth, SessionHandshakeChallengeV2,
+    Signature,
 };
 use swarm_torch_core::dataops::{
     AuthModeMarker, CacheDecisionV0, SourceDescriptorV0, TransformAuditV0, TrustClass,
@@ -53,13 +54,19 @@ use crate::artifacts::{
     get_verified_cclip_center_v1, get_verified_checkpoint_model,
     get_verified_historical_anchors_v1, get_verified_optimizer_state_snapshot_v1,
     path_is_present_no_symlink, pre_release_debit_dp_accountant,
-    pre_release_debit_verified_dp_accountant, put_cclip_center_v1, put_checkpoint_model,
-    put_coordinator_resume_state_v2, put_historical_anchors_v1, put_optimizer_state_snapshot_v1,
-    read_committed_head_v1, reconstruct_dp_accountant_from_committed_head, write_committed_head_v1,
+    pre_release_debit_verified_dp_accountant, project_dp_debit_authorization_v2_durable,
+    put_cclip_center_v1, put_checkpoint_model, put_coordinator_resume_state_v2,
+    put_historical_anchors_v1, put_optimizer_state_snapshot_v1, read_committed_head_v1,
+    reconstruct_dp_accountant_from_committed_head, write_committed_head_v1,
     write_round_resume_state, CheckpointContentDigestV1, CheckpointRecipeKeyV1, CommittedHeadV1,
-    CoordinatorResumeStateV2, CryptoErrorOrIo, DataOpsSession, OutputSpec, RestoreModeV1,
-    RoundResumeStateV1, RunArtifactBundle, TrustPolicy, COMMITTED_HEAD_SCHEMA_V1,
+    CoordinatorResumeStateV2, CryptoErrorOrIo, DataOpsSession, DpDebitAuthorizationV1, OutputSpec,
+    RestoreModeV1, RoundResumeStateV1, RunArtifactBundle, TrustPolicy, COMMITTED_HEAD_SCHEMA_V1,
     COORDINATOR_RESUME_STATE_SCHEMA_V2, DP_LEDGER_REL_PATH, ROUND_RESUME_STATE_SCHEMA_V1,
+};
+use crate::dp_authority::{
+    compute_publication_package_digest_hex, DpAttemptAuthorityStoreV1, DpAttemptControllerV1,
+    DpAuthorityError, DpCollectionCutoffV1, DpSpendAnchorStoreV1, PrivatePublicationPackageV1,
+    PublicationPackageRecoveryV1, ResumedAttemptV1, SanitizedAttemptRecoveryV1,
 };
 
 /// Domain tag for canonical peer round submission digests (`ADR-0023` §1.3).
@@ -772,10 +779,28 @@ struct ExpectedSparseRoundSnapshotV1 {
     verifier: Option<SharedSeedCoordinateVerifier>,
 }
 
+/// Originating coordinator identity & policy binding stamped into [`ExpectedRoundContextV1`] and
+/// every Stage B / Stage C submission proof token (`Plan Addendum #5.1`, `Wave 17B-3`).
+///
+/// Prevents a proof token minted by Coordinator A (even with matching generation and round counters)
+/// from being accepted by Coordinator B or across mutated policy contexts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoordinatorOriginContextV1 {
+    /// Swarm deployment / cohort instance identifier.
+    pub swarm_instance_id: [u8; 16],
+    /// Bound training run identifier.
+    pub run_id: RunId,
+    /// Canonical coordinator policy digest at validation time.
+    pub policy_digest: [u8; 32],
+    /// Per-instance OS CSPRNG coordinator token unique to this live coordinator instance.
+    pub coordinator_instance_token: [u8; 32],
+}
+
 /// Immutable coordinator context snapshot used in Stage B to validate [`PreparedSubmissionV1`]
 /// with zero mutation to coordinator or replay state (`ST-01`).
 #[derive(Debug, Clone)]
 pub struct ExpectedRoundContextV1 {
+    origin_context: CoordinatorOriginContextV1,
     swarm_instance_id: [u8; 16],
     coordinator_peer_id: PeerId,
     run_id: RunId,
@@ -797,6 +822,11 @@ pub struct ExpectedRoundContextV1 {
 }
 
 impl ExpectedRoundContextV1 {
+    /// Originating coordinator identity and policy binding stamped into all Stage B outputs.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Expected swarm instance identifier.
     pub const fn swarm_instance_id(&self) -> [u8; 16] {
         self.swarm_instance_id
@@ -970,6 +1000,7 @@ impl ExpectedRoundContextV1 {
         }
 
         Ok(ValidatedRoundSubmissionV1 {
+            origin_context: self.origin_context,
             coordinator_generation: self.coordinator_generation,
             target_round_id: self.active_round_id,
             sender: prepared.sender,
@@ -1064,6 +1095,7 @@ impl ExpectedRoundContextV1 {
         }
 
         Ok(ValidatedFedAsyncSubmissionV1 {
+            origin_context: self.origin_context,
             coordinator_generation: self.coordinator_generation,
             base_round_id: prepared.round_id,
             sender: prepared.sender,
@@ -1132,6 +1164,7 @@ impl ExpectedRoundContextV1 {
         };
 
         Ok(ValidatedLoraSubmissionV1 {
+            origin_context: self.origin_context,
             coordinator_generation: self.coordinator_generation,
             round_id: prepared.round_id,
             sender: prepared.sender,
@@ -1226,6 +1259,7 @@ impl ExpectedRoundContextV1 {
         }
 
         Ok(ValidatedSparseCommitmentV1 {
+            origin_context: self.origin_context,
             coordinator_generation: self.coordinator_generation,
             round_id: self.active_round_id,
             sender: prepared.sender,
@@ -1286,6 +1320,7 @@ impl ExpectedRoundContextV1 {
             })?;
 
         Ok(ValidatedSparseOpeningV1 {
+            origin_context: self.origin_context,
             coordinator_generation: self.coordinator_generation,
             round_id: self.active_round_id,
             sender: prepared.sender,
@@ -1301,6 +1336,7 @@ impl ExpectedRoundContextV1 {
 /// Stage B output for synchronous round admission (private fields, read-only before Stage C).
 #[derive(Debug)]
 pub struct ValidatedRoundSubmissionV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     target_round_id: u64,
     sender: PeerId,
@@ -1311,6 +1347,11 @@ pub struct ValidatedRoundSubmissionV1 {
 }
 
 impl ValidatedRoundSubmissionV1 {
+    /// Originating coordinator identity and policy binding stamped during Stage B.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped during Stage B validation.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1330,6 +1371,7 @@ impl ValidatedRoundSubmissionV1 {
 /// Stage B output for `FedAsync` admission (private fields, read-only before Stage C).
 #[derive(Debug)]
 pub struct ValidatedFedAsyncSubmissionV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     base_round_id: u64,
     sender: PeerId,
@@ -1338,6 +1380,11 @@ pub struct ValidatedFedAsyncSubmissionV1 {
 }
 
 impl ValidatedFedAsyncSubmissionV1 {
+    /// Originating coordinator identity and policy binding stamped during Stage B.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped during Stage B validation.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1357,6 +1404,7 @@ impl ValidatedFedAsyncSubmissionV1 {
 /// Stage B output for LoRA cohort admission (private fields, read-only before Stage C).
 #[derive(Debug)]
 pub struct ValidatedLoraSubmissionV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     round_id: u64,
     sender: PeerId,
@@ -1366,6 +1414,11 @@ pub struct ValidatedLoraSubmissionV1 {
 }
 
 impl ValidatedLoraSubmissionV1 {
+    /// Originating coordinator identity and policy binding stamped during Stage B.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped during Stage B validation.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1385,6 +1438,7 @@ impl ValidatedLoraSubmissionV1 {
 /// Stage B output for two-phase `SharedSeedSparse` Phase-1 pre-seed commitment (`ST-12`).
 #[derive(Debug)]
 pub struct ValidatedSparseCommitmentV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     round_id: u64,
     sender: PeerId,
@@ -1396,6 +1450,11 @@ pub struct ValidatedSparseCommitmentV1 {
 }
 
 impl ValidatedSparseCommitmentV1 {
+    /// Originating coordinator identity and policy binding stamped during Stage B.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped during Stage B validation.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1415,6 +1474,7 @@ impl ValidatedSparseCommitmentV1 {
 /// Stage B output for two-phase `SharedSeedSparse` Phase-2 Merkle-verified opening (`ST-12`).
 #[derive(Debug)]
 pub struct ValidatedSparseOpeningV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     round_id: u64,
     sender: PeerId,
@@ -1426,6 +1486,11 @@ pub struct ValidatedSparseOpeningV1 {
 }
 
 impl ValidatedSparseOpeningV1 {
+    /// Originating coordinator identity and policy binding stamped during Stage B.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped during Stage B validation.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1445,6 +1510,7 @@ impl ValidatedSparseOpeningV1 {
 /// Stage C sealed token proving replay sequence consumption and round context verification (`ST-01`).
 #[derive(Debug)]
 pub struct VerifiedRoundSubmissionV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     round_id: u64,
     sender: PeerId,
@@ -1455,6 +1521,11 @@ pub struct VerifiedRoundSubmissionV1 {
 }
 
 impl VerifiedRoundSubmissionV1 {
+    /// Originating coordinator identity and policy binding stamped when this token was committed.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped when this token was committed.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1479,6 +1550,7 @@ impl VerifiedRoundSubmissionV1 {
 /// Stage C sealed token for a verified `FedAsync` update (`ST-01`).
 #[derive(Debug)]
 pub struct VerifiedFedAsyncSubmissionV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     base_round_id: u64,
     sender: PeerId,
@@ -1486,6 +1558,11 @@ pub struct VerifiedFedAsyncSubmissionV1 {
 }
 
 impl VerifiedFedAsyncSubmissionV1 {
+    /// Originating coordinator identity and policy binding stamped when this token was committed.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped when this token was committed.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1505,6 +1582,7 @@ impl VerifiedFedAsyncSubmissionV1 {
 /// Stage C sealed token for a verified LoRA cohort contribution (`ST-01`).
 #[derive(Debug)]
 pub struct VerifiedLoraSubmissionV1 {
+    origin_context: CoordinatorOriginContextV1,
     coordinator_generation: u64,
     round_id: u64,
     sender: PeerId,
@@ -1512,6 +1590,11 @@ pub struct VerifiedLoraSubmissionV1 {
 }
 
 impl VerifiedLoraSubmissionV1 {
+    /// Originating coordinator identity and policy binding stamped when this token was committed.
+    pub const fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        self.origin_context
+    }
+
     /// Coordinator generation stamped when this token was committed.
     pub const fn coordinator_generation(&self) -> u64 {
         self.coordinator_generation
@@ -1608,6 +1691,19 @@ pub enum RoundError {
     },
     /// Sealed submission token belongs to a stale or mismatched coordinator generation (`ST-01`).
     StaleCoordinatorGeneration {
+        expected: u64,
+        got: u64,
+    },
+    /// Sealed submission token originated from a different coordinator instance, run, swarm
+    /// instance, or mutated policy context (`Plan Addendum #5.1`, `Wave 17B-3`).
+    CoordinatorContextMismatch {
+        expected: Box<CoordinatorOriginContextV1>,
+        got: Box<CoordinatorOriginContextV1>,
+    },
+    /// Private DP authority or independent spend anchor rejected or halted the operation (`Amendment D`).
+    DpAuthority(String),
+    /// Persisted DP collection cutoff clock epoch disagreed with supplied clock epoch (`Plan Addendum #2`).
+    DpCollectionClockEpochMismatch {
         expected: u64,
         got: u64,
     },
@@ -1726,6 +1822,16 @@ impl core::fmt::Display for RoundError {
                 f,
                 "stale coordinator_generation on verified submission: expected {expected}, got {got}"
             ),
+            Self::CoordinatorContextMismatch { expected, got } => write!(
+                f,
+                "submission proof token originated from a mismatched coordinator context (expected run {}, got run {})",
+                expected.run_id, got.run_id
+            ),
+            Self::DpAuthority(msg) => write!(f, "private DP authority error: {msg}"),
+            Self::DpCollectionClockEpochMismatch { expected, got } => write!(
+                f,
+                "DP collection cutoff clock epoch mismatch: expected {expected}, got {got}"
+            ),
             Self::InvalidWirePayload(msg) => write!(f, "invalid wire payload: {msg}"),
             Self::RoundIdOverflow { round_id } => {
                 write!(f, "round_id overflow advancing past {round_id}")
@@ -1778,6 +1884,22 @@ impl From<RoundConfigError> for RoundError {
 impl From<CoreError> for RoundError {
     fn from(e: CoreError) -> Self {
         Self::Aggregation(e)
+    }
+}
+
+impl From<DpAuthorityError> for RoundError {
+    fn from(e: DpAuthorityError) -> Self {
+        match e {
+            DpAuthorityError::PrivacyBudgetExhausted => {
+                Self::PrivacyBudget(swarm_torch_core::crypto::CryptoError::PrivacyBudgetExhausted)
+            }
+            DpAuthorityError::Crypto(c) => Self::PrivacyBudget(c),
+            DpAuthorityError::ClockEpochMismatch { expected, got } => {
+                Self::DpCollectionClockEpochMismatch { expected, got }
+            }
+            DpAuthorityError::Io(io_err) => Self::Io(io_err),
+            other => Self::DpAuthority(other.to_string()),
+        }
     }
 }
 
@@ -1846,6 +1968,8 @@ pub struct SwarmRoundCoordinator<M: SwarmModel> {
     run_id: RunId,
     swarm_instance_id: [u8; 16],
     coordinator_peer_id: PeerId,
+    /// Per-instance OS CSPRNG token bound into every Stage B/C proof token (`Plan Addendum #5.1`).
+    coordinator_instance_token: [u8; 32],
     coordinator_generation: u64,
     config: RoundCoordinatorConfig,
     current_round: u64,
@@ -1874,6 +1998,8 @@ pub struct SwarmRoundCoordinator<M: SwarmModel> {
     dp_certified_subsampling_q: Option<f64>,
     /// One-shot active Poisson-sampled cohort receipt for `current_round` (`ST-02`, `Wave 16B`).
     dp_active_sampled_cohort: Option<swarm_torch_core::dp::SampledDpCohortV1>,
+    /// Persisted explicit public collection cutoff for the active certified DP attempt (`Plan Addendum #2`).
+    dp_collection_cutoff: Option<DpCollectionCutoffV1>,
     /// Optional bounded-staleness asynchronous policy (`ADR-0023` §4.1, `W12-03`).
     fedasync_policy: Option<swarm_torch_core::aggregation::FedAsyncStalenessDescriptorV1>,
     /// Optional hinge threshold (in rounds) before staleness decay begins.
@@ -1884,6 +2010,9 @@ pub struct SwarmRoundCoordinator<M: SwarmModel> {
     historical_anchors: BTreeMap<u64, Vec<f32>>,
     /// Optional Ed25519 keypair used to sign every round's Step 3 manifest before committing `committed_head.json`.
     manifest_signer: Option<KeyPair>,
+    /// One-shot fault injection seam simulating a live-process I/O error on the post-head legacy
+    /// `round_resume_state.json` mirror write (`Plan Addendum #3`, `Wave 17B-3`).
+    fail_post_head_legacy_resume_once: bool,
     /// Deterministic test fault-injection seam across the 5-step transactional commit boundary (`ST-04`).
     #[cfg(test)]
     fail_point: Option<CommitFailPoint>,
@@ -1914,6 +2043,7 @@ struct StagedRoundCommit<M> {
     dp_subsampling_q_override: Option<f64>,
     dp_explicit_tau: Option<f32>,
     dp_verified_proof: Option<swarm_torch_core::dp::VerifiedDpMechanismRoundV1>,
+    dp_pre_debited_domain_auths: Option<Vec<DpDebitAuthorizationV1>>,
     clear_dp_sampled_cohort: bool,
     emit_standard_telemetry: bool,
     clear_round_admitted: bool,
@@ -2079,6 +2209,20 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         session: &mut DataOpsSession,
         ts_unix_nanos: u64,
     ) -> Result<Self, RoundError> {
+        Self::initialize_with_signer(run_id, config, initial_model, session, ts_unix_nanos, None)
+    }
+
+    /// Initialize a new [`SwarmRoundCoordinator`] at round 1, optionally signing the genesis
+    /// (round 0) `manifest.json` and retaining `manifest_signer` for all subsequent rounds so
+    /// strict [`TrustPolicy`] verification succeeds from genesis through Round-1 crash recovery.
+    pub fn initialize_with_signer(
+        run_id: RunId,
+        config: RoundCoordinatorConfig,
+        initial_model: M,
+        session: &mut DataOpsSession,
+        ts_unix_nanos: u64,
+        manifest_signer: Option<KeyPair>,
+    ) -> Result<Self, RoundError> {
         config.validate()?;
         if initial_model.num_parameters() == 0 {
             return Err(RoundError::DimensionMismatch {
@@ -2178,7 +2322,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         let (_resume_v2_digest, resume_v2_uri, _resume_v2_bytes) =
             put_coordinator_resume_state_v2(&run_dir, &resume_v2)?;
 
-        let (_manifest, manifest_sha256) = session.sink().finalize_checkpoint_manifest(0, None)?;
+        let (_manifest, manifest_sha256) = session
+            .sink()
+            .finalize_checkpoint_manifest(0, manifest_signer.as_ref())?;
         let head = CommittedHeadV1 {
             schema_version: COMMITTED_HEAD_SCHEMA_V1,
             run_id,
@@ -2205,11 +2351,14 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         write_round_resume_state(&run_dir, &resume_state)?;
 
         let replay = Self::build_replay_protection(&config, 0);
+        let coordinator_instance_token =
+            os_random_32_nonzero().map_err(RoundError::PrivacyBudget)?;
 
         Ok(Self {
             run_id,
             swarm_instance_id,
             coordinator_peer_id,
+            coordinator_instance_token,
             coordinator_generation: 0,
             config,
             current_round: 1,
@@ -2230,11 +2379,13 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_accountant: None,
             dp_certified_subsampling_q: None,
             dp_active_sampled_cohort: None,
+            dp_collection_cutoff: None,
             fedasync_policy: None,
             fedasync_hinge_threshold: 0,
             fedasync_clip_norm: None,
             historical_anchors,
-            manifest_signer: None,
+            manifest_signer,
+            fail_post_head_legacy_resume_once: false,
             #[cfg(test)]
             fail_point: None,
         })
@@ -2290,11 +2441,14 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         historical_anchors.insert(resume_v2.round_id, model.parameters().to_vec());
         let restored_equivocated: BTreeSet<PeerId> =
             resume_v2.equivocated_peers.iter().copied().collect();
+        let coordinator_instance_token =
+            os_random_32_nonzero().map_err(RoundError::PrivacyBudget)?;
 
         Ok(Self {
             run_id: resume_v2.run_id,
             swarm_instance_id: resume_v2.swarm_instance_id,
             coordinator_peer_id: resume_v2.coordinator_peer_id,
+            coordinator_instance_token,
             coordinator_generation: resume_v2.generation,
             config,
             current_round: resume_v2.next_round_id,
@@ -2315,11 +2469,13 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_accountant: None,
             dp_certified_subsampling_q: None,
             dp_active_sampled_cohort: None,
+            dp_collection_cutoff: None,
             fedasync_policy: None,
             fedasync_hinge_threshold: 0,
             fedasync_clip_norm: None,
             historical_anchors,
             manifest_signer: None,
+            fail_post_head_legacy_resume_once: false,
             #[cfg(test)]
             fail_point: None,
         })
@@ -2334,12 +2490,41 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
     /// (mandatory for `CenteredClipping` with `round_id >= 1`), `historical_anchors`, or
     /// `config` policy digest is missing, mismatched, or corrupted. Does not mutate `optimizer`
     /// unless every verification check succeeds.
+    /// Reconstruct exact training state (`ExactTrainingResume`) strictly from `checkpoints/committed_head.json`,
+    /// its pinned manifest, and CAS `CoordinatorResumeStateV2` (`ADR-0023` §2.3, `ST-04`).
+    ///
+    /// Fails closed if `dp/ledger.ndjson` exists on disk while `resume_v2.dp_profile` is `None`
+    /// (preventing silent DP enforcement loss on Round-1 pre-commit crashes, `C-04`). For a Round-1
+    /// crash where DP was configured after Round-0 genesis, call
+    /// [`Self::resume_exact_training_state_with_dp_profile`] with the explicit DP profile.
     pub fn resume_exact_training_state<O: SwarmOptimizer<Model = M>>(
         config: RoundCoordinatorConfig,
         model_template: M,
         optimizer: Option<&mut O>,
         session: &DataOpsSession,
         trust_policy: &TrustPolicy,
+    ) -> Result<Self, RoundError> {
+        Self::resume_exact_training_state_with_dp_profile(
+            config,
+            model_template,
+            optimizer,
+            session,
+            trust_policy,
+            None,
+        )
+    }
+
+    /// Reconstruct exact training state (`ExactTrainingResume`) with an optional explicit
+    /// `(dp_profile, certified_subsampling_q)` for reconciling a Round-1 pre-commit DP crash where
+    /// Round-0 genesis committed `dp_profile: None` while `dp/ledger.ndjson` already exists on disk
+    /// (`C-04`).
+    pub fn resume_exact_training_state_with_dp_profile<O: SwarmOptimizer<Model = M>>(
+        config: RoundCoordinatorConfig,
+        model_template: M,
+        optimizer: Option<&mut O>,
+        session: &DataOpsSession,
+        trust_policy: &TrustPolicy,
+        expected_dp_profile: Option<(swarm_torch_core::dp::DpMechanismProfileV1, Option<f64>)>,
     ) -> Result<Self, RoundError> {
         config.validate()?;
         let run_dir = session.sink().bundle().run_dir();
@@ -2448,54 +2633,29 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             )));
         }
 
-        // Reconstruct `dp_accountant` pinned to verified committed-head manifest (`AR-14-01`, `Wave 16B`).
+        // Reconstruct `dp_accountant` pinned to verified committed-head manifest (`AR-14-01`, `Wave 16B`, `C-04`).
         let dp_ledger_in_manifest = manifest
             .entries
             .iter()
             .any(|e| e.path == DP_LEDGER_REL_PATH);
+        let dp_ledger_on_disk = path_is_present_no_symlink(&run_dir.join(DP_LEDGER_REL_PATH))?;
         let (restored_dp_accountant, restored_dp_certified_q) = match resume_v2.dp_profile {
             Some(profile) => {
-                let certified_q = match profile.classification {
-                    swarm_torch_core::dp::PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly => {
-                        if resume_v2.dp_certified_subsampling_q.is_some() {
-                            return Err(RoundError::ResumeStateMismatch(
-                                "experimental dp_profile cannot specify dp_certified_subsampling_q in CoordinatorResumeStateV2"
-                                    .to_string(),
-                            ));
-                        }
-                        None
+                if let Some((exp_prof, exp_q)) = expected_dp_profile {
+                    if exp_prof != profile || exp_q != resume_v2.dp_certified_subsampling_q {
+                        return Err(RoundError::ResumeStateMismatch(
+                            "expected_dp_profile disagrees with committed CoordinatorResumeStateV2 dp_profile"
+                                .to_string(),
+                        ));
                     }
-                    swarm_torch_core::dp::PrivacyAccountingClassificationV1::VerifiedMechanismProtected => {
-                        let q = resume_v2.dp_certified_subsampling_q.ok_or_else(|| {
-                            RoundError::ResumeStateMismatch(
-                                "missing dp_certified_subsampling_q for VerifiedMechanismProtected dp_profile in CoordinatorResumeStateV2"
-                                    .to_string(),
-                            )
-                        })?;
-                        if !swarm_torch_core::dp::verified_dp_adjacency_subsampling_supported_v1(
-                            profile.adjacency,
-                            q,
-                        ) || (q * (config.authorized_cohort.len() as f64)) < 1.0
-                        {
-                            return Err(RoundError::ResumeStateMismatch(
-                                "invalid dp_certified_subsampling_q or unsupported ReplaceOne+subsampling in CoordinatorResumeStateV2"
-                                    .to_string(),
-                            ));
-                        }
-                        if !matches!(config.aggregation, RobustAggregation::FedAvg)
-                            || !matches!(config.weighting_policy, WeightingPolicyV1::EqualPeerVote)
-                            || config.max_staleness != 0
-                            || resume_v2.bucketing.is_some()
-                            || resume_v2.fedasync_policy.is_some()
-                        {
-                            return Err(RoundError::ResumeStateMismatch(
-                                "certified DpFedAvgV1 resume requires synchronous FedAvg, EqualPeerVote, and no bucketing or FedAsync"
-                                    .to_string(),
-                            ));
-                        }
-                        Some(q)
-                    }
-                };
+                }
+                let certified_q = validate_dp_resume_profile_and_config_v1(
+                    profile,
+                    resume_v2.dp_certified_subsampling_q,
+                    &config,
+                    resume_v2.bucketing.is_some(),
+                    resume_v2.fedasync_policy.is_some(),
+                )?;
                 let acc = reconstruct_dp_accountant_from_committed_head(
                     session.sink().bundle(),
                     &manifest,
@@ -2521,7 +2681,63 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                             .to_string(),
                     ));
                 }
-                (None, None)
+                if dp_ledger_on_disk {
+                    // Round-1 pre-commit DP crash (`C-04`): fail closed unless caller explicitly
+                    // supplies the reconciling DP profile so DP enforcement can NEVER silently drop!
+                    let Some((profile, maybe_q)) = expected_dp_profile else {
+                        return Err(RoundError::ResumeStateMismatch(
+                            "dp/ledger.ndjson exists on disk while committed CoordinatorResumeStateV2 has dp_profile=None; refusing to resume unprotected"
+                                .to_string(),
+                        ));
+                    };
+                    let certified_q = validate_dp_resume_profile_and_config_v1(
+                        profile,
+                        maybe_q,
+                        &config,
+                        resume_v2.bucketing.is_some(),
+                        resume_v2.fedasync_policy.is_some(),
+                    )?;
+                    let acc = reconstruct_dp_accountant_from_committed_head(
+                        session.sink().bundle(),
+                        &manifest,
+                        profile,
+                        true,
+                    )
+                    .map_err(|err| match err {
+                        CryptoErrorOrIo::Crypto(c) => RoundError::PrivacyBudget(c),
+                        CryptoErrorOrIo::Io(e) => RoundError::Io(e),
+                    })?;
+                    (Some(acc), certified_q)
+                } else if let Some((profile, maybe_q)) = expected_dp_profile {
+                    // Caller explicitly demanded DP enforcement (`F-04`):
+                    // - On already-committed non-DP rounds (`round_id > 0`), fail closed instead of
+                    //   silently dropping `expected_dp_profile`!
+                    // - On genesis (`round_id == 0`) with no debits yet on disk, validate & attach
+                    //   the requested DP accountant immediately so enforcement is live on resume.
+                    if resume_v2.round_id > 0 {
+                        return Err(RoundError::ResumeStateMismatch(
+                            "expected_dp_profile supplied for committed non-DP bundle without dp_profile or dp/ledger.ndjson"
+                                .to_string(),
+                        ));
+                    }
+                    let certified_q = validate_dp_resume_profile_and_config_v1(
+                        profile,
+                        maybe_q,
+                        &config,
+                        resume_v2.bucketing.is_some(),
+                        resume_v2.fedasync_policy.is_some(),
+                    )?;
+                    let acc = if certified_q.is_some() {
+                        swarm_torch_core::dp::RdpAccountantV1::new_verified_mechanism(profile)
+                            .map_err(RoundError::PrivacyBudget)?
+                    } else {
+                        swarm_torch_core::dp::RdpAccountantV1::new(profile)
+                            .map_err(RoundError::PrivacyBudget)?
+                    };
+                    (Some(acc), certified_q)
+                } else {
+                    (None, None)
+                }
             }
         };
 
@@ -2534,11 +2750,14 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         let replay = Self::build_replay_protection(&config, resume_v2.replay_timestamp_floor_secs);
         let restored_equivocated: BTreeSet<PeerId> =
             resume_v2.equivocated_peers.iter().copied().collect();
+        let coordinator_instance_token =
+            os_random_32_nonzero().map_err(RoundError::PrivacyBudget)?;
 
         Ok(Self {
             run_id: resume_v2.run_id,
             swarm_instance_id: resume_v2.swarm_instance_id,
             coordinator_peer_id: resume_v2.coordinator_peer_id,
+            coordinator_instance_token,
             coordinator_generation: resume_v2.generation,
             config,
             current_round: resume_v2.next_round_id,
@@ -2559,11 +2778,13 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_accountant: restored_dp_accountant,
             dp_certified_subsampling_q: restored_dp_certified_q,
             dp_active_sampled_cohort: None,
+            dp_collection_cutoff: None,
             fedasync_policy: resume_v2.fedasync_policy,
             fedasync_hinge_threshold: resume_v2.fedasync_hinge_threshold,
             fedasync_clip_norm: resume_v2.fedasync_clip_norm,
             historical_anchors: restored_anchors,
             manifest_signer: None,
+            fail_post_head_legacy_resume_once: false,
             #[cfg(test)]
             fail_point: None,
         })
@@ -2622,6 +2843,13 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
     /// Configure or clear the Step 3 manifest signing key (`ST-04`).
     pub fn set_manifest_signer(&mut self, signer: Option<KeyPair>) {
         self.manifest_signer = signer;
+    }
+
+    /// Inject a one-shot live-process I/O error on the post-head legacy `round_resume_state.json`
+    /// mirror write (`Plan Addendum #3`, `Wave 17B-3` conformance testing).
+    #[doc(hidden)]
+    pub fn inject_post_head_legacy_resume_io_error_once(&mut self) {
+        self.fail_post_head_legacy_resume_once = true;
     }
 
     #[cfg(test)]
@@ -2799,6 +3027,28 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         hasher.finalize().into()
     }
 
+    /// Return the originating coordinator identity and policy binding stamped into Stage B/C proof
+    /// tokens (`Plan Addendum #5.1`, `Wave 17B-3`).
+    pub fn origin_context(&self) -> CoordinatorOriginContextV1 {
+        CoordinatorOriginContextV1 {
+            swarm_instance_id: self.swarm_instance_id,
+            run_id: self.run_id,
+            policy_digest: self.context_policy_digest(),
+            coordinator_instance_token: self.coordinator_instance_token,
+        }
+    }
+
+    fn verify_origin_context(&self, got: &CoordinatorOriginContextV1) -> Result<(), RoundError> {
+        let expected = self.origin_context();
+        if *got != expected {
+            return Err(RoundError::CoordinatorContextMismatch {
+                expected: Box::new(expected),
+                got: Box::new(*got),
+            });
+        }
+        Ok(())
+    }
+
     /// Export an immutable [`ExpectedRoundContextV1`] snapshot for Stage B validation (`ST-01`).
     pub fn expected_round_context(&self) -> ExpectedRoundContextV1 {
         let active_sparse_round =
@@ -2819,7 +3069,15 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .dp_active_sampled_cohort
             .as_ref()
             .map(|c| c.sampled_peers().clone());
+        let policy_digest = self.context_policy_digest();
+        let origin_context = CoordinatorOriginContextV1 {
+            swarm_instance_id: self.swarm_instance_id,
+            run_id: self.run_id,
+            policy_digest,
+            coordinator_instance_token: self.coordinator_instance_token,
+        };
         ExpectedRoundContextV1 {
+            origin_context,
             swarm_instance_id: self.swarm_instance_id,
             coordinator_peer_id: self.coordinator_peer_id,
             run_id: self.run_id,
@@ -2832,7 +3090,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             expected_param_count: self.model.num_parameters(),
             cohort_allowlist_snapshot: self.config.authorized_cohort.clone(),
             equivocated_snapshot: self.equivocated.clone(),
-            context_policy_digest: self.context_policy_digest(),
+            context_policy_digest: policy_digest,
             fedasync_policy: self.fedasync_policy,
             coordinator_generation: self.coordinator_generation,
             active_sparse_round,
@@ -2926,9 +3184,46 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         }
     }
 
-    /// Whether `admitted_count() >= config.min_quorum`.
+    /// Whether the active round is ready for finalization without conditioning certified DP on
+    /// realized quorum (`MED-DP-01`, `Wave 17B-3`):
+    /// - For non-DP rounds: `admitted_count() >= config.min_quorum`.
+    /// - For certified DP rounds: `dp_sampled_round_complete()` (never conditioning on `min_quorum`;
+    ///   use [`Self::has_quorum_at`] to align release with the public persisted collection deadline).
     pub fn has_quorum(&self) -> bool {
-        self.admitted_count() >= self.config.min_quorum
+        if self.is_certified_dp_active() {
+            self.dp_sampled_round_complete()
+        } else {
+            self.admitted_count() >= self.config.min_quorum
+        }
+    }
+
+    /// Deadline-aligned readiness check (`MED-DP-01`, `Plan Addendum #2`):
+    /// - Under certified DP with Poisson subsampling ($q < 1.0$), returns `true` **strictly** when
+    ///   an active sampled cohort exists AND the persisted public collection cutoff has been reached
+    ///   (never short-circuiting on private sample completion, so external timing cannot leak
+    ///   $|S_t| = 0$ or realized cohort size).
+    /// - Under full-participation certified DP ($q = 1.0$), returns `true` when the persisted
+    ///   collection cutoff is reached or all non-equivocated peers have submitted.
+    /// - For non-DP rounds, returns `admitted_count() >= config.min_quorum`.
+    pub fn has_quorum_at(
+        &self,
+        clock_epoch_id: u64,
+        now_unix_secs: u64,
+    ) -> Result<bool, RoundError> {
+        if self.is_certified_dp_active() {
+            if self.dp_certified_subsampling_q.is_some_and(|q| q < 1.0) {
+                if self.dp_active_sampled_cohort.is_none() {
+                    return Ok(false);
+                }
+                return self.dp_collection_deadline_reached(clock_epoch_id, now_unix_secs);
+            }
+            if self.dp_collection_deadline_reached(clock_epoch_id, now_unix_secs)? {
+                return Ok(true);
+            }
+            Ok(self.dp_sampled_round_complete())
+        } else {
+            Ok(self.admitted_count() >= self.config.min_quorum)
+        }
     }
 
     /// Active two-phase `SharedSeedSparse` round context, if one has begun (`ST-12`).
@@ -3050,6 +3345,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         validated: ValidatedRoundSubmissionV1,
     ) -> Result<VerifiedRoundSubmissionV1, RoundError> {
+        self.verify_origin_context(&validated.origin_context)?;
         if validated.coordinator_generation != self.coordinator_generation {
             return Err(RoundError::StaleCoordinatorGeneration {
                 expected: self.coordinator_generation,
@@ -3074,6 +3370,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .commit_prepared_admission(validated.replay_admission)
             .map_err(RoundError::ReplayRejected)?;
         Ok(VerifiedRoundSubmissionV1 {
+            origin_context: validated.origin_context,
             coordinator_generation: validated.coordinator_generation,
             round_id: validated.target_round_id,
             sender: validated.sender,
@@ -3089,6 +3386,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         verified: VerifiedRoundSubmissionV1,
     ) -> Result<SubmissionDecision, RoundError> {
+        self.verify_origin_context(&verified.origin_context)?;
         if self.sparse_round.is_some() {
             return Err(RoundError::InvalidWirePayload(
                 "dense update submission is disallowed while a two-phase SharedSeedSparse round is active"
@@ -3218,6 +3516,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         validated: ValidatedSparseCommitmentV1,
     ) -> Result<SubmissionDecision, RoundError> {
+        self.verify_origin_context(&validated.origin_context)?;
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -3394,6 +3693,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         validated: ValidatedSparseOpeningV1,
     ) -> Result<SubmissionDecision, RoundError> {
+        self.verify_origin_context(&validated.origin_context)?;
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -3672,6 +3972,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_subsampling_q_override: Some(subsampling_q),
             dp_explicit_tau: None,
             dp_verified_proof: None,
+            dp_pre_debited_domain_auths: None,
             clear_dp_sampled_cohort: false,
             emit_standard_telemetry: true,
             clear_round_admitted: true,
@@ -3680,10 +3981,16 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             telemetry_equivocated_count,
         };
 
-        let summary = self.commit_round_plan_v1(plan, session)?;
-        if let (Some(opt), Some(committed_opt)) = (server_optimizer, staged_optimizer) {
-            *opt = committed_opt;
-        }
+        let (summary, _manifest_sha256) = self.commit_round_plan_v1(
+            plan,
+            session,
+            move || {
+                if let (Some(opt), Some(committed_opt)) = (server_optimizer, staged_optimizer) {
+                    *opt = committed_opt;
+                }
+            },
+            |_, _| Ok(()),
+        )?;
         Ok((summary, bandwidth_report))
     }
 
@@ -3818,67 +4125,150 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         let (working_updates, staged_transform_audits) =
             apply_update_transforms_for_round(self.current_round, working_updates, transforms);
 
-        let (aggregated_vec, bucketing_report, dp_verified_proof) = if certified_dp_active {
-            let acc = self.dp_accountant.as_ref().ok_or(RoundError::Config(
-                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
-            ))?;
-            let profile = *acc.profile();
-            let q = self.dp_certified_subsampling_q.ok_or(RoundError::Config(
-                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
-            ))?;
-            let fallback_full_cohort;
-            let sampled_cohort_ref = match self.dp_active_sampled_cohort.as_ref() {
-                Some(sampled) => {
-                    if sampled.round_id() != self.current_round
-                        || sampled.run_id_bytes() != self.run_id.as_bytes()
-                    {
-                        return Err(RoundError::DpCohortNotSampled {
-                            round_id: self.current_round,
-                        });
+        let (aggregated_vec, bucketing_report, dp_verified_proof, dp_pre_debited_domain_auths) =
+            if certified_dp_active {
+                let (profile, q, committed_before, prev_cum_orders) = {
+                    let acc = self.dp_accountant.as_ref().ok_or(RoundError::Config(
+                        RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+                    ))?;
+                    let q = self.dp_certified_subsampling_q.ok_or(RoundError::Config(
+                        RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+                    ))?;
+                    (
+                        *acc.profile(),
+                        q,
+                        acc.committed_rounds(),
+                        *acc.cumulative_rdp_orders(),
+                    )
+                };
+                let has_active_cohort = match self.dp_active_sampled_cohort.as_ref() {
+                    Some(sampled) => {
+                        if sampled.round_id() != self.current_round
+                            || sampled.run_id_bytes() != self.run_id.as_bytes()
+                        {
+                            return Err(RoundError::DpCohortNotSampled {
+                                round_id: self.current_round,
+                            });
+                        }
+                        true
                     }
-                    sampled
+                    None => {
+                        if q < 1.0 {
+                            return Err(RoundError::DpCohortNotSampled {
+                                round_id: self.current_round,
+                            });
+                        }
+                        false
+                    }
+                };
+                // C-03: Durably debit `dp/ledger.ndjson` AND advance the in-memory accountant
+                // STRICTLY BEFORE drawing CSPRNG noise, executing `DpFedAvgMechanismV1`, or
+                // invoking fallible optimizer / `FitnessFunction::evaluate` post-processing so a
+                // failing fitness/optimizer check can NEVER create a free noise re-roll oracle!
+                let next_spend_seq =
+                    committed_before
+                        .checked_add(1)
+                        .ok_or(RoundError::PrivacyBudget(
+                            swarm_torch_core::crypto::CryptoError::PrivacyBudgetExhausted,
+                        ))?;
+                let parent_hex = self.parent_digest.to_hex();
+                let attempt_id = crate::artifacts::derive_dp_receipt_id(
+                    self.run_id,
+                    self.current_round,
+                    &parent_hex,
+                    committed_before,
+                );
+                let domain_hex = hex_lower_32(&sha256_slices(&[
+                    b"swarmtorch.dp_domain.single_run.v1",
+                    self.run_id.as_bytes(),
+                ]));
+                let pre_auth = DpDebitAuthorizationV1::derive(
+                    domain_hex,
+                    self.run_id,
+                    self.current_round,
+                    attempt_id,
+                    &parent_hex,
+                    profile,
+                    profile.clipping_radius_tau,
+                    q,
+                    &prev_cum_orders,
+                    committed_before,
+                    next_spend_seq,
+                    ts_unix_nanos,
+                    false,
+                )
+                .map_err(RoundError::PrivacyBudget)?;
+                let run_dir = session.sink().bundle().run_dir();
+                let _ = project_dp_debit_authorization_v2_durable(run_dir, &pre_auth, Some(false))
+                    .map_err(|err| {
+                        if err.kind() == io::ErrorKind::Unsupported {
+                            RoundError::PrivacyBudget(
+                                swarm_torch_core::crypto::CryptoError::UnsupportedPrivacyContractVersion,
+                            )
+                        } else {
+                            RoundError::Io(err)
+                        }
+                    })?;
+                if let Some(acc) = self.dp_accountant.as_mut() {
+                    let orders = pre_auth
+                        .to_ledger_entry_v2(Some(false))
+                        .cumulative_rdp_orders_f64()?;
+                    *acc = swarm_torch_core::dp::RdpAccountantV1::restore_verified_mechanism_from_orders(
+                        profile,
+                        orders,
+                        pre_auth.committed_rounds,
+                    )
+                    .map_err(RoundError::PrivacyBudget)?;
                 }
-                None => {
-                    if q < 1.0 {
-                        return Err(RoundError::DpCohortNotSampled {
+                // F-03: Consume the active sampled cohort, collection cutoff, and admitted set
+                // IMMEDIATELY upon permanent pre-debit so any post-debit abort (e.g., failing
+                // fitness callback) can NEVER re-run `DpFedAvgMechanismV1` on the same realized
+                // Poisson sample under independent-draw accounting (`Mironov et al. 2019`).
+                let owned_cohort = if has_active_cohort {
+                    self.dp_active_sampled_cohort
+                        .take()
+                        .ok_or(RoundError::DpCohortNotSampled {
                             round_id: self.current_round,
-                        });
-                    }
+                        })?
+                } else {
                     let peers: Vec<PeerId> =
                         self.config.authorized_cohort.iter().copied().collect();
-                    fallback_full_cohort = swarm_torch_core::dp::SampledDpCohortV1::full_cohort_v1(
+                    swarm_torch_core::dp::SampledDpCohortV1::full_cohort_v1(
                         &peers,
                         *self.run_id.as_bytes(),
                         self.current_round,
                     )
+                    .map_err(RoundError::PrivacyBudget)?
+                };
+                self.dp_collection_cutoff = None;
+                self.admitted.clear();
+
+                let noise_entropy = swarm_torch_core::dp::DpNoiseEntropyV1::generate_os_csprng()
                     .map_err(RoundError::PrivacyBudget)?;
-                    &fallback_full_cohort
-                }
+                let dp_outcome = swarm_torch_core::dp::DpFedAvgMechanismV1::execute_round_v1(
+                    profile,
+                    swarm_torch_core::dp::DpFedAvgRoundInputV1 {
+                        run_id_bytes: *self.run_id.as_bytes(),
+                        round_id: self.current_round,
+                        parent_digest_bytes: *self.parent_digest.as_bytes(),
+                        parameter_dim: self.model.num_parameters(),
+                        sampled_cohort: &owned_cohort,
+                        noise_entropy,
+                        client_updates: &working_updates,
+                    },
+                )
+                .map_err(RoundError::PrivacyBudget)?;
+                (
+                    dp_outcome.noisy_mean_update,
+                    None,
+                    Some(dp_outcome.proof),
+                    Some(vec![pre_auth]),
+                )
+            } else {
+                let (agg, report) =
+                    self.aggregate_working_updates(&admitted_peers, &working_updates)?;
+                (agg, report, None, None)
             };
-            let noise_entropy = swarm_torch_core::dp::DpNoiseEntropyV1::generate_os_csprng()
-                .map_err(RoundError::PrivacyBudget)?;
-            let dp_outcome = swarm_torch_core::dp::DpFedAvgMechanismV1::execute_round_v1(
-                profile,
-                swarm_torch_core::dp::DpFedAvgRoundInputV1 {
-                    run_id_bytes: *self.run_id.as_bytes(),
-                    round_id: self.current_round,
-                    parent_digest_bytes: *self.parent_digest.as_bytes(),
-                    parameter_dim: self.model.num_parameters(),
-                    sampled_cohort: sampled_cohort_ref,
-                    noise_entropy,
-                    client_updates: &working_updates,
-                },
-            )
-            .map_err(RoundError::PrivacyBudget)?;
-            // Pre-check privacy budget BEFORE optimizer/fitness staging or disk writes.
-            acc.preview_verified_mechanism_round(&dp_outcome.proof)
-                .map_err(RoundError::PrivacyBudget)?;
-            (dp_outcome.noisy_mean_update, None, Some(dp_outcome.proof))
-        } else {
-            let (agg, report) =
-                self.aggregate_working_updates(&admitted_peers, &working_updates)?;
-            (agg, report, None)
-        };
 
         let (candidate_model, staged_optimizer, optimizer_snapshot, fitness_score) =
             stage_model_and_fitness_step(
@@ -3913,7 +4303,11 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             next_generation,
             candidate_model,
             optimizer_snapshot,
-            next_cclip_center: Some(aggregated_vec),
+            next_cclip_center: if certified_dp_active {
+                None
+            } else {
+                Some(aggregated_vec)
+            },
             next_historical_anchors,
             next_historical_digests_without_new: self.historical_digests.clone(),
             next_bucketing_report: bucketing_report,
@@ -3936,6 +4330,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_subsampling_q_override: None,
             dp_explicit_tau: None,
             dp_verified_proof,
+            dp_pre_debited_domain_auths,
             clear_dp_sampled_cohort: certified_dp_active,
             emit_standard_telemetry: true,
             clear_round_admitted: true,
@@ -3944,10 +4339,16 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             telemetry_equivocated_count,
         };
 
-        let summary = self.commit_round_plan_v1(plan, session)?;
-        if let (Some(opt), Some(committed_opt)) = (server_optimizer, staged_optimizer) {
-            *opt = committed_opt;
-        }
+        let (summary, _manifest_sha256) = self.commit_round_plan_v1(
+            plan,
+            session,
+            move || {
+                if let (Some(opt), Some(committed_opt)) = (server_optimizer, staged_optimizer) {
+                    *opt = committed_opt;
+                }
+            },
+            |_, _| Ok(()),
+        )?;
         Ok(summary)
     }
 
@@ -3966,18 +4367,43 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         plan: StagedRoundCommit<M>,
         session: &mut DataOpsSession,
-    ) -> Result<RoundCommitSummaryV1, RoundError> {
+        on_memory_commit: impl FnOnce(),
+        on_post_head_authority_commit: impl FnOnce(&str, &str) -> Result<(), RoundError>,
+    ) -> Result<(RoundCommitSummaryV1, String), RoundError> {
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
 
         // Step 2a: Pre-release DP debit if enabled (permanently recorded once debited).
-        self.pre_release_dp_debit_if_enabled(
-            session,
-            plan.committed_round,
-            plan.ts_unix_nanos,
-            plan.dp_explicit_tau,
-            plan.dp_subsampling_q_override,
-            plan.dp_verified_proof.as_ref(),
-        )?;
+        if let Some(ref domain_auths) = plan.dp_pre_debited_domain_auths {
+            crate::dp_authority::project_ordered_domain_authorizations_v2(
+                &run_dir,
+                domain_auths,
+                None,
+            )?;
+            if let (Some(acc), Some(last_auth)) = (self.dp_accountant.as_mut(), domain_auths.last())
+            {
+                if acc.committed_rounds() < last_auth.committed_rounds {
+                    let profile = *acc.profile();
+                    let orders = last_auth
+                        .to_ledger_entry_v2(Some(false))
+                        .cumulative_rdp_orders_f64()?;
+                    *acc = swarm_torch_core::dp::RdpAccountantV1::restore_verified_mechanism_from_orders(
+                        profile,
+                        orders,
+                        last_auth.committed_rounds,
+                    )
+                    .map_err(RoundError::PrivacyBudget)?;
+                }
+            }
+        } else {
+            self.pre_release_dp_debit_if_enabled(
+                session,
+                plan.committed_round,
+                plan.ts_unix_nanos,
+                plan.dp_explicit_tau,
+                plan.dp_subsampling_q_override,
+                plan.dp_verified_proof.as_ref(),
+            )?;
+        }
 
         // Step 2b: Write all immutable CAS dependencies via write-once CAS blobs.
         let (content_digest, blob_uri, blob_bytes) =
@@ -4042,6 +4468,19 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         let param_count = plan.candidate_model.num_parameters();
         let config_policy_digest_hex =
             compute_base_config_policy_digest_hex(&self.config, param_count);
+        // Under certified DP, scrub private equivocation identities from public CAS resume state
+        // so external bundle observers cannot infer sampled participation (`Amendment D` §3).
+        let certified_dp_release = plan.dp_verified_proof.is_some()
+            || plan
+                .dp_pre_debited_domain_auths
+                .as_ref()
+                .and_then(|v| v.last())
+                .is_some_and(|a| a.profile_identity.guarantees_differential_privacy);
+        let public_equivocated_peers = if certified_dp_release {
+            Vec::new()
+        } else {
+            self.equivocated.iter().copied().collect()
+        };
 
         let resume_v2 = CoordinatorResumeStateV2 {
             schema_version: COORDINATOR_RESUME_STATE_SCHEMA_V2,
@@ -4075,7 +4514,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             bucketing: self.bucketing,
             dp_profile: self.dp_accountant.as_ref().map(|acc| *acc.profile()),
             dp_certified_subsampling_q: self.dp_certified_subsampling_q,
-            equivocated_peers: self.equivocated.iter().copied().collect(),
+            equivocated_peers: public_equivocated_peers,
             committed_unix_nanos: plan.ts_unix_nanos,
         };
         let (_resume_v2_digest, resume_v2_uri, _resume_v2_bytes) =
@@ -4131,27 +4570,36 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 "swarmtorch.round_id".to_string(),
                 AttrValue::I64(plan.committed_round as i64),
             );
-            if let Some(ref proof) = plan.dp_verified_proof {
-                // Redact realized `admitted_peers` count from external bundle telemetry under
-                // certified DP so external observers only see data-independent mechanism parameters.
+            if certified_dp_release {
+                // Redact realized `admitted_peers` AND `equivocated_peers` counts from external
+                // bundle telemetry under certified DP so external observers only see
+                // data-independent mechanism parameters (`Amendment D` §3, `MED-DP-01`).
                 attrs.insert(
                     "swarmtorch.dp_mechanism".to_string(),
                     AttrValue::Str("dp_fedavg_discrete_gaussian_v1".to_string()),
                 );
+                let fixed_denom = plan
+                    .dp_verified_proof
+                    .as_ref()
+                    .map(|p| p.fixed_sensitivity_denominator())
+                    .unwrap_or_else(|| {
+                        self.dp_certified_subsampling_q.unwrap_or(1.0)
+                            * (self.config.authorized_cohort.len() as f64)
+                    });
                 attrs.insert(
                     "swarmtorch.dp_fixed_denominator".to_string(),
-                    AttrValue::F64(proof.fixed_sensitivity_denominator()),
+                    AttrValue::F64(fixed_denom),
                 );
             } else {
                 attrs.insert(
                     "swarmtorch.admitted_peers".to_string(),
                     AttrValue::I64(plan.telemetry_admitted_count as i64),
                 );
+                attrs.insert(
+                    "swarmtorch.equivocated_peers".to_string(),
+                    AttrValue::I64(plan.telemetry_equivocated_count as i64),
+                );
             }
-            attrs.insert(
-                "swarmtorch.equivocated_peers".to_string(),
-                AttrValue::I64(plan.telemetry_equivocated_count as i64),
-            );
             attrs.insert(
                 "swarmtorch.checkpoint_digest".to_string(),
                 AttrValue::Str(content_digest.to_hex()),
@@ -4207,30 +4655,20 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             run_id: self.run_id,
             generation: plan.next_generation,
             round_id: plan.committed_round,
-            manifest_sha256,
+            manifest_sha256: manifest_sha256.clone(),
             resume_state_cas_uri: resume_v2_uri,
             committed_unix_nanos: plan.ts_unix_nanos,
         };
         write_committed_head_v1(&run_dir, &head)?;
 
-        let legacy_resume_state = RoundResumeStateV1 {
-            schema_version: ROUND_RESUME_STATE_SCHEMA_V1,
-            run_id: self.run_id,
-            round_id: plan.committed_round,
-            checkpoint_asset_key: plan.checkpoint_asset_key.clone(),
-            recipe_key,
-            content_digest,
-            blob_uri: blob_uri.clone(),
-            blob_bytes,
-            parameter_count: param_count,
-            committed_unix_nanos: plan.ts_unix_nanos,
-        };
-        write_round_resume_state(&run_dir, &legacy_resume_state)?;
-
         #[cfg(test)]
         self.check_test_fail_point(CommitFailPoint::AfterCommittedHeadBeforeMemory)?;
 
-        // Step 5: Infallible in-memory state transition.
+        // Step 5: Infallible in-memory state transition IMMEDIATELY after the authoritative
+        // `committed_head.json` commit succeeds and BEFORE any fallible secondary mirror writes
+        // (`Plan Addendum #3`, `Wave 17B-3`), guaranteeing live coordinator/optimizer state and
+        // durable `committed_head.json` remain coherent even if a live-process post-head I/O error
+        // occurs on the legacy `round_resume_state.json` mirror.
         self.model = plan.candidate_model;
         self.parent_digest = content_digest;
         self.parent_recipe_key = recipe_key;
@@ -4247,25 +4685,59 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         }
         if plan.clear_dp_sampled_cohort {
             self.dp_active_sampled_cohort = None;
+            self.dp_collection_cutoff = None;
         }
         if plan.clear_round_admitted {
             self.admitted.clear();
             self.lora_admitted_digests.clear();
             // `self.equivocated` persists across rounds and resumes for the entire `run_id` (`ST-01`).
         }
+        on_memory_commit();
 
-        Ok(RoundCommitSummaryV1 {
+        // Step 5b: Transition private DP authority (`PublicationReady -> Committed`) strictly AFTER
+        // authoritative `committed_head.json` + in-memory promotion and BEFORE fallible legacy
+        // `round_resume_state.json` mirror writes (`[H5]`, Plan Addendum #3).
+        let content_digest_hex = content_digest.to_hex();
+        on_post_head_authority_commit(&manifest_sha256, &content_digest_hex)?;
+
+        // Step 6: Secondary legacy `round_resume_state.json` mirror write (after Step 5/5b so a live
+        // returned I/O error cannot leave `self`, `*server_optimizer`, or `DpAttemptControllerV1`
+        // behind `committed_head.json`).
+        let legacy_resume_state = RoundResumeStateV1 {
+            schema_version: ROUND_RESUME_STATE_SCHEMA_V1,
+            run_id: self.run_id,
             round_id: plan.committed_round,
-            admitted_peers: plan.admitted_peers,
-            equivocated_peers: plan.equivocated_peers,
-            checkpoint_asset_key: plan.checkpoint_asset_key,
+            checkpoint_asset_key: plan.checkpoint_asset_key.clone(),
             recipe_key,
             content_digest,
-            blob_uri,
-            fitness_score: plan.fitness_score,
-            frozen_raw_inputs: plan.frozen_raw_inputs,
-            weight_mismatch_warnings: plan.weight_mismatch_warnings,
-        })
+            blob_uri: blob_uri.clone(),
+            blob_bytes,
+            parameter_count: param_count,
+            committed_unix_nanos: plan.ts_unix_nanos,
+        };
+        if self.fail_post_head_legacy_resume_once {
+            self.fail_post_head_legacy_resume_once = false;
+            return Err(RoundError::Io(io::Error::other(
+                "injected live-process I/O error on post-head legacy round_resume_state.json mirror write",
+            )));
+        }
+        write_round_resume_state(&run_dir, &legacy_resume_state)?;
+
+        Ok((
+            RoundCommitSummaryV1 {
+                round_id: plan.committed_round,
+                admitted_peers: plan.admitted_peers,
+                equivocated_peers: plan.equivocated_peers,
+                checkpoint_asset_key: plan.checkpoint_asset_key,
+                recipe_key,
+                content_digest,
+                blob_uri,
+                fitness_score: plan.fitness_score,
+                frozen_raw_inputs: plan.frozen_raw_inputs,
+                weight_mismatch_warnings: plan.weight_mismatch_warnings,
+            },
+            manifest_sha256,
+        ))
     }
 
     fn aggregate_working_updates(
@@ -4529,6 +5001,24 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         self.dp_active_sampled_cohort.as_ref()
     }
 
+    /// Persisted public collection cutoff for the active certified DP attempt, if set (`Plan Addendum #2`).
+    pub const fn dp_collection_cutoff(&self) -> Option<DpCollectionCutoffV1> {
+        self.dp_collection_cutoff
+    }
+
+    /// Evaluate whether the persisted public DP collection cutoff has been reached under
+    /// `(clock_epoch_id, now_unix_secs)` (`Plan Addendum #2`).
+    pub fn dp_collection_deadline_reached(
+        &self,
+        clock_epoch_id: u64,
+        now_unix_secs: u64,
+    ) -> Result<bool, RoundError> {
+        match self.dp_collection_cutoff {
+            Some(cutoff) => Ok(cutoff.is_reached(clock_epoch_id, now_unix_secs)?),
+            None => Ok(false),
+        }
+    }
+
     /// Whether every non-equivocated peer in the active sampled DP cohort has been admitted for `current_round`.
     pub fn dp_sampled_round_complete(&self) -> bool {
         if !self.is_certified_dp_active() {
@@ -4751,6 +5241,880 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         Ok(self.dp_active_sampled_cohort.as_ref().expect("set above"))
     }
 
+    /// Sample the active round's Poisson($q$) cohort using host OS CSPRNG (`getrandom`) and bind
+    /// an explicit [`DpCollectionCutoffV1`] (`MED-DP-01`, `Plan Addendum #2`).
+    pub fn begin_dp_poisson_round_with_cutoff_os_rng_v1(
+        &mut self,
+        cutoff: DpCollectionCutoffV1,
+    ) -> Result<&swarm_torch_core::dp::SampledDpCohortV1, RoundError> {
+        self.begin_dp_poisson_round_os_rng_v1()?;
+        self.dp_collection_cutoff = Some(cutoff);
+        Ok(self.dp_active_sampled_cohort.as_ref().expect("set above"))
+    }
+
+    /// Merge privately persisted equivocated peers recovered from [`DpAttemptControllerV1`] into
+    /// this coordinator's active equivocation filter so cross-round certified DP restarts retain
+    /// equivocation bans even though public bundles scrub them (`[M1]`, `Amendment D` §3).
+    pub fn sync_private_equivocated_peers(&mut self, peers: &BTreeSet<PeerId>) {
+        for &p in peers {
+            self.equivocated.insert(p);
+        }
+    }
+
+    /// Begin a durable certified DP attempt backed by [`DpAttemptControllerV1`] (`Amendment D`).
+    ///
+    /// Atomically reserves or charges domain budget per the frozen `DpRecoveryProfileV1`, samples
+    /// via OS CSPRNG, persists the encrypted private cohort (for resumable profiles) and explicit
+    /// [`DpCollectionCutoffV1`], and returns the durable `attempt_id`.
+    pub fn begin_dp_attempt_with_authority<
+        A: DpAttemptAuthorityStoreV1,
+        S: DpSpendAnchorStoreV1,
+    >(
+        &mut self,
+        controller: &mut DpAttemptControllerV1<A, S>,
+        cutoff: DpCollectionCutoffV1,
+        parent_optimizer_digest_hex: Option<String>,
+        session: &DataOpsSession,
+        ts_unix_nanos: u64,
+    ) -> Result<String, RoundError> {
+        if !self.is_certified_dp_active() {
+            return Err(RoundError::Config(
+                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+            ));
+        }
+        if self.sparse_round.is_some()
+            || !self.admitted.is_empty()
+            || !self.lora_admitted_digests.is_empty()
+        {
+            return Err(RoundError::InvalidWirePayload(
+                "cannot begin DP attempt after round submissions were already admitted".to_string(),
+            ));
+        }
+        if self.dp_active_sampled_cohort.is_some() {
+            return Err(RoundError::DpCohortAlreadySampled {
+                round_id: self.current_round,
+            });
+        }
+        let next_generation = self.coordinator_generation.checked_add(1).ok_or(
+            RoundError::CoordinatorGenerationOverflow {
+                generation: self.coordinator_generation,
+            },
+        )?;
+        // Validate controller lineage/profile/q/parent match BEFORE consuming domain budget (`[H5]`).
+        let tip = controller.tip().ok_or_else(|| {
+            RoundError::from(DpAuthorityError::InvalidStateTransition {
+                expected: "initialized authority".to_string(),
+                actual: "uninitialized".to_string(),
+            })
+        })?;
+        let acc = self.dp_accountant.as_ref().ok_or(RoundError::Config(
+            RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+        ))?;
+        let q = self.dp_certified_subsampling_q.ok_or(RoundError::Config(
+            RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+        ))?;
+        let expected_identity =
+            crate::artifacts::CanonicalDpProfileIdentityV2::from_profile(*acc.profile())
+                .map_err(RoundError::PrivacyBudget)?;
+        let expected_q_hex = swarm_torch_core::dp::encode_f64_canonical_le_hex(q)
+            .map_err(RoundError::PrivacyBudget)?;
+        let parent_hex = self.parent_digest.to_hex();
+        if tip.run_id != self.run_id
+            || tip.profile_identity != expected_identity
+            || tip.subsampling_rate_q_hex != expected_q_hex
+            || tip.parent_model_digest_hex != parent_hex
+        {
+            return Err(RoundError::ResumeStateMismatch(
+                "DP authority lineage, profile, subsampling rate, or parent digest mismatches coordinator"
+                    .to_string(),
+            ));
+        }
+        // Hydrate privately persisted cross-round equivocated peers (`[M1]`).
+        let private_eq = controller.tip_equivocated_peers()?;
+        self.sync_private_equivocated_peers(&private_eq);
+
+        let peers: Vec<PeerId> = self.config.authorized_cohort.iter().copied().collect();
+        let run_dir = session.sink().bundle().run_dir();
+        let (attempt_id, cohort, debit_auth) = controller.begin_attempt(
+            self.current_round,
+            &peers,
+            &parent_hex,
+            parent_optimizer_digest_hex,
+            cutoff,
+            Some(run_dir),
+            ts_unix_nanos,
+        )?;
+        if let (Some(acc), Some(auth)) = (self.dp_accountant.as_mut(), debit_auth.as_ref()) {
+            if acc.committed_rounds() < auth.committed_rounds {
+                let profile = *acc.profile();
+                let orders = auth
+                    .to_ledger_entry_v2(Some(false))
+                    .cumulative_rdp_orders_f64()?;
+                *acc =
+                    swarm_torch_core::dp::RdpAccountantV1::restore_verified_mechanism_from_orders(
+                        profile,
+                        orders,
+                        auth.committed_rounds,
+                    )
+                    .map_err(RoundError::PrivacyBudget)?;
+            }
+        }
+        self.coordinator_generation = next_generation;
+        self.dp_active_sampled_cohort = Some(cohort);
+        self.dp_collection_cutoff = Some(cutoff);
+        Ok(attempt_id)
+    }
+
+    /// Restore an in-flight pre-evaluation DP attempt recovered from [`DpAttemptControllerV1`]
+    /// (`AttemptSampled -> AttemptSampled`), preserving exact sampled cohort, cutoff, accepted
+    /// updates, exact canonical V2 deduplication digests, and private equivocation set
+    /// (`Amendment D` Cases 2–4, `[C1]`).
+    pub fn restore_resumed_dp_attempt(
+        &mut self,
+        resumed: &ResumedAttemptV1,
+    ) -> Result<(), RoundError> {
+        if !self.is_certified_dp_active() {
+            return Err(RoundError::Config(
+                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+            ));
+        }
+        if resumed.round_id != self.current_round
+            || resumed.parent_model_digest_hex != self.parent_digest.to_hex()
+            || resumed.sampled_cohort.round_id() != self.current_round
+            || resumed.sampled_cohort.run_id_bytes() != self.run_id.as_bytes()
+        {
+            return Err(RoundError::ResumeStateMismatch(
+                "resumed DP attempt round_id or parent_model_digest does not match coordinator state"
+                    .to_string(),
+            ));
+        }
+        let next_generation = self.coordinator_generation.checked_add(1).ok_or(
+            RoundError::CoordinatorGenerationOverflow {
+                generation: self.coordinator_generation,
+            },
+        )?;
+        if resumed.admitted_updates.len() != resumed.admitted_payload_digests.len() {
+            return Err(RoundError::ResumeStateMismatch(
+                "resumed DP attempt admitted_updates and admitted_payload_digests length mismatch"
+                    .to_string(),
+            ));
+        }
+        let expected_dim = self.model.num_parameters();
+        let mut staged_admitted = BTreeMap::new();
+        for (&peer, upd) in &resumed.admitted_updates {
+            if !resumed.sampled_cohort.contains_peer(&peer)
+                || resumed.equivocated_peers.contains(&peer)
+            {
+                return Err(RoundError::ResumeStateMismatch(
+                    "resumed admitted update belongs to unsampled or equivocated peer".to_string(),
+                ));
+            }
+            if upd.round_id != self.current_round
+                || upd.sender != *peer.as_bytes()
+                || upd.gradients.len() != expected_dim
+                || upd.gradients.iter().any(|g| !g.is_finite())
+            {
+                return Err(RoundError::ResumeStateMismatch(
+                    "resumed admitted update failed round, sender, dimension, or finiteness check"
+                        .to_string(),
+                ));
+            }
+            let &payload_digest = resumed.admitted_payload_digests.get(&peer).ok_or_else(|| {
+                RoundError::ResumeStateMismatch(
+                    "resumed admitted update missing persisted canonical V2 payload digest"
+                        .to_string(),
+                )
+            })?;
+            staged_admitted.insert(
+                peer,
+                AdmittedPeerEntry {
+                    payload_digest,
+                    update: upd.clone(),
+                    reported_examples: None,
+                },
+            );
+        }
+        let restored_acc = if let (Some(acc), Some(auth)) = (
+            self.dp_accountant.as_ref(),
+            resumed.debit_authorization.as_ref(),
+        ) {
+            if acc.committed_rounds() < auth.committed_rounds {
+                let profile = *acc.profile();
+                let orders = auth
+                    .to_ledger_entry_v2(Some(false))
+                    .cumulative_rdp_orders_f64()?;
+                Some(
+                    swarm_torch_core::dp::RdpAccountantV1::restore_verified_mechanism_from_orders(
+                        profile,
+                        orders,
+                        auth.committed_rounds,
+                    )
+                    .map_err(RoundError::PrivacyBudget)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Commit all validated restored state atomically in memory (`prepare -> validate -> commit`).
+        self.admitted = staged_admitted;
+        self.sync_private_equivocated_peers(&resumed.equivocated_peers);
+        if let Some(acc) = restored_acc {
+            self.dp_accountant = Some(acc);
+        }
+        self.dp_active_sampled_cohort = Some(resumed.sampled_cohort.clone());
+        self.dp_collection_cutoff = Some(resumed.collection_cutoff);
+        self.coordinator_generation = next_generation;
+        Ok(())
+    }
+
+    /// Execute Stages A -> B -> C + private authority persistence BEFORE acknowledging an accepted
+    /// client update (`Amendment D` Case 3, `[C1]`).
+    pub fn submit_verified_delivery_with_authority<
+        A: DpAttemptAuthorityStoreV1,
+        S: DpSpendAnchorStoreV1,
+    >(
+        &mut self,
+        controller: &mut DpAttemptControllerV1<A, S>,
+        attempt_id: &str,
+        delivery_bytes: &[u8],
+        max_delivery_bytes: usize,
+        now_secs: u64,
+        ts_unix_nanos: u64,
+    ) -> Result<SubmissionDecision, RoundError> {
+        // Validate controller state BEFORE consuming the peer's replay sequence (`[C1]`)!
+        let tip = controller.tip().ok_or_else(|| {
+            RoundError::from(DpAuthorityError::InvalidStateTransition {
+                expected: "AttemptSampled".to_string(),
+                actual: "uninitialized".to_string(),
+            })
+        })?;
+        if tip.state != crate::dp_authority::DpAttemptStateV1::AttemptSampled {
+            return Err(RoundError::from(DpAuthorityError::InvalidStateTransition {
+                expected: "AttemptSampled".to_string(),
+                actual: format!("{:?}", tip.state),
+            }));
+        }
+        if tip.attempt_id.as_deref() != Some(attempt_id) {
+            return Err(RoundError::from(DpAuthorityError::AttemptMismatch {
+                expected: tip.attempt_id.clone().unwrap_or_default(),
+                got: attempt_id.to_string(),
+            }));
+        }
+        if tip.run_id != self.run_id || tip.round_id != self.current_round {
+            return Err(RoundError::ResumeStateMismatch(
+                "DP authority tip run_id or round_id disagrees with coordinator".to_string(),
+            ));
+        }
+
+        let prepared =
+            self.prepare_verified_delivery(delivery_bytes, max_delivery_bytes, now_secs)?;
+        let ctx = self.expected_round_context();
+        let validated = ctx.validate_sync_submission(prepared)?;
+        let verified = self.commit_prepared_submission(validated)?;
+        if self.equivocated.contains(&verified.sender) {
+            return Err(RoundError::EquivocationRejected {
+                sender: verified.sender,
+                round_id: self.current_round,
+            });
+        }
+        self.check_dp_sampled_cohort_membership(verified.sender)?;
+        let grad_update = GradientUpdate {
+            sender: *verified.sender.as_bytes(),
+            sequence: verified.sequence,
+            gradients: verified.values,
+            round_id: self.current_round,
+        };
+        if let Some(existing) = self.admitted.get(&verified.sender) {
+            if existing.payload_digest == verified.canonical_payload_digest {
+                return Ok(SubmissionDecision::DuplicateIdempotentAck);
+            }
+            // Persist private equivocation BEFORE mutating local state across ALL recovery profiles
+            // (including `ChargeAtSamplingLowRetention`), propagating storage I/O errors (`[C1]`, `[F-02]`).
+            controller
+                .record_equivocation(attempt_id, verified.sender, ts_unix_nanos)
+                .map_err(RoundError::from)?;
+            self.admitted.remove(&verified.sender);
+            self.equivocated.insert(verified.sender);
+            return Err(RoundError::EquivocationRejected {
+                sender: verified.sender,
+                round_id: self.current_round,
+            });
+        }
+        let first_accept = match controller.record_admitted_update(
+            attempt_id,
+            verified.sender,
+            verified.canonical_payload_digest,
+            &grad_update,
+            ts_unix_nanos,
+        ) {
+            Ok(v) => v,
+            Err(DpAuthorityError::EquivocationDetected { .. }) => {
+                self.equivocated.insert(verified.sender);
+                return Err(RoundError::EquivocationRejected {
+                    sender: verified.sender,
+                    round_id: self.current_round,
+                });
+            }
+            Err(other) => return Err(RoundError::from(other)),
+        };
+        self.admitted.insert(
+            verified.sender,
+            AdmittedPeerEntry {
+                payload_digest: verified.canonical_payload_digest,
+                update: grad_update,
+                reported_examples: verified.reported_examples,
+            },
+        );
+        if first_accept {
+            Ok(SubmissionDecision::Admitted {
+                admitted_count: self.admitted.len(),
+                min_quorum: self.config.min_quorum,
+            })
+        } else {
+            Ok(SubmissionDecision::DuplicateIdempotentAck)
+        }
+    }
+
+    /// Execute the full durable Amendment D certified DP finalization pipeline:
+    /// `AttemptSampled -> DebitDurable -> execute_round_v1 -> SanitizedDurable -> post-processing ->
+    /// PublicationReady -> committed_head.json -> Committed` (`Amendment D` §2–3).
+    ///
+    /// **Observer & Fitness Note:** Approved post-processing (optimizer step and optional `fitness`
+    /// evaluation) executes strictly **after** `SanitizedDurable` is verified on disk. Any `fitness`
+    /// callback evaluating fresh private data requires separate differential privacy accounting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_dp_round_with_authority<O, F, A, S>(
+        &mut self,
+        controller: &mut DpAttemptControllerV1<A, S>,
+        attempt_id: &str,
+        server_optimizer: Option<&mut O>,
+        fitness: Option<&F>,
+        session: &mut DataOpsSession,
+        ts_unix_nanos: u64,
+    ) -> Result<RoundCommitSummaryV1, RoundError>
+    where
+        O: SwarmOptimizer<Model = M> + Clone,
+        F: FitnessFunction<Model = M>,
+        A: DpAttemptAuthorityStoreV1,
+        S: DpSpendAnchorStoreV1,
+    {
+        if !self.is_certified_dp_active()
+            || self.sparse_round.is_some()
+            || !matches!(self.config.aggregation, RobustAggregation::FedAvg)
+            || !matches!(
+                self.config.weighting_policy,
+                WeightingPolicyV1::EqualPeerVote
+            )
+            || self.config.max_staleness != 0
+            || self.bucketing.is_some()
+            || self.fedasync_policy.is_some()
+        {
+            return Err(RoundError::Config(
+                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+            ));
+        }
+
+        let acc = self.dp_accountant.as_ref().ok_or(RoundError::Config(
+            RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+        ))?;
+        let profile = *acc.profile();
+        let q = self.dp_certified_subsampling_q.ok_or(RoundError::Config(
+            RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+        ))?;
+        let _ = self
+            .current_round
+            .checked_add(1)
+            .ok_or(RoundError::RoundIdOverflow {
+                round_id: self.current_round,
+            })?;
+        let _ = self.coordinator_generation.checked_add(1).ok_or(
+            RoundError::CoordinatorGenerationOverflow {
+                generation: self.coordinator_generation,
+            },
+        )?;
+
+        // Validate sampled cohort and authority state STRICTLY BEFORE claiming permanent spend (`[H5]`)!
+        let fallback_full_cohort;
+        let sampled_cohort_ref = match self.dp_active_sampled_cohort.as_ref() {
+            Some(sampled) => {
+                if sampled.round_id() != self.current_round
+                    || sampled.run_id_bytes() != self.run_id.as_bytes()
+                {
+                    return Err(RoundError::DpCohortNotSampled {
+                        round_id: self.current_round,
+                    });
+                }
+                sampled
+            }
+            None => {
+                if q < 1.0 {
+                    return Err(RoundError::DpCohortNotSampled {
+                        round_id: self.current_round,
+                    });
+                }
+                let peers: Vec<PeerId> = self.config.authorized_cohort.iter().copied().collect();
+                fallback_full_cohort = swarm_torch_core::dp::SampledDpCohortV1::full_cohort_v1(
+                    &peers,
+                    *self.run_id.as_bytes(),
+                    self.current_round,
+                )
+                .map_err(RoundError::PrivacyBudget)?;
+                &fallback_full_cohort
+            }
+        };
+        let tip = controller.tip().ok_or_else(|| {
+            RoundError::from(DpAuthorityError::InvalidStateTransition {
+                expected: "AttemptSampled".to_string(),
+                actual: "uninitialized".to_string(),
+            })
+        })?;
+        if tip.run_id != self.run_id
+            || tip.round_id != self.current_round
+            || tip.parent_model_digest_hex != self.parent_digest.to_hex()
+        {
+            return Err(RoundError::ResumeStateMismatch(
+                "DP authority tip run_id, round_id, or parent_model_digest mismatches coordinator"
+                    .to_string(),
+            ));
+        }
+
+        let mut working_updates = Vec::with_capacity(self.admitted.len());
+        let mut admitted_peers = Vec::with_capacity(self.admitted.len());
+        let mut frozen_raw_inputs = BTreeMap::new();
+        for (&peer_id, entry) in &self.admitted {
+            self.check_dp_sampled_cohort_membership(peer_id)?;
+            admitted_peers.push(peer_id);
+            frozen_raw_inputs.insert(peer_id, entry.update.gradients.clone());
+            working_updates.push(entry.update.clone());
+        }
+
+        // Step 1: Claim permanent evaluation debit (`AttemptSampled -> DebitDurable`) BEFORE
+        // running the mechanism.
+        let run_dir = session.sink().bundle().run_dir().to_path_buf();
+        let debit_auth =
+            controller.claim_evaluation_debit(attempt_id, Some(&run_dir), ts_unix_nanos)?;
+
+        // Step 2: Execute exact Discrete-Gaussian `DpFedAvgV1` mechanism.
+        let noise_entropy = swarm_torch_core::dp::DpNoiseEntropyV1::generate_os_csprng()
+            .map_err(RoundError::PrivacyBudget)?;
+        let dp_outcome = swarm_torch_core::dp::DpFedAvgMechanismV1::execute_round_v1(
+            profile,
+            swarm_torch_core::dp::DpFedAvgRoundInputV1 {
+                run_id_bytes: *self.run_id.as_bytes(),
+                round_id: self.current_round,
+                parent_digest_bytes: *self.parent_digest.as_bytes(),
+                parameter_dim: self.model.num_parameters(),
+                sampled_cohort: sampled_cohort_ref,
+                noise_entropy,
+                client_updates: &working_updates,
+            },
+        )
+        .map_err(RoundError::PrivacyBudget)?;
+
+        // Step 3: Durably persist `SanitizedDurable` BEFORE fallible optimizer/fitness staging!
+        let _attestation = controller.record_sanitized_result(
+            attempt_id,
+            &dp_outcome.noisy_mean_update,
+            &dp_outcome.proof,
+            ts_unix_nanos,
+        )?;
+
+        self.stage_and_publish_sanitized_dp_attempt(
+            controller,
+            attempt_id,
+            &dp_outcome.noisy_mean_update,
+            dp_outcome.proof,
+            debit_auth,
+            admitted_peers,
+            frozen_raw_inputs,
+            server_optimizer,
+            fitness,
+            session,
+            ts_unix_nanos,
+        )
+    }
+
+    /// Resume approved post-processing and publication from a verified `SanitizedDurable` recovery
+    /// record with ZERO new mechanism invocations and ZERO extra privacy debits (`Amendment D` Case 7).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_post_processing_with_authority<O, F, A, S>(
+        &mut self,
+        controller: &mut DpAttemptControllerV1<A, S>,
+        recovery: &SanitizedAttemptRecoveryV1,
+        server_optimizer: Option<&mut O>,
+        fitness: Option<&F>,
+        session: &mut DataOpsSession,
+        ts_unix_nanos: u64,
+    ) -> Result<RoundCommitSummaryV1, RoundError>
+    where
+        O: SwarmOptimizer<Model = M> + Clone,
+        F: FitnessFunction<Model = M>,
+        A: DpAttemptAuthorityStoreV1,
+        S: DpSpendAnchorStoreV1,
+    {
+        if !self.is_certified_dp_active() {
+            return Err(RoundError::Config(
+                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+            ));
+        }
+        if recovery.round_id != self.current_round
+            || recovery.parent_model_digest_hex != self.parent_digest.to_hex()
+            || recovery.debit_authorization.run_id != self.run_id
+            || recovery.verified_proof.run_id_bytes() != self.run_id.as_bytes()
+            || recovery.verified_proof.round_id() != self.current_round
+        {
+            return Err(RoundError::ResumeStateMismatch(
+                "SanitizedDurable recovery run_id, round_id, or parent_model_digest does not match coordinator state"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref expected_opt_digest) = recovery.parent_optimizer_digest_hex {
+            let actual_opt_digest =
+                compute_optimizer_snapshot_digest_hex(server_optimizer.as_deref())?;
+            if actual_opt_digest.as_deref() != Some(expected_opt_digest.as_str()) {
+                return Err(RoundError::ResumeStateMismatch(
+                    "SanitizedDurable parent_optimizer_digest_hex does not match live server_optimizer state"
+                        .to_string(),
+                ));
+            }
+        }
+        let private_eq = controller.tip_equivocated_peers()?;
+        self.sync_private_equivocated_peers(&private_eq);
+
+        self.stage_and_publish_sanitized_dp_attempt(
+            controller,
+            &recovery.attempt_id,
+            &recovery.noisy_mean_update,
+            recovery.verified_proof.clone(),
+            recovery.debit_authorization.clone(),
+            Vec::new(),
+            BTreeMap::new(),
+            server_optimizer,
+            fitness,
+            session,
+            ts_unix_nanos,
+        )
+    }
+
+    /// Idempotently redeliver a verified `PublicationReady` transactional outbox package to
+    /// `committed_head.json` and transition `PublicationReady -> Committed` with ZERO new
+    /// mechanism invocations, ZERO extra debits, and ZERO second optimizer applications
+    /// (`Amendment D` Cases 8–9).
+    pub fn redeliver_publication_with_authority<O, A, S>(
+        &mut self,
+        controller: &mut DpAttemptControllerV1<A, S>,
+        recovery: &PublicationPackageRecoveryV1,
+        server_optimizer: Option<&mut O>,
+        session: &mut DataOpsSession,
+        ts_unix_nanos: u64,
+    ) -> Result<RoundCommitSummaryV1, RoundError>
+    where
+        O: SwarmOptimizer<Model = M> + Clone,
+        A: DpAttemptAuthorityStoreV1,
+        S: DpSpendAnchorStoreV1,
+    {
+        if !self.is_certified_dp_active() {
+            return Err(RoundError::Config(
+                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+            ));
+        }
+        if recovery.round_id != self.current_round
+            || recovery.package.parent_model_digest_hex != self.parent_digest.to_hex()
+            || recovery.debit_authorization.run_id != self.run_id
+            || recovery.package.next_model_generation <= self.coordinator_generation
+        {
+            return Err(RoundError::ResumeStateMismatch(
+                "PublicationReady recovery run_id, round_id, generation, or parent_model_digest does not match coordinator state"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref expected_opt_digest) = recovery.package.parent_optimizer_digest_hex {
+            let actual_opt_digest =
+                compute_optimizer_snapshot_digest_hex(server_optimizer.as_deref())?;
+            if actual_opt_digest.as_deref() != Some(expected_opt_digest.as_str()) {
+                return Err(RoundError::ResumeStateMismatch(
+                    "PublicationReady parent_optimizer_digest_hex does not match live server_optimizer state"
+                        .to_string(),
+                ));
+            }
+        }
+        let private_eq = controller.tip_equivocated_peers()?;
+        self.sync_private_equivocated_peers(&private_eq);
+
+        let candidate_params = recovery.package.decode_candidate_model_parameters()?;
+        let fitness_score = recovery.package.decode_fitness_score()?;
+        let mut candidate_model = self.model.clone();
+        candidate_model
+            .load_parameters(&candidate_params)
+            .map_err(RoundError::Aggregation)?;
+        let expected_state = swarm_torch_models::ModelState::new(
+            "swarmtorch.checkpoint.v1",
+            candidate_model.parameters().to_vec(),
+        );
+        let expected_bytes = expected_state.to_bytes().map_err(|e| {
+            RoundError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        })?;
+        let computed_digest = CheckpointContentDigestV1::from_bytes_slice(&expected_bytes);
+        if computed_digest.to_hex() != recovery.package.checkpoint_digest_hex {
+            return Err(RoundError::ResumeStateMismatch(
+                "PublicationReady candidate_model digest mismatches package checkpoint_digest_hex"
+                    .to_string(),
+            ));
+        }
+
+        let optimizer_snapshot: Option<OptimizerStateSnapshotV1> = match recovery
+            .package
+            .candidate_optimizer_snapshot_json
+            .as_deref()
+        {
+            Some(j) => Some(serde_json::from_str(j).map_err(|e| {
+                RoundError::OptimizerStateError(format!(
+                    "failed to decode PublicationReady optimizer snapshot: {e}"
+                ))
+            })?),
+            None => None,
+        };
+        let staged_optimizer = match (server_optimizer.as_deref(), optimizer_snapshot.as_ref()) {
+            (Some(opt), Some(snap)) => {
+                let mut cloned = opt.clone();
+                cloned
+                    .restore_state(snap)
+                    .map_err(|e| RoundError::OptimizerStateError(format!("{e:?}")))?;
+                Some(cloned)
+            }
+            _ => None,
+        };
+
+        let ordered_domain_auths = controller
+            .ordered_domain_authorizations_up_to(recovery.debit_authorization.spend_sequence)?;
+        let committed_round = self.current_round;
+        let next_round = committed_round
+            .checked_add(1)
+            .ok_or(RoundError::RoundIdOverflow {
+                round_id: committed_round,
+            })?;
+        let next_generation = recovery.package.next_model_generation;
+        let next_historical_anchors = self.compute_next_historical_anchors(
+            committed_round,
+            candidate_model.parameters().to_vec(),
+        );
+        let checkpoint_asset_key = format!("checkpoint://round/{committed_round}");
+        let node_key = format!("train/round_{committed_round}");
+        let plan = StagedRoundCommit {
+            committed_round,
+            next_round,
+            next_generation,
+            candidate_model,
+            optimizer_snapshot,
+            next_cclip_center: None,
+            next_historical_anchors,
+            next_historical_digests_without_new: self.historical_digests.clone(),
+            next_bucketing_report: None,
+            next_sparse_bandwidth_report: self.last_sparse_bandwidth_report,
+            clear_sparse_round: false,
+            checkpoint_asset_key,
+            node_key,
+            op_type: "swarm_round_dp_fedavg_v1".to_string(),
+            output_rows: None,
+            admitted_peers: Vec::new(),
+            equivocated_peers: Vec::new(),
+            frozen_raw_inputs: BTreeMap::new(),
+            weight_mismatch_warnings: Vec::new(),
+            fitness_score,
+            staged_transform_audits: Vec::new(),
+            dp_subsampling_q_override: None,
+            dp_explicit_tau: None,
+            dp_verified_proof: None,
+            dp_pre_debited_domain_auths: Some(ordered_domain_auths),
+            clear_dp_sampled_cohort: true,
+            emit_standard_telemetry: true,
+            clear_round_admitted: true,
+            ts_unix_nanos: recovery.package.ts_unix_ns,
+            telemetry_admitted_count: 0,
+            telemetry_equivocated_count: 0,
+        };
+
+        let attempt_id_ref = recovery.attempt_id.as_str();
+        let (summary, _manifest_sha256) = self.commit_round_plan_v1(
+            plan,
+            session,
+            move || {
+                if let (Some(opt), Some(committed_opt)) = (server_optimizer, staged_optimizer) {
+                    *opt = committed_opt;
+                }
+            },
+            |manifest_sha256, checkpoint_digest_hex| {
+                let _ = controller.record_committed(
+                    attempt_id_ref,
+                    next_generation,
+                    manifest_sha256.to_string(),
+                    checkpoint_digest_hex.to_string(),
+                    ts_unix_nanos,
+                )?;
+                Ok(())
+            },
+        )?;
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_and_publish_sanitized_dp_attempt<O, F, A, S>(
+        &mut self,
+        controller: &mut DpAttemptControllerV1<A, S>,
+        attempt_id: &str,
+        noisy_mean_update: &[f32],
+        verified_proof: swarm_torch_core::dp::VerifiedDpMechanismRoundV1,
+        debit_auth: DpDebitAuthorizationV1,
+        admitted_peers: Vec<PeerId>,
+        frozen_raw_inputs: BTreeMap<PeerId, Vec<f32>>,
+        server_optimizer: Option<&mut O>,
+        fitness: Option<&F>,
+        session: &mut DataOpsSession,
+        ts_unix_nanos: u64,
+    ) -> Result<RoundCommitSummaryV1, RoundError>
+    where
+        O: SwarmOptimizer<Model = M> + Clone,
+        F: FitnessFunction<Model = M>,
+        A: DpAttemptAuthorityStoreV1,
+        S: DpSpendAnchorStoreV1,
+    {
+        let committed_round = self.current_round;
+        let next_round = committed_round
+            .checked_add(1)
+            .ok_or(RoundError::RoundIdOverflow {
+                round_id: committed_round,
+            })?;
+        let next_generation = self.coordinator_generation.checked_add(1).ok_or(
+            RoundError::CoordinatorGenerationOverflow {
+                generation: self.coordinator_generation,
+            },
+        )?;
+
+        // Approved post-processing executes strictly AFTER `SanitizedDurable`.
+        let (candidate_model, staged_optimizer, optimizer_snapshot, fitness_score) =
+            stage_model_and_fitness_step(
+                &self.model,
+                self.config.update_kind,
+                noisy_mean_update,
+                server_optimizer.as_deref(),
+                fitness,
+            )?;
+
+        let state = swarm_torch_models::ModelState::new(
+            "swarmtorch.checkpoint.v1",
+            candidate_model.parameters().to_vec(),
+        );
+        let state_bytes = state.to_bytes().map_err(|e| {
+            RoundError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        })?;
+        let checkpoint_digest_hex =
+            CheckpointContentDigestV1::from_bytes_slice(&state_bytes).to_hex();
+        let opt_json = match optimizer_snapshot.as_ref() {
+            Some(snap) => Some(serde_json::to_string(snap).map_err(|e| {
+                RoundError::OptimizerStateError(format!(
+                    "failed to serialize optimizer snapshot: {e}"
+                ))
+            })?),
+            None => None,
+        };
+        let package_digest_hex = compute_publication_package_digest_hex(
+            attempt_id,
+            committed_round,
+            next_generation,
+            &checkpoint_digest_hex,
+            opt_json.as_deref(),
+            fitness_score,
+        );
+        let parent_optimizer_digest_hex = controller
+            .tip()
+            .and_then(|t| t.parent_optimizer_digest_hex.clone());
+        let candidate_model_parameter_bits: Vec<u32> = candidate_model
+            .parameters()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let package = PrivatePublicationPackageV1 {
+            attempt_id: attempt_id.to_string(),
+            round_id: committed_round,
+            next_model_generation: next_generation,
+            parent_model_digest_hex: self.parent_digest.to_hex(),
+            parent_optimizer_digest_hex,
+            candidate_model_parameter_bits,
+            candidate_optimizer_snapshot_json: opt_json,
+            fitness_score_bits: fitness_score.map(|f| f.to_bits()),
+            checkpoint_digest_hex: checkpoint_digest_hex.clone(),
+            package_digest_hex,
+            ts_unix_ns: ts_unix_nanos,
+        };
+        let _pub_id = controller.record_publication_ready(&package, ts_unix_nanos)?;
+
+        let ordered_domain_auths =
+            controller.ordered_domain_authorizations_up_to(debit_auth.spend_sequence)?;
+        let next_historical_anchors = self.compute_next_historical_anchors(
+            committed_round,
+            candidate_model.parameters().to_vec(),
+        );
+        let checkpoint_asset_key = format!("checkpoint://round/{committed_round}");
+        let node_key = format!("train/round_{committed_round}");
+        let plan = StagedRoundCommit {
+            committed_round,
+            next_round,
+            next_generation,
+            candidate_model,
+            optimizer_snapshot,
+            next_cclip_center: None,
+            next_historical_anchors,
+            next_historical_digests_without_new: self.historical_digests.clone(),
+            next_bucketing_report: None,
+            next_sparse_bandwidth_report: self.last_sparse_bandwidth_report,
+            clear_sparse_round: false,
+            checkpoint_asset_key,
+            node_key,
+            op_type: "swarm_round_dp_fedavg_v1".to_string(),
+            output_rows: None,
+            admitted_peers,
+            equivocated_peers: Vec::new(),
+            frozen_raw_inputs,
+            weight_mismatch_warnings: Vec::new(),
+            fitness_score,
+            staged_transform_audits: Vec::new(),
+            dp_subsampling_q_override: None,
+            dp_explicit_tau: None,
+            dp_verified_proof: Some(verified_proof),
+            dp_pre_debited_domain_auths: Some(ordered_domain_auths),
+            clear_dp_sampled_cohort: true,
+            emit_standard_telemetry: true,
+            clear_round_admitted: true,
+            ts_unix_nanos,
+            telemetry_admitted_count: 0,
+            telemetry_equivocated_count: 0,
+        };
+
+        let (summary, _manifest_sha256) = self.commit_round_plan_v1(
+            plan,
+            session,
+            move || {
+                if let (Some(opt), Some(committed_opt)) = (server_optimizer, staged_optimizer) {
+                    *opt = committed_opt;
+                }
+            },
+            |manifest_sha256, committed_digest_hex| {
+                let _ = controller.record_committed(
+                    attempt_id,
+                    next_generation,
+                    manifest_sha256.to_string(),
+                    committed_digest_hex.to_string(),
+                    ts_unix_nanos,
+                )?;
+                Ok(())
+            },
+        )?;
+        Ok(summary)
+    }
+
     /// Configure an **experimental hypothetical** Rényi Differential Privacy budget accountant
     /// backed by `dp/ledger.ndjson` (`ADR-0023` §4.2, `W12-03`, `ST-02`).
     ///
@@ -4948,6 +6312,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         validated: ValidatedFedAsyncSubmissionV1,
     ) -> Result<VerifiedFedAsyncSubmissionV1, RoundError> {
+        self.verify_origin_context(&validated.origin_context)?;
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -4975,6 +6340,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .commit_prepared_admission(validated.replay_admission)
             .map_err(RoundError::ReplayRejected)?;
         Ok(VerifiedFedAsyncSubmissionV1 {
+            origin_context: validated.origin_context,
             coordinator_generation: validated.coordinator_generation,
             base_round_id: validated.base_round_id,
             sender: validated.sender,
@@ -4997,6 +6363,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         ),
         RoundError,
     > {
+        self.verify_origin_context(&verified.origin_context)?;
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -5130,6 +6497,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_subsampling_q_override: Some(subsampling_rate_q),
             dp_explicit_tau: self.fedasync_clip_norm,
             dp_verified_proof: None,
+            dp_pre_debited_domain_auths: None,
             clear_dp_sampled_cohort: false,
             emit_standard_telemetry: false,
             clear_round_admitted: true,
@@ -5138,7 +6506,8 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             telemetry_equivocated_count,
         };
 
-        let summary = self.commit_round_plan_v1(plan, session)?;
+        let (summary, _manifest_sha256) =
+            self.commit_round_plan_v1(plan, session, || {}, |_, _| Ok(()))?;
         Ok((outcome, summary))
     }
 
@@ -5169,6 +6538,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         validated: ValidatedLoraSubmissionV1,
     ) -> Result<VerifiedLoraSubmissionV1, RoundError> {
+        self.verify_origin_context(&validated.origin_context)?;
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -5212,6 +6582,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .entry(validated.sender)
             .or_insert(validated.canonical_payload_digest);
         Ok(VerifiedLoraSubmissionV1 {
+            origin_context: validated.origin_context,
             coordinator_generation: validated.coordinator_generation,
             round_id: validated.round_id,
             sender: validated.sender,
@@ -5247,6 +6618,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         let mut seen_peers = BTreeSet::new();
         let mut pairs: Vec<(PeerId, LoraAdapterPairV1)> = Vec::with_capacity(submissions.len());
         for sub in submissions {
+            self.verify_origin_context(&sub.origin_context)?;
             if sub.coordinator_generation != self.coordinator_generation {
                 return Err(RoundError::StaleCoordinatorGeneration {
                     expected: self.coordinator_generation,
@@ -5376,6 +6748,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_subsampling_q_override: Some(subsampling_rate_q),
             dp_explicit_tau: None,
             dp_verified_proof: None,
+            dp_pre_debited_domain_auths: None,
             clear_dp_sampled_cohort: false,
             emit_standard_telemetry: false,
             clear_round_admitted: true,
@@ -5384,12 +6757,106 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             telemetry_equivocated_count,
         };
 
-        let _summary = self.commit_round_plan_v1(plan, session)?;
-        if let (Some(base_w), Some(staged)) = (base_weights_to_merge, staged_base_weights) {
-            base_w.copy_from_slice(&staged);
-        }
+        let (_summary, _manifest_sha256) = self.commit_round_plan_v1(
+            plan,
+            session,
+            move || {
+                if let (Some(base_w), Some(staged)) = (base_weights_to_merge, staged_base_weights) {
+                    base_w.copy_from_slice(&staged);
+                }
+            },
+            |_, _| Ok(()),
+        )?;
 
         Ok(outcome)
+    }
+}
+
+/// Canonical DP profile & coordinator-configuration compatibility validator shared across all
+/// `resume_exact_training_state*` branches (`C-04`, `F-04`).
+fn validate_dp_resume_profile_and_config_v1(
+    profile: swarm_torch_core::dp::DpMechanismProfileV1,
+    maybe_q: Option<f64>,
+    config: &RoundCoordinatorConfig,
+    has_bucketing: bool,
+    has_fedasync: bool,
+) -> Result<Option<f64>, RoundError> {
+    profile.validate().map_err(RoundError::PrivacyBudget)?;
+    match profile.classification {
+        swarm_torch_core::dp::PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly => {
+            if maybe_q.is_some() {
+                return Err(RoundError::ResumeStateMismatch(
+                    "experimental dp_profile cannot specify dp_certified_subsampling_q"
+                        .to_string(),
+                ));
+            }
+            Ok(None)
+        }
+        swarm_torch_core::dp::PrivacyAccountingClassificationV1::VerifiedMechanismProtected => {
+            let q = maybe_q.ok_or_else(|| {
+                RoundError::ResumeStateMismatch(
+                    "missing dp_certified_subsampling_q for VerifiedMechanismProtected dp_profile"
+                        .to_string(),
+                )
+            })?;
+            if profile.unit != swarm_torch_core::dp::DpUnitV1::ClientLevel {
+                return Err(RoundError::ResumeStateMismatch(
+                    "certified DpFedAvgV1 resume requires DpUnitV1::ClientLevel".to_string(),
+                ));
+            }
+            let _ = swarm_torch_core::dp::compute_discrete_sigma_z_v1(profile.noise_multiplier)
+                .map_err(RoundError::PrivacyBudget)?;
+            if !swarm_torch_core::dp::verified_dp_adjacency_subsampling_supported_v1(
+                profile.adjacency,
+                q,
+            ) || (q * (config.authorized_cohort.len() as f64)) < 1.0
+            {
+                return Err(RoundError::ResumeStateMismatch(
+                    "invalid dp_certified_subsampling_q or unsupported ReplaceOne+subsampling"
+                        .to_string(),
+                ));
+            }
+            if !matches!(config.aggregation, RobustAggregation::FedAvg)
+                || !matches!(config.weighting_policy, WeightingPolicyV1::EqualPeerVote)
+                || config.max_staleness != 0
+                || has_bucketing
+                || has_fedasync
+            {
+                return Err(RoundError::ResumeStateMismatch(
+                    "certified DpFedAvgV1 resume requires synchronous FedAvg, EqualPeerVote, and no bucketing or FedAsync"
+                        .to_string(),
+                ));
+            }
+            Ok(Some(q))
+        }
+    }
+}
+
+/// Compute the canonical SHA-256 hex digest of an optimizer's [`OptimizerStateSnapshotV1`] for
+/// parent-optimizer identity binding across `SanitizedDurable` and `PublicationReady` recovery
+/// (`Amendment D` §3, `[M3]`).
+pub fn compute_optimizer_snapshot_digest_hex<M, O>(
+    server_optimizer: Option<&O>,
+) -> Result<Option<String>, RoundError>
+where
+    M: SwarmModel,
+    O: SwarmOptimizer<Model = M>,
+{
+    match server_optimizer {
+        Some(opt) => {
+            let snap = opt
+                .snapshot_state()
+                .map_err(|e| RoundError::OptimizerStateError(format!("{e:?}")))?;
+            let bytes = serde_json::to_vec(&snap).map_err(|e| {
+                RoundError::OptimizerStateError(format!(
+                    "failed to serialize optimizer snapshot for digest: {e}"
+                ))
+            })?;
+            let digest =
+                sha256_slices(&[b"swarmtorch.dp_authority.optimizer_snapshot.v1\0", &bytes]);
+            Ok(Some(hex_lower_32(&digest)))
+        }
+        None => Ok(None),
     }
 }
 
@@ -6848,22 +8315,35 @@ mod tests {
             1
         );
 
-        // Recover coordinator from disk: spent budget from crashed attempt remains debited (non-refundable)!
+        // Recover coordinator from disk: unprotected resume MUST fail closed (`C-04`) when
+        // `dp/ledger.ndjson` exists on disk while Round-0 genesis has `dp_profile=None`, and
+        // explicit `resume_exact_training_state_with_dp_profile` preserves the spent debit!
         let _resume_state = crate::artifacts::read_verified_round_resume_state(&run_dir)
             .unwrap()
             .unwrap();
-        let mut recovered = SwarmRoundCoordinator::<LinearModel>::resume_exact_training_state::<
-            SgdOptimizer<LinearModel, 16>,
-        >(
-            config,
-            linear_model_2_1(&[0.0, 0.0, 0.0]),
-            None,
-            &session,
-            &TrustPolicy::LegacyPermissive,
-        )
-        .unwrap();
-        recovered
-            .configure_dp_accountant(&run_dir, dp_profile)
+        assert!(matches!(
+            SwarmRoundCoordinator::<LinearModel>::resume_exact_training_state::<
+                SgdOptimizer<LinearModel, 16>,
+            >(
+                config.clone(),
+                linear_model_2_1(&[0.0, 0.0, 0.0]),
+                None,
+                &session,
+                &TrustPolicy::LegacyPermissive,
+            ),
+            Err(RoundError::ResumeStateMismatch(_))
+        ));
+        let mut recovered =
+            SwarmRoundCoordinator::<LinearModel>::resume_exact_training_state_with_dp_profile::<
+                SgdOptimizer<LinearModel, 16>,
+            >(
+                config,
+                linear_model_2_1(&[0.0, 0.0, 0.0]),
+                None,
+                &session,
+                &TrustPolicy::LegacyPermissive,
+                Some((dp_profile, None)),
+            )
             .unwrap();
         assert_eq!(recovered.dp_accountant().unwrap().committed_rounds(), 1);
 

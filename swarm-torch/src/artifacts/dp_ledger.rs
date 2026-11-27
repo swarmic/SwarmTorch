@@ -633,6 +633,256 @@ pub fn derive_dp_receipt_id(
     hex_lower(&digest)
 }
 
+/// Derive a deterministic 64-char hex idempotency `receipt_id` scoped to a specific DP `attempt_id`
+/// (`Amendment D`, `Wave 17B-3`).
+pub fn derive_dp_attempt_receipt_id(
+    run_id: RunId,
+    round_id: u64,
+    parent_digest_hex: &str,
+    attempt_id: &str,
+    committed_rounds_before: u64,
+) -> String {
+    let digest = sha256_slices(&[
+        b"swarmtorch.dp.attempt_receipt.v2",
+        run_id.as_bytes(),
+        &round_id.to_le_bytes(),
+        parent_digest_hex.as_bytes(),
+        attempt_id.as_bytes(),
+        &committed_rounds_before.to_le_bytes(),
+    ]);
+    hex_lower(&digest)
+}
+
+/// Separate pre-execution privacy expenditure authorization record derived strictly from an
+/// approved mechanism descriptor and conservative outward RDP cost (`Amendment D` §1, `Wave 17B-3`).
+///
+/// Decouples budget authorization/expenditure (needed at `AttemptSampled` under `ChargeAtSampling`
+/// or at `DebitDurable` evaluation claim, and retained on `SpentAbandoned` crashes) from
+/// [`DpExecutionAttestationV1`] (minted only after actual mechanism execution completes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DpDebitAuthorizationV1 {
+    /// 64-char lowercase hex privacy domain identifier shared across lineages consuming the same
+    /// protected population.
+    pub privacy_domain_id_hex: String,
+    /// Bound training run identifier.
+    pub run_id: RunId,
+    /// Target training round identifier.
+    pub round_id: u64,
+    /// Unique 64-char lowercase hex attempt identifier.
+    pub attempt_id: String,
+    /// Deterministic 64-char lowercase hex ledger idempotency receipt key.
+    pub receipt_id: String,
+    /// Parent checkpoint SHA-256 hex digest active when this attempt was authorized.
+    pub parent_digest_hex: String,
+    /// Canonical bit-exact profile identity invariant across the privacy domain.
+    pub profile_identity: CanonicalDpProfileIdentityV2,
+    /// Exact canonical 16-char LE IEEE-754 hex of per-attempt subsampling rate $q$.
+    pub subsampling_rate_q_hex: String,
+    /// Exact canonical 8-char LE IEEE-754 hex of per-step clipping radius $\tau$.
+    pub step_clipping_radius_tau_hex: String,
+    /// Exact canonical 16-char LE IEEE-754 hex of `StepUpper_v(d_t, alpha_i)` (16 orders).
+    pub step_rdp_orders_hex: Vec<String>,
+    /// Exact canonical 16-char LE IEEE-754 hex of `AddUpper_v(C_{t-1}, r_t)` (16 orders).
+    pub cumulative_rdp_orders_hex: Vec<String>,
+    /// Exact canonical 16-char LE IEEE-754 hex of `ConvertUpper_v(C_t, delta, formula).epsilon_upper`.
+    pub converted_epsilon_hex: String,
+    /// Deterministic grid index in `0..RDP_GRID_LEN` achieving `converted_epsilon_hex`.
+    pub optimal_order_index: usize,
+    /// Exact canonical 16-char LE IEEE-754 hex of `RDP_ALPHA_GRID_V1[optimal_order_index]`.
+    pub optimal_alpha_hex: String,
+    /// Monotonic charged attempt count AFTER this debit (`1..=DP_MAX_CHARGED_ATTEMPTS_V2`).
+    pub committed_rounds: u64,
+    /// Monotonic privacy-domain spend sequence (separate from model generation per Global Invariant II).
+    pub spend_sequence: u64,
+    /// Unix nanosecond timestamp when this debit authorization was sealed.
+    pub ts_unix_ns: u64,
+    /// True iff this permanent charge belongs to a crash-abandoned attempt (`SpentAbandoned`).
+    #[serde(default)]
+    pub abandoned_attempt: bool,
+}
+
+impl DpDebitAuthorizationV1 {
+    /// Derive and validate a conservative outward-enclosure debit authorization from the approved
+    /// profile and prior cumulative RDP vector, without requiring a completed mechanism output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive(
+        privacy_domain_id_hex: String,
+        run_id: RunId,
+        round_id: u64,
+        attempt_id: String,
+        parent_digest_hex: &str,
+        profile: DpMechanismProfileV1,
+        step_tau: f32,
+        subsampling_rate_q: f64,
+        prev_cumulative_orders: &[f64; RDP_GRID_LEN],
+        committed_rounds_before: u64,
+        spend_sequence: u64,
+        ts_unix_ns: u64,
+        abandoned_attempt: bool,
+    ) -> Result<Self, CryptoError> {
+        if decode_hex_exact::<32>(&privacy_domain_id_hex).is_err()
+            || decode_hex_exact::<32>(&attempt_id).is_err()
+            || decode_hex_exact::<32>(parent_digest_hex).is_err()
+            || spend_sequence == 0
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        let next_committed_rounds = committed_rounds_before
+            .checked_add(1)
+            .filter(|&n| n <= DP_MAX_CHARGED_ATTEMPTS_V2)
+            .ok_or(CryptoError::PrivacyBudgetExhausted)?;
+        let receipt_id = derive_dp_attempt_receipt_id(
+            run_id,
+            round_id,
+            parent_digest_hex,
+            &attempt_id,
+            committed_rounds_before,
+        );
+        let entry = build_native_v2_entry(
+            profile,
+            receipt_id.clone(),
+            attempt_id.clone(),
+            round_id,
+            parent_digest_hex,
+            step_tau,
+            subsampling_rate_q,
+            prev_cumulative_orders,
+            next_committed_rounds,
+            ts_unix_ns,
+            abandoned_attempt,
+        )?;
+        Ok(Self {
+            privacy_domain_id_hex,
+            run_id,
+            round_id,
+            attempt_id,
+            receipt_id,
+            parent_digest_hex: entry.parent_digest_hex,
+            profile_identity: entry.profile_identity,
+            subsampling_rate_q_hex: entry.subsampling_rate_q_hex,
+            step_clipping_radius_tau_hex: entry.step_clipping_radius_tau_hex,
+            step_rdp_orders_hex: entry.step_rdp_orders_hex,
+            cumulative_rdp_orders_hex: entry.cumulative_rdp_orders_hex,
+            converted_epsilon_hex: entry.converted_epsilon_hex,
+            optimal_order_index: entry.optimal_order_index,
+            optimal_alpha_hex: entry.optimal_alpha_hex,
+            committed_rounds: entry.committed_rounds,
+            spend_sequence,
+            ts_unix_ns,
+            abandoned_attempt,
+        })
+    }
+
+    /// Project this authorization into the sanitized public [`DpLedgerEntryV2`] representation
+    /// (never leaking private cohort membership, participant counts, or raw client updates).
+    pub fn to_ledger_entry_v2(&self, abandoned_override: Option<bool>) -> DpLedgerEntryV2 {
+        DpLedgerEntryV2 {
+            schema_version: DP_LEDGER_SCHEMA_V2.to_string(),
+            receipt_id: self.receipt_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            round_id: self.round_id,
+            parent_digest_hex: self.parent_digest_hex.clone(),
+            profile_identity: self.profile_identity.clone(),
+            subsampling_rate_q_hex: self.subsampling_rate_q_hex.clone(),
+            step_clipping_radius_tau_hex: self.step_clipping_radius_tau_hex.clone(),
+            step_rdp_orders_hex: self.step_rdp_orders_hex.clone(),
+            cumulative_rdp_orders_hex: self.cumulative_rdp_orders_hex.clone(),
+            converted_epsilon_hex: self.converted_epsilon_hex.clone(),
+            optimal_order_index: self.optimal_order_index,
+            optimal_alpha_hex: self.optimal_alpha_hex.clone(),
+            committed_rounds: self.committed_rounds,
+            ts_unix_ns: self.ts_unix_ns,
+            abandoned_attempt: abandoned_override.unwrap_or(self.abandoned_attempt),
+            legacy_migration_provenance: None,
+        }
+    }
+}
+
+/// Completed-execution mechanism attestation bound strictly to the actual sanitized output of a
+/// certified [`VerifiedDpMechanismRoundV1`] proof (`Amendment D` §1, `Wave 17B-3`).
+///
+/// Deliberately omits private sampling cohort commitments, realized participant counts, and
+/// clipped counts so it remains safe across the trusted-coordinator observer boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DpExecutionAttestationV1 {
+    /// Attempt identifier bound to the matching [`DpDebitAuthorizationV1`].
+    pub attempt_id: String,
+    /// Bound training run identifier.
+    pub run_id: RunId,
+    /// Bound round identifier.
+    pub round_id: u64,
+    /// Parent checkpoint SHA-256 hex digest.
+    pub parent_digest_hex: String,
+    /// Canonical `CanonicalDpProfileIdentityV2::profile_digest_sha256`.
+    pub profile_digest_sha256: String,
+    /// Exact canonical 16-char LE IEEE-754 hex of enforced subsampling rate $q$.
+    pub subsampling_rate_q_hex: String,
+    /// SHA-256 hex commitment to the emitted sanitized `f32` mean update vector.
+    pub sanitized_output_digest_sha256_hex: String,
+    /// One-way SHA-256 hex commitment to the round noise seed.
+    pub noise_seed_commitment_sha256_hex: String,
+    /// Integer lattice clipping radius $B$.
+    pub discrete_lattice_radius_b: u64,
+    /// Integer Discrete Gaussian scale parameter $\sigma_{\mathbb{Z}}$.
+    pub discrete_sigma_z: u64,
+    /// True iff both sampling and Discrete Gaussian noise used production-certified entropy.
+    pub is_production_certified_entropy: bool,
+}
+
+impl DpExecutionAttestationV1 {
+    /// Mint a completed-execution attestation exclusively from a sealed [`VerifiedDpMechanismRoundV1`].
+    pub fn from_verified_proof(
+        attempt_id: String,
+        proof: &VerifiedDpMechanismRoundV1,
+    ) -> Result<Self, CryptoError> {
+        if decode_hex_exact::<32>(&attempt_id).is_err() || !proof.is_production_certified_entropy()
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        let profile_identity = CanonicalDpProfileIdentityV2::from_profile(*proof.profile())?;
+        if !profile_identity.guarantees_differential_privacy {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        Ok(Self {
+            attempt_id,
+            run_id: RunId::from_bytes(*proof.run_id_bytes()),
+            round_id: proof.round_id(),
+            parent_digest_hex: hex_lower(proof.parent_digest_bytes()),
+            profile_digest_sha256: profile_identity.profile_digest_sha256,
+            subsampling_rate_q_hex: encode_f64_canonical_le_hex(proof.subsampling_rate_q())?,
+            sanitized_output_digest_sha256_hex: hex_lower(proof.sanitized_output_digest_sha256()),
+            noise_seed_commitment_sha256_hex: hex_lower(proof.noise_seed_commitment_sha256()),
+            discrete_lattice_radius_b: proof.discrete_lattice_radius_b(),
+            discrete_sigma_z: proof.discrete_sigma_z(),
+            is_production_certified_entropy: proof.is_production_certified_entropy(),
+        })
+    }
+
+    /// Verify that this completed-execution attestation matches `auth` across every binding field.
+    pub fn validate_against_authorization(
+        &self,
+        auth: &DpDebitAuthorizationV1,
+    ) -> Result<(), CryptoError> {
+        if !self.is_production_certified_entropy
+            || self.attempt_id != auth.attempt_id
+            || self.run_id != auth.run_id
+            || self.round_id != auth.round_id
+            || self.parent_digest_hex != auth.parent_digest_hex
+            || self.profile_digest_sha256 != auth.profile_identity.profile_digest_sha256
+            || self.subsampling_rate_q_hex != auth.subsampling_rate_q_hex
+            || auth.profile_identity.lattice_clip_radius_b != Some(self.discrete_lattice_radius_b)
+            || auth.profile_identity.discrete_sigma_z != Some(self.discrete_sigma_z)
+            || decode_hex_exact::<32>(&self.sanitized_output_digest_sha256_hex).is_err()
+            || decode_hex_exact::<32>(&self.noise_seed_commitment_sha256_hex).is_err()
+        {
+            return Err(CryptoError::InvalidPrivacyParameter);
+        }
+        Ok(())
+    }
+}
+
 fn validate_single_v2_entry_against_prev(
     prev_cumulative: &[f64; RDP_GRID_LEN],
     prev_entry: Option<&DpLedgerEntryV2>,
@@ -1750,12 +2000,149 @@ pub fn pre_release_debit_verified_dp_accountant(
     let newly_appended =
         append_dp_release_record_v2_durable(run_dir, &entry).map_err(map_ledger_io_err)?;
 
-    // Advance in-memory accountant only after durable disk sync succeeds.
-    accountant
-        .record_verified_mechanism_round(proof)
-        .map_err(CryptoErrorOrIo::Crypto)?;
+    // Advance in-memory accountant only after durable disk sync succeeds (avoiding double-advance
+    // if an idempotent retry hit an already-synced entry).
+    if newly_appended || entry.committed_rounds > accountant.committed_rounds() {
+        accountant
+            .record_verified_mechanism_round(proof)
+            .map_err(CryptoErrorOrIo::Crypto)?;
+    }
 
     Ok((newly_appended, entry))
+}
+
+/// Project an authenticated [`DpDebitAuthorizationV1`] idempotently into the sanitized public
+/// `run_dir/dp/ledger.ndjson` projection (`Amendment D`, `Wave 17B-3`).
+///
+/// Validates bit-exact outward-enclosure replay via [`append_dp_release_record_v2_durable`],
+/// returns `Ok(false)` when an identical record for `attempt_id` is already present, and fails
+/// closed on any conflicting duplicate payload.
+pub fn project_dp_debit_authorization_v2_durable(
+    run_dir: &Path,
+    auth: &DpDebitAuthorizationV1,
+    abandoned_override: Option<bool>,
+) -> io::Result<bool> {
+    let entry = auth.to_ledger_entry_v2(abandoned_override);
+    append_dp_release_record_v2_durable(run_dir, &entry)
+}
+
+/// Preview, durably debit in `dp/ledger.ndjson` under an explicit `attempt_id`, mint a completed
+/// [`DpExecutionAttestationV1`], and advance `accountant` (`Amendment D`, `Wave 17B-3`).
+#[allow(clippy::too_many_arguments)]
+pub fn pre_release_debit_verified_dp_accountant_for_attempt(
+    run_dir: &Path,
+    privacy_domain_id_hex: String,
+    run_id: RunId,
+    round_id: u64,
+    attempt_id: String,
+    parent_digest_hex: &str,
+    spend_sequence: u64,
+    accountant: &mut RdpAccountantV1,
+    proof: &VerifiedDpMechanismRoundV1,
+    ts_unix_ns: u64,
+) -> Result<(bool, DpDebitAuthorizationV1, DpExecutionAttestationV1), CryptoErrorOrIo> {
+    let profile = *accountant.profile();
+    if profile.classification != PrivacyAccountingClassificationV1::VerifiedMechanismProtected
+        || profile.unit != DpUnitV1::ClientLevel
+        || !accountant.guarantees_differential_privacy()
+        || !proof.is_production_certified_entropy()
+    {
+        return Err(CryptoErrorOrIo::Crypto(
+            CryptoError::InvalidPrivacyParameter,
+        ));
+    }
+    let parent_digest_bytes =
+        decode_hex_exact::<32>(parent_digest_hex).map_err(CryptoErrorOrIo::Io)?;
+    if proof.run_id_bytes() != run_id.as_bytes()
+        || proof.round_id() != round_id
+        || proof.parent_digest_bytes() != &parent_digest_bytes
+        || proof.profile() != &profile
+    {
+        return Err(CryptoErrorOrIo::Crypto(
+            CryptoError::InvalidPrivacyParameter,
+        ));
+    }
+    let _ = accountant
+        .preview_verified_mechanism_round(proof)
+        .map_err(CryptoErrorOrIo::Crypto)?;
+
+    let auth = DpDebitAuthorizationV1::derive(
+        privacy_domain_id_hex,
+        run_id,
+        round_id,
+        attempt_id.clone(),
+        parent_digest_hex,
+        profile,
+        profile.clipping_radius_tau,
+        proof.subsampling_rate_q(),
+        accountant.cumulative_rdp_orders(),
+        accountant.committed_rounds(),
+        spend_sequence,
+        ts_unix_ns,
+        false,
+    )
+    .map_err(CryptoErrorOrIo::Crypto)?;
+    let attestation = DpExecutionAttestationV1::from_verified_proof(attempt_id, proof)
+        .map_err(CryptoErrorOrIo::Crypto)?;
+    attestation
+        .validate_against_authorization(&auth)
+        .map_err(CryptoErrorOrIo::Crypto)?;
+
+    let newly_appended = project_dp_debit_authorization_v2_durable(run_dir, &auth, Some(false))
+        .map_err(map_ledger_io_err)?;
+    if newly_appended || auth.committed_rounds > accountant.committed_rounds() {
+        accountant
+            .record_verified_mechanism_round(proof)
+            .map_err(CryptoErrorOrIo::Crypto)?;
+    }
+
+    Ok((newly_appended, auth, attestation))
+}
+
+/// Durably record permanent privacy expenditure for a crash-abandoned attempt (`SpentAbandoned`,
+/// `abandoned_attempt = true`) into `run_dir/dp/ledger.ndjson` and advance `accountant`
+/// (`Amendment C` Case 10, `Amendment D`, `Wave 17B-3`).
+#[allow(clippy::too_many_arguments)]
+pub fn pre_release_debit_abandoned_dp_attempt_v2(
+    run_dir: &Path,
+    privacy_domain_id_hex: String,
+    run_id: RunId,
+    round_id: u64,
+    attempt_id: String,
+    parent_digest_hex: &str,
+    spend_sequence: u64,
+    accountant: &mut RdpAccountantV1,
+    subsampling_rate_q: f64,
+    ts_unix_ns: u64,
+) -> Result<(bool, DpDebitAuthorizationV1), CryptoErrorOrIo> {
+    let profile = *accountant.profile();
+    let _ = accountant
+        .preview_clipped_round(profile.clipping_radius_tau, subsampling_rate_q)
+        .map_err(CryptoErrorOrIo::Crypto)?;
+    let auth = DpDebitAuthorizationV1::derive(
+        privacy_domain_id_hex,
+        run_id,
+        round_id,
+        attempt_id,
+        parent_digest_hex,
+        profile,
+        profile.clipping_radius_tau,
+        subsampling_rate_q,
+        accountant.cumulative_rdp_orders(),
+        accountant.committed_rounds(),
+        spend_sequence,
+        ts_unix_ns,
+        true,
+    )
+    .map_err(CryptoErrorOrIo::Crypto)?;
+    let newly_appended = project_dp_debit_authorization_v2_durable(run_dir, &auth, Some(true))
+        .map_err(map_ledger_io_err)?;
+    if newly_appended || auth.committed_rounds > accountant.committed_rounds() {
+        accountant
+            .record_abandoned_attempt_spend_v2(subsampling_rate_q)
+            .map_err(CryptoErrorOrIo::Crypto)?;
+    }
+    Ok((newly_appended, auth))
 }
 
 fn map_ledger_io_err(err: io::Error) -> CryptoErrorOrIo {

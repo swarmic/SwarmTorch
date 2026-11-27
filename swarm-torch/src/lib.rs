@@ -89,6 +89,10 @@ pub mod scheduler;
 #[cfg(feature = "std")]
 pub mod coordinator;
 
+/// Private transactional DP attempt authority, independent spend anchor, and unified recovery state machine (std-only).
+#[cfg(feature = "std")]
+pub mod dp_authority;
+
 /// Deterministic WebAssembly extension sandbox & fuel-metered runner (std-only).
 #[cfg(feature = "std")]
 pub mod wasm_sandbox;

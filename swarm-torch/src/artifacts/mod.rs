@@ -37,16 +37,19 @@ pub use cas::{
 #[allow(deprecated)]
 pub use dp_ledger::{append_dp_release_record_durable, reconstruct_dp_accountant_from_ledger};
 pub use dp_ledger::{
-    append_dp_release_record_v2_durable, derive_dp_receipt_id, dp_mechanism_notice_v1,
-    migrate_legacy_v1_dp_ledger_to_v2, parse_and_validate_dp_ledger_slice,
-    parse_and_validate_dp_ledger_v2_slice, pre_release_debit_dp_accountant,
-    pre_release_debit_verified_dp_accountant, read_dp_ledger_entries, read_dp_ledger_entries_v2,
+    append_dp_release_record_v2_durable, derive_dp_attempt_receipt_id, derive_dp_receipt_id,
+    dp_mechanism_notice_v1, migrate_legacy_v1_dp_ledger_to_v2, parse_and_validate_dp_ledger_slice,
+    parse_and_validate_dp_ledger_v2_slice, pre_release_debit_abandoned_dp_attempt_v2,
+    pre_release_debit_dp_accountant, pre_release_debit_verified_dp_accountant,
+    pre_release_debit_verified_dp_accountant_for_attempt,
+    project_dp_debit_authorization_v2_durable, read_dp_ledger_entries, read_dp_ledger_entries_v2,
     read_validated_dp_ledger_v2, reconstruct_dp_accountant_from_committed_head,
     reconstruct_dp_accountant_from_verified_bundle, CanonicalDpProfileIdentityV2, CryptoErrorOrIo,
-    DpLedgerEntryV1, DpLedgerEntryV2, DpLedgerReplayModeV1, LegacyDpMigrationProvenanceV1,
-    ValidatedDpLedgerV2, DP_COMPOSITION_VERSION_V2, DP_CONVERSION_VERSION_V2, DP_LEDGER_REL_PATH,
-    DP_LEDGER_SCHEMA_V1, DP_LEDGER_SCHEMA_V2, DP_MECHANISM_BOUND_VERSION_V1,
-    DP_ORDER_GRID_VERSION_V1, EXPERIMENTAL_DP_CLASSIFICATION_V1, VERIFIED_DP_CLASSIFICATION_V1,
+    DpDebitAuthorizationV1, DpExecutionAttestationV1, DpLedgerEntryV1, DpLedgerEntryV2,
+    DpLedgerReplayModeV1, LegacyDpMigrationProvenanceV1, ValidatedDpLedgerV2,
+    DP_COMPOSITION_VERSION_V2, DP_CONVERSION_VERSION_V2, DP_LEDGER_REL_PATH, DP_LEDGER_SCHEMA_V1,
+    DP_LEDGER_SCHEMA_V2, DP_MECHANISM_BOUND_VERSION_V1, DP_ORDER_GRID_VERSION_V1,
+    EXPERIMENTAL_DP_CLASSIFICATION_V1, VERIFIED_DP_CLASSIFICATION_V1,
 };
 pub(crate) use io::atomic_write as write_bytes_atomic_no_symlink;
 pub use io::{
@@ -61,9 +64,10 @@ pub use sink::{ArtifactWriteProfile, ManifestRefreshPolicy, RunArtifactSink, Sna
 #[cfg(test)]
 pub(crate) use io::read_json;
 pub(crate) use io::{
-    cmp_json_numbers, hex_lower, parse_finite_json_number_str, parse_json_slice,
-    parse_ndjson_slice_bounded, path_is_present_no_symlink, read_bytes_bounded,
-    reject_path_or_parent_symlink, write_once_cas_blob,
+    append_ndjson_with_policy, cmp_json_numbers, decode_hex_exact, hex_lower,
+    open_regular_no_symlink, parse_finite_json_number_str, parse_json_slice,
+    parse_ndjson_slice_bounded, path_is_present_no_symlink, read_bytes_bounded, reject_if_symlink,
+    reject_path_or_parent_symlink, sync_parent_dir, write_json_pretty_atomic, write_once_cas_blob,
 };
 
 pub(crate) fn record_validation_error_to_io<E: core::fmt::Display>(e: E) -> std::io::Error {

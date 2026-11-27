@@ -60,6 +60,23 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Fill `dest` with cryptographically secure random bytes from the host OS CSPRNG (`getrandom`).
+#[cfg(feature = "std")]
+pub fn fill_os_random_bytes(dest: &mut [u8]) -> Result<(), CryptoError> {
+    getrandom::getrandom(dest).map_err(|_| CryptoError::VerificationFailed)
+}
+
+/// Generate 32 non-zero cryptographically secure random bytes from the host OS CSPRNG (`getrandom`).
+#[cfg(feature = "std")]
+pub fn os_random_32_nonzero() -> Result<[u8; 32], CryptoError> {
+    let mut out = [0u8; 32];
+    fill_os_random_bytes(&mut out)?;
+    if out == [0u8; 32] {
+        return Err(CryptoError::AllZeroSeed);
+    }
+    Ok(out)
+}
+
 /// Derive a deterministic 256-bit receiver-bound `session_id` (`ST-03`).
 ///
 /// Rejects an all-zero `receiver_nonce` with [`CryptoError::VerificationFailed`].

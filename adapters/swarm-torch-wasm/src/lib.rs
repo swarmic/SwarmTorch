@@ -5,12 +5,26 @@
 //! integrates `wasmi 2.0.3` behind [`swarm_torch::wasm_sandbox::WasmExtensionExecutor`] with end-to-end
 //! `Scheduler` + `NativeOpRunner` tests.
 //!
-//! **Engine Lifetime & Guest ABI (`ADR-0025`, Wave `17A-4`):**
-//! - Each compiled module is owned by a dedicated hardened `wasmi::Engine` (never a process-wide
-//!   `OnceLock<Engine>` whose internal `CodeMap` grows monotonically across distinct modules).
-//! - Structural same-engine and same-store pairing is enforced by private `WasmiInvocationV1`,
-//!   constructing `Store` and `Linker` exclusively from `module.engine()` and driving resumable
-//!   fuel-sliced execution strictly on that owned `Store`.
+//! **Engine Lifetime, Bounded Cache, & Guest ABI (`ADR-0025`, Wave `17A-4`):**
+//! - **Central Ownership Invariant:** Each `wasmi::Engine` receives at most one module-compilation
+//!   attempt. Compiled modules are optionally retained in a bounded per-module `Engine` cache keyed
+//!   by `(module_sha256, CompilationConfigIdentityV1)` (or dropped immediately on return when
+//!   `max_cached_modules == 0`), so eviction and completion release engine-owned `CodeMap` storage
+//!   rather than leaking into a process-wide `OnceLock<Engine>`:
+//!   `N_live_engines <= N_cached_entries + N_evicted_entries_still_in_use + N_compilations_in_progress`.
+//!   Note: releasing engine ownership makes `CodeMap` storage reclaimable by the Rust allocator;
+//!   immediate OS process-RSS decrease depends on host allocator page retention policy.
+//! - **Structural Pairing:** Private `WasmiInvocationV1` binds `(Module, Store, Linker, deadline,
+//!   ExecutionPermit)` together, constructing `Store` and `Linker` exclusively from `module.engine()`
+//!   and driving resumable fuel-sliced calls strictly on that owned `Store`.
+//! - **Admission & Lock Discipline:** Independent limits bound cached entries, cache metadata bytes,
+//!   active executions, active compilations, coalesced single-flight waiters, and module input bytes.
+//!   Permits belong to the continuing work (if a caller times out waiting for compilation, the
+//!   continuing compilation worker retains its permit until exit). Cache locks are held strictly for
+//!   bookkeeping — never across compilation, guest execution, or evicted-engine destruction.
+//! - **Per-Call Authorization:** Every invocation (including cache hits) re-runs full preflight and
+//!   policy validation (`allowed_module_hashes`, `allowed_exports`, ABI signatures, memory/table/fuel/
+//!   start-fuel/output/timeout policies) on a fresh `Store` and `Instance`.
 //! - Byte-transform exports (`execute_byte_transform`) support two explicit ABI contracts via
 //!   [`SandboxedExtensionPolicyV1::guest_abi`](swarm_torch::wasm_sandbox::SandboxedExtensionPolicyV1::guest_abi):
 //!   1. [`WasmGuestAbiV1::RawMem0V0`]: legacy scratch-offset-`0` contract (`export(ptr: i32, len: i32) -> i32`).
@@ -19,15 +33,18 @@
 //!      `swarmtorch_dealloc(ptr: i32, len: i32)`), preserving `.rodata`/`.data` segments at offset `0`
 //!      and enforcing strict ownership/aliasing and `max_output_bytes` bounds before host allocation.
 //! - `wasmi 2.0.3` executes `Module::new` (eager compilation) and `Linker::instantiate_and_start`
-//!   synchronously without streaming compile interruption or resumable `start` ticks; `timeout_ms`
-//!   is checked pre-compile, post-compile, post-start, and between resumable `FUEL_SLICE_UNITS`
-//!   export slices, while synchronous `start` execution is bounded explicitly by
+//!   synchronously; `timeout_ms` is checked pre-compile, across single-flight compilation waits,
+//!   post-compile, post-start, and between resumable `FUEL_SLICE_UNITS` export slices, while
+//!   synchronous `start` execution is bounded explicitly by
 //!   [`WasmStoreLimitsV1::max_start_fuel`](swarm_torch::wasm_sandbox::WasmStoreLimitsV1::max_start_fuel).
 //! - Both exported and un-exported internal tables/memories are enforced via `StoreLimits` + stack
 //!   depth (`DEFAULT_WASM_MAX_CALL_DEPTH`) and value-stack (`64 KiB`) engine hardening; `simd`
 //!   remains disabled at compile time.
 
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::mem::size_of;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use swarm_torch::wasm_sandbox::{
     preflight_wasm_extension_v1, read_guest_slice, unpack_guest_ptr_len_i64,
@@ -53,39 +70,806 @@ const DEFAULT_WASM_MAX_STACK_HEIGHT_BYTES: usize = 64 * 1024;
 /// Maximum cached value stacks retained per `wasmi::Engine` (`ADR-0025`).
 const DEFAULT_WASM_MAX_CACHED_STACKS: usize = 1;
 
-/// Isolated `wasmi 2.0.3` implementation of [`WasmExtensionExecutor`] (`ST-09`, `ADR-0025`).
-///
-/// Uses one dedicated hardened `wasmi::Engine` per compiled module so engine-owned `CodeMap`
-/// storage is released as soon as the invocation's owners drop.
-#[derive(Debug, Clone, Default)]
-pub struct WasmiExtensionExecutorV1;
+/// Pinned `wasmi` engine version bound into [`CompilationConfigIdentityV1`].
+const WASMI_RUNTIME_VERSION_TAG: &str = "wasmi-2.0.3-nosimd-nomem64-det";
 
-impl WasmiExtensionExecutorV1 {
-    /// Construct a `wasmi` extension executor with fresh per-call engine ownership.
-    pub const fn new() -> Self {
-        Self
+/// Independent bounded capacity limits for [`WasmiExtensionExecutorV1`] (`ADR-0025`, Wave `17A-4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmiExecutorLimitsV1 {
+    /// Maximum number of compiled per-module engines retained in cache (`0` = uncached per-call mode).
+    pub max_cached_modules: usize,
+    /// Maximum aggregate metadata bytes accounted across cached entries.
+    pub max_cache_metadata_bytes: usize,
+    /// Maximum concurrent active executions (bounds live `Store`s and evicted-but-in-use engines).
+    pub max_active_executions: usize,
+    /// Maximum concurrent active module compilations (including timed-out continuing compiles).
+    pub max_active_compilations: usize,
+    /// Maximum secondary callers concurrently waiting on in-flight single-flight compilations.
+    pub max_pending_waiters: usize,
+    /// Hard executor-side cap on input `.wasm` binary bytes enforced before admission.
+    pub max_module_input_bytes: usize,
+}
+
+impl Default for WasmiExecutorLimitsV1 {
+    fn default() -> Self {
+        Self {
+            max_cached_modules: 64,
+            max_cache_metadata_bytes: 256 * 1024,
+            max_active_executions: 16,
+            max_active_compilations: 4,
+            max_pending_waiters: 64,
+            max_module_input_bytes: 1_048_576,
+        }
+    }
+}
+
+/// Hardened engine compilation settings governing module acceptance and compiled IR (`ADR-0025`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WasmiCompilationProfileV1 {
+    /// Whether Wasm `start` functions are accepted by engine validation.
+    pub allow_start_fn: bool,
+    /// Whether Wasm floating-point (`f32`/`f64`) instructions and types are accepted.
+    pub floats_enabled: bool,
+    /// Minimum initial `wasmi` value stack height in bytes.
+    pub min_stack_height_bytes: usize,
+    /// Maximum `wasmi` value stack height in bytes.
+    pub max_stack_height_bytes: usize,
+    /// Maximum cached value stacks retained per `Engine`.
+    pub max_cached_stacks: usize,
+    /// Maximum guest call recursion depth.
+    pub max_call_depth: usize,
+}
+
+impl Default for WasmiCompilationProfileV1 {
+    fn default() -> Self {
+        Self {
+            allow_start_fn: true,
+            floats_enabled: true,
+            min_stack_height_bytes: DEFAULT_WASM_MIN_STACK_HEIGHT_BYTES,
+            max_stack_height_bytes: DEFAULT_WASM_MAX_STACK_HEIGHT_BYTES,
+            max_cached_stacks: DEFAULT_WASM_MAX_CACHED_STACKS,
+            max_call_depth: DEFAULT_WASM_MAX_CALL_DEPTH,
+        }
+    }
+}
+
+impl WasmiCompilationProfileV1 {
+    /// Produce the complete canonical cache identity covering every engine setting, runtime
+    /// version, and validation profile that alters module acceptance or compiled behavior.
+    pub const fn identity(&self) -> CompilationConfigIdentityV1 {
+        CompilationConfigIdentityV1 {
+            runtime_version: WASMI_RUNTIME_VERSION_TAG,
+            simd_enabled: false,
+            memory64_enabled: false,
+            deterministic_profile: true,
+            consume_fuel: true,
+            compilation_mode_eager: true,
+            ignore_custom_sections: true,
+            wasm_multi_memory: false,
+            wasm_reference_types: false,
+            wasm_tail_call: false,
+            wasm_custom_page_sizes: false,
+            enforced_limits_strict: true,
+            allow_start_fn: self.allow_start_fn,
+            floats_enabled: self.floats_enabled,
+            min_stack_height_bytes: self.min_stack_height_bytes,
+            max_stack_height_bytes: self.max_stack_height_bytes,
+            max_cached_stacks: self.max_cached_stacks,
+            max_call_depth: self.max_call_depth,
+        }
+    }
+}
+
+/// Canonical immutable identity of every engine compilation setting bound into the module cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CompilationConfigIdentityV1 {
+    runtime_version: &'static str,
+    simd_enabled: bool,
+    memory64_enabled: bool,
+    deterministic_profile: bool,
+    consume_fuel: bool,
+    compilation_mode_eager: bool,
+    ignore_custom_sections: bool,
+    wasm_multi_memory: bool,
+    wasm_reference_types: bool,
+    wasm_tail_call: bool,
+    wasm_custom_page_sizes: bool,
+    enforced_limits_strict: bool,
+    allow_start_fn: bool,
+    floats_enabled: bool,
+    min_stack_height_bytes: usize,
+    max_stack_height_bytes: usize,
+    max_cached_stacks: usize,
+    max_call_depth: usize,
+}
+
+/// Point-in-time read-only telemetry snapshot of [`WasmiExtensionExecutorV1`] bounded state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmiExecutorStatsV1 {
+    pub cached_modules: usize,
+    pub cache_metadata_bytes: usize,
+    pub active_executions: usize,
+    pub active_compilations: usize,
+    pub pending_waiters: usize,
+    pub total_compilations: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub evictions: u64,
+    pub rejected_overloads: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ModuleCacheKey {
+    module_sha256: [u8; 32],
+    config_id: CompilationConfigIdentityV1,
+}
+
+struct CachedModuleEntry {
+    module: Module,
+    metadata_bytes: usize,
+    last_used_seq: u64,
+}
+
+struct InFlightState {
+    remaining_readers: usize,
+    finished: bool,
+    result: Option<Result<Module, WasmSandboxError>>,
+}
+
+struct InFlightCompile {
+    state: Mutex<InFlightState>,
+    ready: Condvar,
+}
+
+impl InFlightCompile {
+    fn new_with_initiator() -> Self {
+        Self {
+            state: Mutex::new(InFlightState {
+                remaining_readers: 1,
+                finished: false,
+                result: None,
+            }),
+            ready: Condvar::new(),
+        }
     }
 
-    fn execute_byte_transform_inner(
+    fn store_result_or_drop_orphaned(&self, compile_result: Result<Module, WasmSandboxError>) {
+        let mut orphaned_to_drop: Option<Result<Module, WasmSandboxError>> = None;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.finished = true;
+            if guard.remaining_readers == 0 {
+                orphaned_to_drop = Some(compile_result);
+            } else {
+                guard.result = Some(compile_result);
+            }
+        }
+        // Drop any orphaned compiled Module/Engine strictly outside mutex locks and BEFORE
+        // `active_compilations` is decremented so N_live_engines never exceeds the permit invariant.
+        drop(orphaned_to_drop);
+    }
+
+    fn notify_waiters(&self) {
+        self.ready.notify_all();
+    }
+
+    fn wait_with_deadline(
+        &self,
+        started_at: Instant,
+        timeout_ms: u64,
+    ) -> Result<Module, WasmSandboxError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.finished {
+            let elapsed_ms = started_at.elapsed().as_millis();
+            if elapsed_ms >= u128::from(timeout_ms) {
+                guard.remaining_readers = guard.remaining_readers.saturating_sub(1);
+                drop(guard);
+                return Err(WasmSandboxError::ExecutionTimeout {
+                    elapsed_ms: u64::try_from(elapsed_ms).unwrap_or(u64::MAX),
+                    limit_ms: timeout_ms,
+                });
+            }
+            let remaining_ms = u128::from(timeout_ms) - elapsed_ms;
+            let wait_dur = Duration::from_millis(u64::try_from(remaining_ms).unwrap_or(u64::MAX));
+            let (next_guard, _) = self
+                .ready
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+
+        guard.remaining_readers = guard.remaining_readers.saturating_sub(1);
+        let outcome = if guard.remaining_readers == 0 {
+            guard.result.take().unwrap_or_else(|| {
+                Err(WasmSandboxError::ExecutionTrap(
+                    "single-flight compilation completed without result".to_string(),
+                ))
+            })
+        } else {
+            guard.result.clone().unwrap_or_else(|| {
+                Err(WasmSandboxError::ExecutionTrap(
+                    "single-flight compilation completed without result".to_string(),
+                ))
+            })
+        };
+        drop(guard);
+        outcome
+    }
+}
+
+struct CacheState {
+    entries: BTreeMap<ModuleCacheKey, CachedModuleEntry>,
+    in_flight: BTreeMap<ModuleCacheKey, Arc<InFlightCompile>>,
+    cache_metadata_bytes: usize,
+    lru_seq: u64,
+    active_executions: usize,
+    active_compilations: usize,
+    pending_waiters: usize,
+    total_compilations: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    evictions: u64,
+    rejected_overloads: u64,
+}
+
+impl CacheState {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            cache_metadata_bytes: 0,
+            lru_seq: 0,
+            active_executions: 0,
+            active_compilations: 0,
+            pending_waiters: 0,
+            total_compilations: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            evictions: 0,
+            rejected_overloads: 0,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.lru_seq = self.lru_seq.wrapping_add(1);
+        self.lru_seq
+    }
+}
+
+#[cfg(test)]
+type EngineCreatedHook = dyn Fn([u8; 32], wasmi::EngineWeak) + Send + Sync;
+
+#[cfg(test)]
+type ShaHook = dyn Fn([u8; 32]) + Send + Sync;
+
+#[cfg(test)]
+#[derive(Default, Clone)]
+struct TestHooks {
+    on_engine_created: Option<Arc<EngineCreatedHook>>,
+    on_compile_start: Option<Arc<ShaHook>>,
+    on_before_export_call: Option<Arc<ShaHook>>,
+}
+
+struct WasmiExecutorInner {
+    limits: WasmiExecutorLimitsV1,
+    state: Mutex<CacheState>,
+    #[cfg(test)]
+    hooks: Mutex<TestHooks>,
+}
+
+struct ExecutionPermit {
+    inner: Arc<WasmiExecutorInner>,
+}
+
+impl Drop for ExecutionPermit {
+    fn drop(&mut self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_executions = guard.active_executions.saturating_sub(1);
+    }
+}
+
+struct WaiterPermit {
+    inner: Arc<WasmiExecutorInner>,
+}
+
+impl Drop for WaiterPermit {
+    fn drop(&mut self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_waiters = guard.pending_waiters.saturating_sub(1);
+    }
+}
+
+struct CompilationPermit {
+    inner: Arc<WasmiExecutorInner>,
+    key: ModuleCacheKey,
+    slot: Arc<InFlightCompile>,
+    completed: bool,
+}
+
+impl CompilationPermit {
+    fn finalize_and_release(&mut self, compile_result: Result<Module, WasmSandboxError>) {
+        // 1. Detach from `in_flight` first while keeping `active_compilations` accounted so
+        //    no new waiters can attach to this slot while we settle result ownership.
+        {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+            {
+                guard.in_flight.remove(&self.key);
+            }
+        }
+        // 2. Store result for live readers OR drop any orphaned Module/Engine OUTSIDE all locks
+        //    BEFORE decrementing `active_compilations` (preserving live-engine <= permit bound).
+        self.slot.store_result_or_drop_orphaned(compile_result);
+        // 3. Decrement `active_compilations` only after any orphaned Engine has been released,
+        //    then wake waiting callers.
+        {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_compilations = guard.active_compilations.saturating_sub(1);
+        }
+        self.slot.notify_waiters();
+    }
+
+    fn release_before_notify(mut self, compile_result: Result<Module, WasmSandboxError>) {
+        self.completed = true;
+        self.finalize_and_release(compile_result);
+    }
+}
+
+impl Drop for CompilationPermit {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        self.finalize_and_release(Err(WasmSandboxError::ExecutionTrap(
+            "wasm compilation worker terminated unexpectedly".to_string(),
+        )));
+    }
+}
+
+/// Shared handle to an isolated `wasmi 2.0.3` [`WasmExtensionExecutor`] (`ST-09`, `ADR-0025`).
+///
+/// Cloning shares the same bounded per-module `Engine` cache, single-flight table, and execution/
+/// compilation admission limits. Each cached module owns its own hardened `wasmi::Engine`, and
+/// every execution receives a fresh `Store` and `Instance`.
+#[derive(Clone)]
+pub struct WasmiExtensionExecutorV1 {
+    inner: Arc<WasmiExecutorInner>,
+    profile: WasmiCompilationProfileV1,
+}
+
+impl std::fmt::Debug for WasmiExtensionExecutorV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasmiExtensionExecutorV1")
+            .field("limits", &self.inner.limits)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+impl Default for WasmiExtensionExecutorV1 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasmiExtensionExecutorV1 {
+    /// Construct a `wasmi` extension executor with default bounded per-module engine caching.
+    pub fn new() -> Self {
+        Self::with_limits_and_profile(
+            WasmiExecutorLimitsV1::default(),
+            WasmiCompilationProfileV1::default(),
+        )
+    }
+
+    /// Construct a `wasmi` extension executor with custom bounded limits and the default profile.
+    pub fn with_limits(limits: WasmiExecutorLimitsV1) -> Self {
+        Self::with_limits_and_profile(limits, WasmiCompilationProfileV1::default())
+    }
+
+    /// Construct an uncached (`max_cached_modules == 0`) per-call fresh-engine executor.
+    pub fn uncached() -> Self {
+        Self::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: 0,
+            ..WasmiExecutorLimitsV1::default()
+        })
+    }
+
+    /// Construct a `wasmi` extension executor with custom bounded limits and compilation profile.
+    pub fn with_limits_and_profile(
+        limits: WasmiExecutorLimitsV1,
+        profile: WasmiCompilationProfileV1,
+    ) -> Self {
+        Self {
+            inner: Arc::new(WasmiExecutorInner {
+                limits,
+                state: Mutex::new(CacheState::new()),
+                #[cfg(test)]
+                hooks: Mutex::new(TestHooks::default()),
+            }),
+            profile,
+        }
+    }
+
+    /// Derive a shared handle using the same underlying cache and limits under a different
+    /// [`WasmiCompilationProfileV1`] (mapping to distinct `(module_sha256, config_id)` cache keys).
+    pub fn with_compilation_profile(&self, profile: WasmiCompilationProfileV1) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            profile,
+        }
+    }
+
+    /// Return the configured bounded limits.
+    pub fn limits(&self) -> &WasmiExecutorLimitsV1 {
+        &self.inner.limits
+    }
+
+    /// Return the active compilation profile for this handle.
+    pub const fn compilation_profile(&self) -> WasmiCompilationProfileV1 {
+        self.profile
+    }
+
+    /// Return a consistent snapshot of bounded executor telemetry.
+    pub fn stats(&self) -> WasmiExecutorStatsV1 {
+        let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        WasmiExecutorStatsV1 {
+            cached_modules: guard.entries.len(),
+            cache_metadata_bytes: guard.cache_metadata_bytes,
+            active_executions: guard.active_executions,
+            active_compilations: guard.active_compilations,
+            pending_waiters: guard.pending_waiters,
+            total_compilations: guard.total_compilations,
+            cache_hits: guard.cache_hits,
+            cache_misses: guard.cache_misses,
+            evictions: guard.evictions,
+            rejected_overloads: guard.rejected_overloads,
+        }
+    }
+
+    /// Evict all cached compiled modules, releasing the cache's ownership outside the mutex lock.
+    /// Active invocations retain their module/engine handles until they finish.
+    pub fn clear_cache(&self) {
+        let evicted: Vec<Module> = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let count = guard.entries.len() as u64;
+            guard.evictions = guard.evictions.saturating_add(count);
+            guard.cache_metadata_bytes = 0;
+            let entries = std::mem::take(&mut guard.entries);
+            entries.into_values().map(|e| e.module).collect()
+        };
+        drop(evicted);
+    }
+
+    fn acquire_execution_permit(&self) -> Result<ExecutionPermit, WasmSandboxError> {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active_executions >= self.inner.limits.max_active_executions {
+            guard.rejected_overloads = guard.rejected_overloads.saturating_add(1);
+            return Err(WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "active_executions".to_string(),
+                limit: self.inner.limits.max_active_executions,
+            });
+        }
+        guard.active_executions += 1;
+        Ok(ExecutionPermit {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    fn resolve_or_compile_module(
+        &self,
+        module_sha256: [u8; 32],
+        wasm_bytes: &[u8],
+        started_at: Instant,
+        timeout_ms: u64,
+    ) -> Result<ResolvedModule, WasmSandboxError> {
+        enum LookupAction {
+            Hit(Module, ExecutionPermit),
+            WaitOnInFlight(Arc<InFlightCompile>, WaiterPermit),
+            StartCompile(Arc<InFlightCompile>, CompilationPermit),
+        }
+
+        let key = ModuleCacheKey {
+            module_sha256,
+            config_id: self.profile.identity(),
+        };
+
+        let action = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.entries.get(&key) {
+                // On cache hit, atomically admit execution capacity before touching hit counters
+                // or LRU order so cold-compile waiters never starve hot cached executions.
+                if guard.active_executions >= self.inner.limits.max_active_executions {
+                    guard.rejected_overloads = guard.rejected_overloads.saturating_add(1);
+                    return Err(WasmSandboxError::ExecutorCapacityExhausted {
+                        resource: "active_executions".to_string(),
+                        limit: self.inner.limits.max_active_executions,
+                    });
+                }
+                let module = entry.module.clone();
+                let seq = guard.next_seq();
+                if let Some(entry_mut) = guard.entries.get_mut(&key) {
+                    entry_mut.last_used_seq = seq;
+                }
+                guard.active_executions += 1;
+                guard.cache_hits = guard.cache_hits.saturating_add(1);
+                LookupAction::Hit(
+                    module,
+                    ExecutionPermit {
+                        inner: Arc::clone(&self.inner),
+                    },
+                )
+            } else if let Some(existing_slot) = guard.in_flight.get(&key).cloned() {
+                if guard.pending_waiters >= self.inner.limits.max_pending_waiters {
+                    guard.rejected_overloads = guard.rejected_overloads.saturating_add(1);
+                    return Err(WasmSandboxError::ExecutorCapacityExhausted {
+                        resource: "pending_waiters".to_string(),
+                        limit: self.inner.limits.max_pending_waiters,
+                    });
+                }
+                // `CompilationPermit` always removes `key` from `in_flight` under `inner.state`
+                // BEFORE marking `slot.finished = true`, so any slot present here is active.
+                {
+                    let mut slot_guard = existing_slot
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot_guard.remaining_readers = slot_guard.remaining_readers.saturating_add(1);
+                }
+                guard.pending_waiters += 1;
+                let waiter_permit = WaiterPermit {
+                    inner: Arc::clone(&self.inner),
+                };
+                LookupAction::WaitOnInFlight(existing_slot, waiter_permit)
+            } else {
+                if guard.active_compilations >= self.inner.limits.max_active_compilations {
+                    guard.rejected_overloads = guard.rejected_overloads.saturating_add(1);
+                    return Err(WasmSandboxError::ExecutorCapacityExhausted {
+                        resource: "active_compilations".to_string(),
+                        limit: self.inner.limits.max_active_compilations,
+                    });
+                }
+                guard.active_compilations += 1;
+                guard.cache_misses = guard.cache_misses.saturating_add(1);
+                guard.total_compilations = guard.total_compilations.saturating_add(1);
+                let slot = Arc::new(InFlightCompile::new_with_initiator());
+                guard.in_flight.insert(key, Arc::clone(&slot));
+                let permit = CompilationPermit {
+                    inner: Arc::clone(&self.inner),
+                    key,
+                    slot: Arc::clone(&slot),
+                    completed: false,
+                };
+                LookupAction::StartCompile(slot, permit)
+            }
+        };
+
+        match action {
+            LookupAction::Hit(module, permit) => Ok(ResolvedModule::Hit { module, permit }),
+            LookupAction::WaitOnInFlight(slot, _waiter_permit) => {
+                let module = slot.wait_with_deadline(started_at, timeout_ms)?;
+                Ok(ResolvedModule::Compiled(module))
+            }
+            LookupAction::StartCompile(slot, permit) => {
+                let bytes_owned = wasm_bytes.to_vec();
+                let profile = self.profile;
+                #[cfg(test)]
+                let hooks = self
+                    .inner
+                    .hooks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+
+                let spawn_res = std::thread::Builder::new()
+                    .name("swarmtorch-wasm-compile".to_string())
+                    .spawn(move || {
+                        #[cfg(test)]
+                        if let Some(ref on_start) = hooks.on_compile_start {
+                            on_start(module_sha256);
+                        }
+                        let compile_res = compile_isolated_module(
+                            &bytes_owned,
+                            profile,
+                            #[cfg(test)]
+                            hooks
+                                .on_engine_created
+                                .as_deref()
+                                .map(|cb| (module_sha256, cb)),
+                        );
+                        permit.release_before_notify(compile_res);
+                    });
+
+                if let Err(err) = spawn_res {
+                    return Err(WasmSandboxError::ExecutionTrap(format!(
+                        "failed to start bounded wasm compilation worker: {err}"
+                    )));
+                }
+
+                let module = slot.wait_with_deadline(started_at, timeout_ms)?;
+                Ok(ResolvedModule::Compiled(module))
+            }
+        }
+    }
+
+    fn publish_validated_module(&self, module_sha256: [u8; 32], module: Module) {
+        if self.inner.limits.max_cached_modules == 0 {
+            return;
+        }
+        let metadata_bytes = estimate_module_metadata_bytes(&module);
+        if metadata_bytes > self.inner.limits.max_cache_metadata_bytes {
+            return;
+        }
+        let key = ModuleCacheKey {
+            module_sha256,
+            config_id: self.profile.identity(),
+        };
+
+        let mut evicted_modules: Vec<Module> = Vec::new();
+        {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.entries.contains_key(&key) {
+                let seq = guard.next_seq();
+                if let Some(existing) = guard.entries.get_mut(&key) {
+                    existing.last_used_seq = seq;
+                }
+                return;
+            }
+            while guard.entries.len() >= self.inner.limits.max_cached_modules
+                || guard.cache_metadata_bytes.saturating_add(metadata_bytes)
+                    > self.inner.limits.max_cache_metadata_bytes
+            {
+                let Some(lru_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                if let Some(evicted) = guard.entries.remove(&lru_key) {
+                    guard.cache_metadata_bytes = guard
+                        .cache_metadata_bytes
+                        .saturating_sub(evicted.metadata_bytes);
+                    guard.evictions = guard.evictions.saturating_add(1);
+                    evicted_modules.push(evicted.module);
+                }
+            }
+            if guard.entries.len() < self.inner.limits.max_cached_modules
+                && guard.cache_metadata_bytes.saturating_add(metadata_bytes)
+                    <= self.inner.limits.max_cache_metadata_bytes
+            {
+                let seq = guard.next_seq();
+                guard.cache_metadata_bytes =
+                    guard.cache_metadata_bytes.saturating_add(metadata_bytes);
+                guard.entries.insert(
+                    key,
+                    CachedModuleEntry {
+                        module,
+                        metadata_bytes,
+                        last_used_seq: seq,
+                    },
+                );
+            }
+        }
+        // Explicitly release evicted Modules/Engines strictly outside the cache mutex!
+        drop(evicted_modules);
+    }
+
+    fn prepare_invocation(
+        &self,
+        policy: &SandboxedExtensionPolicyV1,
+        wasm_bytes: &[u8],
+        export_name: &str,
+        expected_abi: ExpectedExportAbi,
+    ) -> Result<WasmiInvocationV1, WasmSandboxError> {
+        // 1. Fail closed on invalid compilation profile BEFORE touching permits or spawning workers.
+        if self.profile.min_stack_height_bytes > self.profile.max_stack_height_bytes {
+            return Err(WasmSandboxError::ExecutionTrap(format!(
+                "invalid wasm compilation profile: min_stack_height_bytes ({}) exceeds max_stack_height_bytes ({})",
+                self.profile.min_stack_height_bytes, self.profile.max_stack_height_bytes
+            )));
+        }
+
+        // 2. Cheap per-call preflight, hard executor input cap, and zero-execution-capacity check
+        //    before acquiring any compilation/waiter/execution permit.
+        if wasm_bytes.len() > self.inner.limits.max_module_input_bytes {
+            return Err(WasmSandboxError::ModuleTooLarge {
+                len: wasm_bytes.len(),
+                max: self.inner.limits.max_module_input_bytes,
+            });
+        }
+        let module_sha256 = preflight_wasm_extension_v1(policy, wasm_bytes, export_name)?;
+        let started_at = Instant::now();
+        check_timeout(started_at, policy.limits.timeout_ms)?;
+        if self.inner.limits.max_active_executions == 0 {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.rejected_overloads = guard.rejected_overloads.saturating_add(1);
+            return Err(WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "active_executions".to_string(),
+                limit: 0,
+            });
+        }
+
+        // 3. Resolve cached compiled module (atomically acquiring ExecutionPermit on hit) or
+        //    perform single-flight bounded compilation WITHOUT pinning an ExecutionPermit while waiting.
+        //    Declare `exec_permit` BEFORE `module` so on any subsequent `?` error `module` (and its
+        //    Engine) always drops BEFORE `exec_permit` decrements `active_executions`.
+        let exec_permit: ExecutionPermit;
+        let module: Module;
+        let was_hit: bool;
+        match self.resolve_or_compile_module(
+            module_sha256,
+            wasm_bytes,
+            started_at,
+            policy.limits.timeout_ms,
+        )? {
+            ResolvedModule::Hit { module: m, permit } => {
+                exec_permit = permit;
+                module = m;
+                was_hit = true;
+            }
+            ResolvedModule::Compiled(m) => {
+                check_timeout(started_at, policy.limits.timeout_ms)?;
+                exec_permit = self.acquire_execution_permit()?;
+                module = m;
+                was_hit = false;
+            }
+        }
+        check_timeout(started_at, policy.limits.timeout_ms)?;
+
+        // 4. Re-validate invocation-specific policy and instantiate fresh Store/Linker from `module.engine()`.
+        let (store, instance) =
+            instantiate_store_and_instance(&module, policy, export_name, expected_abi, started_at)?;
+        let invocation = WasmiInvocationV1 {
+            module_sha256,
+            started_at,
+            store,
+            instance,
+            _module: module,
+            _execution_permit: exec_permit,
+        };
+
+        // 5. Publish newly compiled module only AFTER compilation, validation, and start succeed.
+        if !was_hit {
+            self.publish_validated_module(module_sha256, invocation._module.clone());
+        }
+
+        #[cfg(test)]
+        {
+            let hook = self
+                .inner
+                .hooks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_before_export_call
+                .clone();
+            if let Some(on_exec) = hook {
+                on_exec(module_sha256);
+            }
+        }
+
+        Ok(invocation)
+    }
+}
+
+impl WasmExtensionExecutor for WasmiExtensionExecutorV1 {
+    fn execute_byte_transform(
         &self,
         policy: &SandboxedExtensionPolicyV1,
         wasm_bytes: &[u8],
         export_name: &str,
         input_payload: &[u8],
-        #[cfg(test)] engine_observer: Option<&dyn Fn(wasmi::EngineWeak)>,
     ) -> Result<WasmExecutionReceiptV1, WasmSandboxError> {
         let expected_abi = match policy.guest_abi {
             WasmGuestAbiV1::RawMem0V0 => ExpectedExportAbi::ByteTransformRawMem0V0,
             WasmGuestAbiV1::SwarmTorchAllocV1 => ExpectedExportAbi::ByteTransformAllocV1,
         };
-        let mut invocation = prepare_fresh_invocation(
-            policy,
-            wasm_bytes,
-            export_name,
-            expected_abi,
-            #[cfg(test)]
-            engine_observer,
-        )?;
+        let mut invocation =
+            self.prepare_invocation(policy, wasm_bytes, export_name, expected_abi)?;
         let memory = invocation.find_single_memory().ok_or_else(|| {
             WasmSandboxError::ExecutionTrap(format!(
                 "byte-transform export '{export_name}' requires an exported linear memory"
@@ -110,21 +894,18 @@ impl WasmiExtensionExecutorV1 {
         }
     }
 
-    fn execute_scalar_i32_inner(
+    fn execute_scalar_i32(
         &self,
         policy: &SandboxedExtensionPolicyV1,
         wasm_bytes: &[u8],
         export_name: &str,
         arg: i32,
-        #[cfg(test)] engine_observer: Option<&dyn Fn(wasmi::EngineWeak)>,
     ) -> Result<(i32, WasmExecutionReceiptV1), WasmSandboxError> {
-        let mut invocation = prepare_fresh_invocation(
+        let mut invocation = self.prepare_invocation(
             policy,
             wasm_bytes,
             export_name,
             ExpectedExportAbi::ScalarI32,
-            #[cfg(test)]
-            engine_observer,
         )?;
         let memory = invocation.find_single_memory();
         let func = invocation
@@ -153,110 +934,76 @@ impl WasmiExtensionExecutorV1 {
     }
 }
 
-impl WasmExtensionExecutor for WasmiExtensionExecutorV1 {
-    fn execute_byte_transform(
-        &self,
-        policy: &SandboxedExtensionPolicyV1,
-        wasm_bytes: &[u8],
-        export_name: &str,
-        input_payload: &[u8],
-    ) -> Result<WasmExecutionReceiptV1, WasmSandboxError> {
-        self.execute_byte_transform_inner(
-            policy,
-            wasm_bytes,
-            export_name,
-            input_payload,
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    fn execute_scalar_i32(
-        &self,
-        policy: &SandboxedExtensionPolicyV1,
-        wasm_bytes: &[u8],
-        export_name: &str,
-        arg: i32,
-    ) -> Result<(i32, WasmExecutionReceiptV1), WasmSandboxError> {
-        self.execute_scalar_i32_inner(
-            policy,
-            wasm_bytes,
-            export_name,
-            arg,
-            #[cfg(test)]
-            None,
-        )
-    }
-}
-
-/// Private invocation container structurally enforcing `wasmi 2.0.3` same-engine and same-store
-/// pairing (`ADR-0025`).
+/// Private invocation container structurally enforcing `wasmi 2.0.3` same-engine, same-store,
+/// and bounded execution-permit ownership (`ADR-0025`).
 ///
-/// Retaining `_module` binds the invocation to the module's owning `Engine`; `Store` and `Linker`
-/// are constructed strictly from `module.engine()`, and all fuel-sliced resumable calls execute
-/// through [`Self::call_typed`] against `self.store`.
+/// Retaining `_module` keeps the module's owning `Engine` alive across concurrent cache evictions;
+/// `Store` and `Linker` are constructed strictly from `module.engine()`; `_execution_permit`
+/// releases execution capacity on drop only after `Store` and `Module` are dropped.
 struct WasmiInvocationV1 {
     module_sha256: [u8; 32],
-    _module: Module,
     started_at: Instant,
     store: Store<StoreLimits>,
     instance: Instance,
+    _module: Module,
+    _execution_permit: ExecutionPermit,
+}
+
+enum ResolvedModule {
+    Hit {
+        module: Module,
+        permit: ExecutionPermit,
+    },
+    Compiled(Module),
+}
+
+fn instantiate_store_and_instance(
+    module: &Module,
+    policy: &SandboxedExtensionPolicyV1,
+    export_name: &str,
+    expected_abi: ExpectedExportAbi,
+    started_at: Instant,
+) -> Result<(Store<StoreLimits>, Instance), WasmSandboxError> {
+    validate_module_for_policy(module, policy, export_name, expected_abi)?;
+    check_timeout(started_at, policy.limits.timeout_ms)?;
+
+    let engine = module.engine();
+    let max_memory_bytes = usize::try_from(policy.limits.max_memory_pages)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(WASM_PAGE_BYTES);
+    let store_limits = StoreLimitsBuilder::new()
+        .memory_size(max_memory_bytes)
+        .table_elements(policy.limits.max_table_elements as usize)
+        .memories(policy.limits.max_memories.min(1) as usize)
+        .tables(policy.limits.max_tables.min(1) as usize)
+        .instances(1)
+        .trap_on_grow_failure(policy.limits.trap_on_grow_failure)
+        .build();
+
+    let mut store = Store::new(engine, store_limits);
+    store.limiter(|limits| limits);
+    let start_fuel_cap = policy.limits.max_fuel.min(policy.limits.max_start_fuel);
+    store
+        .set_fuel(start_fuel_cap)
+        .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
+
+    let linker = Linker::<StoreLimits>::new(engine);
+    let instance = linker
+        .instantiate_and_start(&mut store, module)
+        .map_err(|err| map_instantiation_error(err, policy, start_fuel_cap))?;
+
+    check_timeout(started_at, policy.limits.timeout_ms)?;
+    let unspent_start_fuel = store.get_fuel().unwrap_or(0);
+    let start_consumed = start_fuel_cap.saturating_sub(unspent_start_fuel);
+    let remaining_after_start = policy.limits.max_fuel.saturating_sub(start_consumed);
+    store
+        .set_fuel(remaining_after_start)
+        .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
+
+    Ok((store, instance))
 }
 
 impl WasmiInvocationV1 {
-    fn instantiate_from_module(
-        module_sha256: [u8; 32],
-        module: Module,
-        policy: &SandboxedExtensionPolicyV1,
-        export_name: &str,
-        expected_abi: ExpectedExportAbi,
-        started_at: Instant,
-    ) -> Result<Self, WasmSandboxError> {
-        validate_module_for_policy(&module, policy, export_name, expected_abi)?;
-        check_timeout(started_at, policy.limits.timeout_ms)?;
-
-        let engine = module.engine();
-        let max_memory_bytes = usize::try_from(policy.limits.max_memory_pages)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(WASM_PAGE_BYTES);
-        let store_limits = StoreLimitsBuilder::new()
-            .memory_size(max_memory_bytes)
-            .table_elements(policy.limits.max_table_elements as usize)
-            .memories(policy.limits.max_memories.min(1) as usize)
-            .tables(policy.limits.max_tables.min(1) as usize)
-            .instances(1)
-            .trap_on_grow_failure(policy.limits.trap_on_grow_failure)
-            .build();
-
-        let mut store = Store::new(engine, store_limits);
-        store.limiter(|limits| limits);
-        let start_fuel_cap = policy.limits.max_fuel.min(policy.limits.max_start_fuel);
-        store
-            .set_fuel(start_fuel_cap)
-            .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
-
-        let linker = Linker::<StoreLimits>::new(engine);
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
-            .map_err(|err| map_instantiation_error(err, policy, start_fuel_cap))?;
-
-        check_timeout(started_at, policy.limits.timeout_ms)?;
-        let unspent_start_fuel = store.get_fuel().unwrap_or(0);
-        let start_consumed = start_fuel_cap.saturating_sub(unspent_start_fuel);
-        let remaining_after_start = policy.limits.max_fuel.saturating_sub(start_consumed);
-        store
-            .set_fuel(remaining_after_start)
-            .map_err(|err| WasmSandboxError::ExecutionTrap(err.to_string()))?;
-
-        Ok(Self {
-            module_sha256,
-            _module: module,
-            started_at,
-            store,
-            instance,
-        })
-    }
-
     fn find_single_memory(&self) -> Option<Memory> {
         if let Some(Extern::Memory(mem)) = self.instance.get_export(&self.store, "memory") {
             return Some(mem);
@@ -612,36 +1359,48 @@ enum ExpectedExportAbi {
     ByteTransformAllocV1,
 }
 
-fn prepare_fresh_invocation(
-    policy: &SandboxedExtensionPolicyV1,
+fn compile_isolated_module(
     wasm_bytes: &[u8],
-    export_name: &str,
-    expected_abi: ExpectedExportAbi,
-    #[cfg(test)] engine_observer: Option<&dyn Fn(wasmi::EngineWeak)>,
-) -> Result<WasmiInvocationV1, WasmSandboxError> {
-    let module_sha256 = preflight_wasm_extension_v1(policy, wasm_bytes, export_name)?;
-    let started_at = Instant::now();
-    check_timeout(started_at, policy.limits.timeout_ms)?;
-
+    profile: WasmiCompilationProfileV1,
+    #[cfg(test)] engine_observer: Option<([u8; 32], &EngineCreatedHook)>,
+) -> Result<Module, WasmSandboxError> {
     // Central ownership invariant (`ADR-0025`): each `Engine` receives at most one module
     // compilation attempt so compiled `CodeMap` storage is reclaimed when the engine drops.
-    let engine = build_hardened_engine();
+    let engine = build_hardened_engine(profile);
     #[cfg(test)]
-    if let Some(observer) = engine_observer {
-        observer(engine.weak());
+    if let Some((sha, observer)) = engine_observer {
+        observer(sha, engine.weak());
     }
     let module = Module::new(&engine, wasm_bytes).map_err(map_compile_error)?;
     drop(engine);
-    check_timeout(started_at, policy.limits.timeout_ms)?;
+    if let Some(import) = module.imports().next() {
+        return Err(WasmSandboxError::ForbiddenImport {
+            module: import.module().to_string(),
+            field: import.name().to_string(),
+        });
+    }
+    Ok(module)
+}
 
-    WasmiInvocationV1::instantiate_from_module(
-        module_sha256,
-        module,
-        policy,
-        export_name,
-        expected_abi,
-        started_at,
-    )
+fn estimate_module_metadata_bytes(module: &Module) -> usize {
+    let base = size_of::<ModuleCacheKey>()
+        .saturating_add(size_of::<CachedModuleEntry>())
+        .saturating_add(128);
+    let exports_bytes: usize = module
+        .exports()
+        .map(|e| e.name().len().saturating_add(32))
+        .sum();
+    let imports_bytes: usize = module
+        .imports()
+        .map(|i| {
+            i.module()
+                .len()
+                .saturating_add(i.name().len())
+                .saturating_add(32)
+        })
+        .sum();
+    base.saturating_add(exports_bytes)
+        .saturating_add(imports_bytes)
 }
 
 fn validate_module_for_policy(
@@ -793,20 +1552,24 @@ fn check_timeout(started_at: Instant, limit_ms: u64) -> Result<(), WasmSandboxEr
     Ok(())
 }
 
-fn build_hardened_engine() -> Engine {
+fn build_hardened_engine(profile: WasmiCompilationProfileV1) -> Engine {
     let mut config = Config::default();
     config.consume_fuel(true);
     config.compilation_mode(CompilationMode::Eager);
-    config.allow_start_fn(true);
+    config.allow_start_fn(profile.allow_start_fn);
+    config.floats(profile.floats_enabled);
     config.ignore_custom_sections(true);
     config.wasm_multi_memory(false);
     config.wasm_reference_types(false);
     config.wasm_tail_call(false);
     config.wasm_custom_page_sizes(false);
-    config.set_min_stack_height(DEFAULT_WASM_MIN_STACK_HEIGHT_BYTES);
-    config.set_max_stack_height(DEFAULT_WASM_MAX_STACK_HEIGHT_BYTES);
-    config.set_max_cached_stacks(DEFAULT_WASM_MAX_CACHED_STACKS);
-    config.set_max_recursion_depth(DEFAULT_WASM_MAX_CALL_DEPTH);
+    // Reset min_stack_height to 0 before setting max_stack_height, then apply min_stack_height,
+    // avoiding `wasmi 2.0.3` panics when raising min above default max (1_000_000) or tightening max.
+    config.set_min_stack_height(0);
+    config.set_max_stack_height(profile.max_stack_height_bytes);
+    config.set_min_stack_height(profile.min_stack_height_bytes);
+    config.set_max_cached_stacks(profile.max_cached_stacks);
+    config.set_max_recursion_depth(profile.max_call_depth);
     config.enforced_limits(EnforcedLimits::strict());
     Engine::new(&config)
 }
@@ -4118,47 +4881,106 @@ mod tests {
         );
     }
 
+    fn set_test_hooks(exec: &WasmiExtensionExecutorV1, hooks: TestHooks) {
+        *exec.inner.hooks.lock().unwrap() = hooks;
+    }
+
+    fn build_const_add_wasm(k: i32) -> Vec<u8> {
+        let mut body = vec![0x20, 0x00, 0x41];
+        // signed LEB128 for small positive i32 in [0..=63]
+        assert!((0..=63).contains(&k));
+        body.push(k as u8);
+        body.push(0x6a); // i32.add
+        build_single_export_wasm(&[0x7f], &[0x7f], None, 0, "addk", &body)
+    }
+
+    fn build_stateful_global_counter_wasm() -> Vec<u8> {
+        // (module
+        //   (memory (export "memory") 1 1)
+        //   (global $g (mut i32) (i32.const 10))
+        //   (func (export "bump") (param i32) (result i32)
+        //     global.get 0
+        //     local.get 0
+        //     i32.add
+        //     global.set 0
+        //     i32.const 0
+        //     global.get 0
+        //     i32.store
+        //     global.get 0))
+        let mut wasm = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
+        push_section(&mut wasm, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
+        push_section(&mut wasm, 3, &[1, 0]);
+        push_section(&mut wasm, 5, &[1, 0x01, 1, 1]);
+        // Section 6 (Global): 1 mutable i32 = 10
+        push_section(&mut wasm, 6, &[1, 0x7f, 0x01, 0x41, 10, 0x0b]);
+        let mut sec7 = vec![2];
+        push_name(&mut sec7, "memory");
+        sec7.extend_from_slice(&[0x02, 0x00]);
+        push_name(&mut sec7, "bump");
+        sec7.extend_from_slice(&[0x00, 0x00]);
+        push_section(&mut wasm, 7, &sec7);
+        let body = [
+            0x00u8, // 0 locals
+            0x23, 0x00, // global.get 0
+            0x20, 0x00, // local.get 0
+            0x6a, // i32.add
+            0x24, 0x00, // global.set 0
+            0x41, 0x00, // i32.const 0
+            0x23, 0x00, // global.get 0
+            0x36, 0x02, 0x00, // i32.store align=2 offset=0
+            0x23, 0x00, // global.get 0
+            0x0b, // end
+        ];
+        let mut sec10 = vec![1];
+        push_leb_u32(&mut sec10, body.len() as u32);
+        sec10.extend_from_slice(&body);
+        push_section(&mut wasm, 10, &sec10);
+        wasm
+    }
+
+    fn build_float_const_wasm() -> Vec<u8> {
+        // (func (export "f2i") (param i32) (result i32)
+        //   f32.const 42.0; i32.trunc_f32_s; local.get 0; i32.add)
+        let mut body = vec![0x43]; // f32.const
+        body.extend_from_slice(&42.0f32.to_le_bytes());
+        body.extend_from_slice(&[0xa8, 0x20, 0x00, 0x6a]);
+        build_single_export_wasm(&[0x7f], &[0x7f], None, 0, "f2i", &body)
+    }
+
     #[test]
-    fn wave17a4_step1_fresh_engine_reclaims_on_success_compile_failure_and_post_compile_rejection()
-    {
-        use std::sync::Mutex;
+    fn wave17a4_amendment_a_case1_and_case2_uncached_and_rejected_engines_reclaim() {
+        let weaks: Arc<Mutex<Vec<wasmi::EngineWeak>>> = Arc::new(Mutex::new(Vec::new()));
+        let record = |list: &Arc<Mutex<Vec<wasmi::EngineWeak>>>| {
+            let l = Arc::clone(list);
+            Arc::new(move |_sha: [u8; 32], w: wasmi::EngineWeak| {
+                assert!(w.upgrade().is_some());
+                l.lock().unwrap().push(w);
+            })
+        };
 
-        let exec = WasmiExtensionExecutorV1::new();
-
-        // 1. Uncached successful scalar call releases its private Engine once invocation drops.
-        let scalar_wasm = build_single_export_wasm(
-            &[0x7f],
-            &[0x7f],
-            None,
-            0,
-            "inc",
-            &[0x20, 0x00, 0x41, 0x01, 0x6a],
+        // Case 1: Uncached mode (`max_cached_modules == 0`) releases Engine after successful calls.
+        let uncached = WasmiExtensionExecutorV1::uncached();
+        set_test_hooks(
+            &uncached,
+            TestHooks {
+                on_engine_created: Some(record(&weaks)),
+                ..TestHooks::default()
+            },
         );
+        let scalar_wasm = build_const_add_wasm(1);
         let scalar_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
             SandboxedExtensionPolicyV1::sha256_module(&scalar_wasm),
         );
-        let weak_slot: Mutex<Option<wasmi::EngineWeak>> = Mutex::new(None);
-        let observer = |w: wasmi::EngineWeak| {
-            // Engine MUST be alive when created inside prepare_fresh_invocation.
-            assert!(w.upgrade().is_some());
-            *weak_slot.lock().unwrap() = Some(w);
-        };
-        let (ret, receipt) = exec
-            .execute_scalar_i32_inner(&scalar_policy, &scalar_wasm, "inc", 41, Some(&observer))
-            .expect("valid scalar invocation must succeed");
+        let (ret, _) = uncached
+            .execute_scalar_i32(&scalar_policy, &scalar_wasm, "addk", 41)
+            .expect("uncached scalar call must succeed");
         assert_eq!(ret, 42);
-        assert_eq!(receipt.return_code, 42);
-        let w_success = weak_slot
-            .lock()
-            .unwrap()
-            .take()
-            .expect("engine observer must be invoked");
+        assert_eq!(uncached.stats().cached_modules, 0);
         assert!(
-            w_success.upgrade().is_none(),
-            "uncached successful call must release its private Engine after invocation drops"
+            weaks.lock().unwrap().pop().unwrap().upgrade().is_none(),
+            "Case 1: uncached successful scalar call must release Engine on drop"
         );
 
-        // 2. Uncached successful byte-transform call also releases its private Engine on return.
         let raw_wasm = build_single_export_wasm(
             &[0x7f, 0x7f],
             &[0x7f],
@@ -4170,34 +4992,41 @@ mod tests {
         let raw_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
             SandboxedExtensionPolicyV1::sha256_module(&raw_wasm),
         );
-        let raw_receipt = exec
-            .execute_byte_transform_inner(&raw_policy, &raw_wasm, "echo", b"hi", Some(&observer))
-            .expect("valid raw byte-transform invocation must succeed");
+        let raw_receipt = uncached
+            .execute_byte_transform(&raw_policy, &raw_wasm, "echo", b"hi")
+            .expect("uncached byte-transform must succeed");
         assert_eq!(raw_receipt.output_bytes, b"hi");
-        let w_raw = weak_slot.lock().unwrap().take().unwrap();
         assert!(
-            w_raw.upgrade().is_none(),
-            "uncached byte-transform call must release its private Engine after drop"
+            weaks.lock().unwrap().pop().unwrap().upgrade().is_none(),
+            "Case 1: uncached byte-transform call must release Engine on drop"
         );
 
-        // 3. Compilation failure (malformed section after valid header) releases its private Engine.
+        // Case 2: On a CACHED executor, compilation failures & post-compilation rejections MUST NOT
+        // pollute the cache and MUST release their private Engine immediately.
+        let cached = WasmiExtensionExecutorV1::new();
+        set_test_hooks(
+            &cached,
+            TestHooks {
+                on_engine_created: Some(record(&weaks)),
+                ..TestHooks::default()
+            },
+        );
+
+        // 2a. Malformed Wasm (compile failure)
         let mut malformed = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
-        malformed.extend_from_slice(&[0x01, 0x7f, 0x00]); // declared len 127, truncated body
+        malformed.extend_from_slice(&[0x01, 0x7f, 0x00]);
         let malformed_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
             SandboxedExtensionPolicyV1::sha256_module(&malformed),
         );
-        let err = exec
-            .execute_scalar_i32_inner(&malformed_policy, &malformed, "inc", 0, Some(&observer))
-            .unwrap_err();
-        assert_eq!(err, WasmSandboxError::MalformedSectionOrLeb128);
-        let w_compile_fail = weak_slot.lock().unwrap().take().unwrap();
-        assert!(
-            w_compile_fail.upgrade().is_none(),
-            "failed compilation must release its private Engine with zero shared retention"
+        assert_eq!(
+            cached
+                .execute_scalar_i32(&malformed_policy, &malformed, "addk", 0)
+                .unwrap_err(),
+            WasmSandboxError::MalformedSectionOrLeb128
         );
+        assert!(weaks.lock().unwrap().pop().unwrap().upgrade().is_none());
 
-        // 4. Post-compilation policy rejection (forbidden import & wrong export signature)
-        //    releases its private Engine.
+        // 2b. Forbidden import
         let mut import_wasm = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
         push_section(&mut import_wasm, 1, &[1, 0x60, 0, 0]);
         let mut sec2 = vec![1];
@@ -4208,31 +5037,22 @@ mod tests {
         let import_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
             SandboxedExtensionPolicyV1::sha256_module(&import_wasm),
         );
-        let imp_err = exec
-            .execute_scalar_i32_inner(&import_policy, &import_wasm, "inc", 0, Some(&observer))
-            .unwrap_err();
-        assert!(matches!(imp_err, WasmSandboxError::ForbiddenImport { .. }));
-        let w_import_fail = weak_slot.lock().unwrap().take().unwrap();
-        assert!(
-            w_import_fail.upgrade().is_none(),
-            "post-compilation ForbiddenImport rejection must release its private Engine"
-        );
+        assert!(matches!(
+            cached.execute_scalar_i32(&import_policy, &import_wasm, "addk", 0),
+            Err(WasmSandboxError::ForbiddenImport { .. })
+        ));
+        assert!(weaks.lock().unwrap().pop().unwrap().upgrade().is_none());
 
-        // 5. Wrong export signature rejection releases its private Engine.
-        let sig_err = exec
-            .execute_scalar_i32_inner(&raw_policy, &raw_wasm, "echo", 0, Some(&observer))
-            .unwrap_err();
+        // 2c. Post-compilation export signature mismatch
         assert_eq!(
-            sig_err,
+            cached
+                .execute_scalar_i32(&raw_policy, &raw_wasm, "echo", 0)
+                .unwrap_err(),
             WasmSandboxError::ExportSignatureMismatch("echo".to_string())
         );
-        let w_sig_fail = weak_slot.lock().unwrap().take().unwrap();
-        assert!(
-            w_sig_fail.upgrade().is_none(),
-            "post-compilation ExportSignatureMismatch rejection must release its private Engine"
-        );
+        assert!(weaks.lock().unwrap().pop().unwrap().upgrade().is_none());
 
-        // 6. Instantiation / start trap rejection releases its private Engine.
+        // 2d. Post-compilation instantiation / start trap
         let mut trap_start = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
         push_section(&mut trap_start, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0]);
         push_section(&mut trap_start, 3, &[2, 0, 1]);
@@ -4240,7 +5060,7 @@ mod tests {
         push_name(&mut sec7, "inc");
         sec7.extend_from_slice(&[0x00, 0x00]);
         push_section(&mut trap_start, 7, &sec7);
-        push_section(&mut trap_start, 8, &[1]); // start -> func 1
+        push_section(&mut trap_start, 8, &[1]);
         push_section(
             &mut trap_start,
             10,
@@ -4249,14 +5069,1176 @@ mod tests {
         let trap_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
             SandboxedExtensionPolicyV1::sha256_module(&trap_start),
         );
-        let start_err = exec
-            .execute_scalar_i32_inner(&trap_policy, &trap_start, "inc", 1, Some(&observer))
-            .unwrap_err();
-        assert!(matches!(start_err, WasmSandboxError::ExecutionTrap(_)));
-        let w_start_fail = weak_slot.lock().unwrap().take().unwrap();
+        assert!(matches!(
+            cached.execute_scalar_i32(&trap_policy, &trap_start, "inc", 1),
+            Err(WasmSandboxError::ExecutionTrap(_))
+        ));
+        assert!(weaks.lock().unwrap().pop().unwrap().upgrade().is_none());
+        assert_eq!(
+            cached.stats().cached_modules,
+            0,
+            "Case 2: rejected compilations must never pollute the cache"
+        );
+    }
+
+    #[test]
+    fn wave17a4_amendment_a_case3_repeated_cache_hit_compiles_once_with_fresh_store_state() {
+        let exec = WasmiExtensionExecutorV1::new();
+        let exec_clone = exec.clone();
+        let weaks: Arc<Mutex<Vec<wasmi::EngineWeak>>> = Arc::new(Mutex::new(Vec::new()));
+        let weaks_cb = Arc::clone(&weaks);
+        set_test_hooks(
+            &exec,
+            TestHooks {
+                on_engine_created: Some(Arc::new(move |_, w| {
+                    weaks_cb.lock().unwrap().push(w);
+                })),
+                ..TestHooks::default()
+            },
+        );
+
+        let stateful = build_stateful_global_counter_wasm();
+        let policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&stateful),
+        );
+
+        for i in 0..5 {
+            let handle = if i % 2 == 0 { &exec } else { &exec_clone };
+            let (ret, _) = handle
+                .execute_scalar_i32(&policy, &stateful, "bump", 5)
+                .expect("repeated stateful hit must succeed");
+            assert_eq!(
+                ret, 15,
+                "Case 3: every cache hit must start with a fresh Store (global=10, not mutated prior state)"
+            );
+        }
+
+        let stats = exec.stats();
+        assert_eq!(stats.total_compilations, 1);
+        assert_eq!(stats.cache_misses, 1);
+        assert_eq!(stats.cache_hits, 4);
+        assert_eq!(stats.cached_modules, 1);
+
+        let w = {
+            let guard = weaks.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            guard[0].clone()
+        };
         assert!(
-            w_start_fail.upgrade().is_none(),
-            "failed start instantiation must release its private Engine"
+            w.upgrade().is_some(),
+            "cached module retains its dedicated Engine"
+        );
+        exec.clear_cache();
+        assert_eq!(exec.stats().cached_modules, 0);
+        assert!(
+            w.upgrade().is_none(),
+            "clearing cache releases the cached module's Engine"
+        );
+    }
+
+    #[test]
+    fn wave17a4_amendment_a_case4_eviction_during_execution_reclaims_only_after_last_owner() {
+        use std::sync::Barrier;
+
+        let exec = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: 1,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let mod_a = build_const_add_wasm(1);
+        let mod_b = build_const_add_wasm(2);
+        let sha_a = SandboxedExtensionPolicyV1::sha256_module(&mod_a);
+        let sha_b = SandboxedExtensionPolicyV1::sha256_module(&mod_b);
+        let policy_a = SandboxedExtensionPolicyV1::with_allowed_hash(sha_a);
+        let policy_b = SandboxedExtensionPolicyV1::with_allowed_hash(sha_b);
+
+        let engines: Arc<Mutex<BTreeMap<[u8; 32], wasmi::EngineWeak>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let engines_cb = Arc::clone(&engines);
+        let entered_exec = Arc::new(Barrier::new(2));
+        let release_exec = Arc::new(Barrier::new(2));
+        let entered_cb = Arc::clone(&entered_exec);
+        let release_cb = Arc::clone(&release_exec);
+
+        set_test_hooks(
+            &exec,
+            TestHooks {
+                on_engine_created: Some(Arc::new(move |sha, w| {
+                    engines_cb.lock().unwrap().insert(sha, w);
+                })),
+                on_before_export_call: Some(Arc::new(move |sha| {
+                    if sha == sha_a {
+                        entered_cb.wait();
+                        release_cb.wait();
+                    }
+                })),
+                ..TestHooks::default()
+            },
+        );
+
+        let exec_a = exec.clone();
+        let mod_a_clone = mod_a.clone();
+        let policy_a_clone = policy_a.clone();
+        let handle_a = std::thread::spawn(move || {
+            exec_a.execute_scalar_i32(&policy_a_clone, &mod_a_clone, "addk", 10)
+        });
+
+        // Wait until Thread A compiled/cached Module A and is paused inside execution.
+        entered_exec.wait();
+        assert_eq!(exec.stats().cached_modules, 1);
+        assert_eq!(exec.stats().active_executions, 1);
+
+        // Execute Module B on main thread -> evicts Module A from cache while Thread A still runs!
+        let (ret_b, _) = exec
+            .execute_scalar_i32(&policy_b, &mod_b, "addk", 10)
+            .expect("Module B must execute and evict Module A");
+        assert_eq!(ret_b, 12);
+        assert_eq!(exec.stats().evictions, 1);
+        assert_eq!(exec.stats().cached_modules, 1);
+
+        let weak_a = engines.lock().unwrap().get(&sha_a).unwrap().clone();
+        let weak_b = engines.lock().unwrap().get(&sha_b).unwrap().clone();
+        assert!(
+            weak_a.upgrade().is_some(),
+            "Case 4: evicted Module A must remain alive while active invocation holds WasmiInvocationV1"
+        );
+        assert!(weak_b.upgrade().is_some());
+
+        // Release Thread A -> must complete validly, and immediately after drop Module A's Engine reclaims.
+        release_exec.wait();
+        let (ret_a, _) = handle_a
+            .join()
+            .expect("Thread A must not panic")
+            .expect("Case 4: evicted-during-execution call must complete validly");
+        assert_eq!(ret_a, 11);
+        assert!(
+            weak_a.upgrade().is_none(),
+            "Case 4: evicted Module A's Engine must release once final active owner finishes"
+        );
+        assert!(weak_b.upgrade().is_some());
+        assert_eq!(exec.stats().active_executions, 0);
+    }
+
+    #[test]
+    fn wave17a4_amendment_a_case5_unique_module_churn_keeps_live_engines_within_bounds() {
+        const CAP: usize = 4;
+        let exec = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: CAP,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let weaks: Arc<Mutex<Vec<wasmi::EngineWeak>>> = Arc::new(Mutex::new(Vec::new()));
+        let weaks_cb = Arc::clone(&weaks);
+        set_test_hooks(
+            &exec,
+            TestHooks {
+                on_engine_created: Some(Arc::new(move |_, w| {
+                    weaks_cb.lock().unwrap().push(w);
+                })),
+                ..TestHooks::default()
+            },
+        );
+
+        for k in 0..24i32 {
+            let wasm = build_const_add_wasm(k);
+            let policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+                SandboxedExtensionPolicyV1::sha256_module(&wasm),
+            );
+            let (ret, _) = exec
+                .execute_scalar_i32(&policy, &wasm, "addk", 100)
+                .expect("unique module must succeed");
+            assert_eq!(ret, 100 + k);
+
+            let live = weaks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| w.upgrade().is_some())
+                .count();
+            assert!(
+                live <= CAP,
+                "Case 5: live engine count {live} exceeded declared cache bound {CAP} at step {k}"
+            );
+        }
+
+        let live_final = weaks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| w.upgrade().is_some())
+            .count();
+        assert_eq!(live_final, CAP);
+        let stats = exec.stats();
+        assert_eq!(stats.cached_modules, CAP);
+        assert_eq!(stats.evictions, 20);
+        assert_eq!(stats.total_compilations, 24);
+        assert!(stats.cache_metadata_bytes <= exec.limits().max_cache_metadata_bytes);
+    }
+
+    #[test]
+    fn wave17a4_amendment_a_case6_concurrent_identical_misses_dedup_with_bounded_waiters() {
+        use std::sync::Barrier;
+
+        let exec = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: 4,
+            max_active_executions: 8,
+            max_active_compilations: 2,
+            max_pending_waiters: 2,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let wasm = Arc::new(build_const_add_wasm(7));
+        let policy = Arc::new(SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&wasm),
+        ));
+
+        let compile_entered = Arc::new(Barrier::new(2));
+        let compile_release = Arc::new(Barrier::new(2));
+        let ce = Arc::clone(&compile_entered);
+        let cr = Arc::clone(&compile_release);
+        let engines: Arc<Mutex<Vec<wasmi::EngineWeak>>> = Arc::new(Mutex::new(Vec::new()));
+        let engines_cb = Arc::clone(&engines);
+
+        set_test_hooks(
+            &exec,
+            TestHooks {
+                on_compile_start: Some(Arc::new(move |_| {
+                    ce.wait();
+                    cr.wait();
+                })),
+                on_engine_created: Some(Arc::new(move |_, w| {
+                    engines_cb.lock().unwrap().push(w);
+                })),
+                ..TestHooks::default()
+            },
+        );
+
+        // Thread 0 starts the single-flight compilation and blocks inside `on_compile_start`.
+        let t0 = {
+            let e = exec.clone();
+            let p = Arc::clone(&policy);
+            let w = Arc::clone(&wasm);
+            std::thread::spawn(move || e.execute_scalar_i32(&p, &w, "addk", 10))
+        };
+        compile_entered.wait();
+        assert_eq!(exec.stats().active_compilations, 1);
+
+        // Threads 1 and 2 coalesce as bounded waiters (`max_pending_waiters = 2`).
+        let mut waiter_handles = Vec::new();
+        for i in 1..=2 {
+            let e = exec.clone();
+            let p = Arc::clone(&policy);
+            let w = Arc::clone(&wasm);
+            waiter_handles.push(std::thread::spawn(move || {
+                e.execute_scalar_i32(&p, &w, "addk", 10 + i)
+            }));
+        }
+        // Wait until both secondary waiters are registered on the in-flight slot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exec.stats().pending_waiters < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 2 single-flight waiters"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 4th concurrent identical miss exceeds `max_pending_waiters = 2` -> bounded rejection!
+        let overload_err = exec
+            .execute_scalar_i32(&policy, &wasm, "addk", 99)
+            .unwrap_err();
+        assert_eq!(
+            overload_err,
+            WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "pending_waiters".to_string(),
+                limit: 2,
+            }
+        );
+
+        // Release compilation -> initiator + both waiters succeed with exactly 1 compilation.
+        compile_release.wait();
+        assert_eq!(t0.join().unwrap().unwrap().0, 17);
+        for (idx, h) in waiter_handles.into_iter().enumerate() {
+            assert_eq!(h.join().unwrap().unwrap().0, 17 + (idx as i32) + 1);
+        }
+
+        let stats = exec.stats();
+        assert_eq!(
+            stats.total_compilations, 1,
+            "Case 6: concurrent identical misses must execute exactly one compilation"
+        );
+        assert_eq!(engines.lock().unwrap().len(), 1);
+        assert_eq!(stats.pending_waiters, 0);
+        assert_eq!(stats.active_compilations, 0);
+        assert_eq!(stats.active_executions, 0);
+    }
+
+    #[test]
+    fn wave17a4_amendment_a_case7_config_changes_partition_cache_and_stricter_policy_enforced_on_hit(
+    ) {
+        let exec_default = WasmiExtensionExecutorV1::new();
+        let exec_no_floats = exec_default.with_compilation_profile(WasmiCompilationProfileV1 {
+            floats_enabled: false,
+            ..WasmiCompilationProfileV1::default()
+        });
+        let weaks: Arc<Mutex<Vec<wasmi::EngineWeak>>> = Arc::new(Mutex::new(Vec::new()));
+        let weaks_cb = Arc::clone(&weaks);
+        set_test_hooks(
+            &exec_default,
+            TestHooks {
+                on_engine_created: Some(Arc::new(move |_, w| {
+                    weaks_cb.lock().unwrap().push(w);
+                })),
+                ..TestHooks::default()
+            },
+        );
+
+        // 7a. Incompatible compilation config: module with `f32.const` succeeds & caches under
+        //     `floats_enabled = true`, MUST miss & fail under `floats_enabled = false` on the
+        //     same shared cache, releasing the rejected private Engine.
+        let float_wasm = build_float_const_wasm();
+        let float_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&float_wasm),
+        );
+        let (f_ret, _) = exec_default
+            .execute_scalar_i32(&float_policy, &float_wasm, "f2i", 8)
+            .expect("float module must succeed when floats_enabled=true");
+        assert_eq!(f_ret, 50);
+        assert_eq!(exec_default.stats().total_compilations, 1);
+
+        let no_float_err = exec_no_floats
+            .execute_scalar_i32(&float_policy, &float_wasm, "f2i", 8)
+            .unwrap_err();
+        assert_eq!(no_float_err, WasmSandboxError::MalformedSectionOrLeb128);
+        assert_eq!(exec_default.stats().total_compilations, 2);
+        assert_eq!(exec_default.stats().cached_modules, 1);
+        assert!(
+            weaks.lock().unwrap().last().unwrap().upgrade().is_none(),
+            "Case 7a: rejected incompatible-config compile must release its private Engine"
+        );
+
+        // 7b. Distinct compatible compilation configs map to distinct entries (not aliased).
+        let int_wasm = build_const_add_wasm(3);
+        let int_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&int_wasm),
+        );
+        assert_eq!(
+            exec_default
+                .execute_scalar_i32(&int_policy, &int_wasm, "addk", 10)
+                .unwrap()
+                .0,
+            13
+        );
+        let e1 = weaks.lock().unwrap().last().unwrap().upgrade().unwrap();
+        assert_eq!(
+            exec_no_floats
+                .execute_scalar_i32(&int_policy, &int_wasm, "addk", 10)
+                .unwrap()
+                .0,
+            13
+        );
+        let e2 = weaks.lock().unwrap().last().unwrap().upgrade().unwrap();
+        assert!(
+            !wasmi::Engine::same(&e1, &e2),
+            "Case 7b: distinct compilation profiles must cache distinct Engines"
+        );
+        assert_eq!(exec_default.stats().cached_modules, 3);
+
+        // 7c. Stricter invocation policy on a cached module MUST still be enforced on cache hits!
+        let mem_wasm = build_single_export_wasm(
+            &[0x7f, 0x7f],
+            &[0x7f],
+            Some((2, Some(2))),
+            0,
+            "echo",
+            &[0x20, 0x01],
+        );
+        let permissive_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&mem_wasm),
+        );
+        let ok = exec_default
+            .execute_byte_transform(&permissive_policy, &mem_wasm, "echo", b"abc")
+            .expect("2-page module must succeed under 16-page default policy");
+        assert_eq!(ok.output_bytes, b"abc");
+        let compiles_after_warm = exec_default.stats().total_compilations;
+
+        // Tighten max_memory_pages below 2 -> hits cache (zero recompile) yet rejects!
+        let mut strict_mem = permissive_policy.clone();
+        strict_mem.limits.max_memory_pages = 1;
+        assert_eq!(
+            exec_default
+                .execute_byte_transform(&strict_mem, &mem_wasm, "echo", b"abc")
+                .unwrap_err(),
+            WasmSandboxError::MemoryLimitExceeded {
+                requested_pages: 2,
+                max_pages: 1,
+            }
+        );
+        assert_eq!(
+            exec_default.stats().total_compilations,
+            compiles_after_warm,
+            "Case 7c: stricter memory policy must be enforced on cache hit without recompiling"
+        );
+
+        // Tighten allowed_exports -> rejected in preflight before touching cache!
+        let mut strict_exp = permissive_policy.clone();
+        strict_exp.allowed_exports.insert("other_only".to_string());
+        assert_eq!(
+            exec_default
+                .execute_byte_transform(&strict_exp, &mem_wasm, "echo", b"abc")
+                .unwrap_err(),
+            WasmSandboxError::ExportNotAllowed("echo".to_string())
+        );
+
+        // Tighten max_output_bytes -> hits cache and rejects output > cap!
+        let mut strict_out = permissive_policy;
+        strict_out.limits.max_output_bytes = 2;
+        assert_eq!(
+            exec_default
+                .execute_byte_transform(&strict_out, &mem_wasm, "echo", b"abc")
+                .unwrap_err(),
+            WasmSandboxError::OutputTooLarge { len: 3, max: 2 }
+        );
+        assert_eq!(exec_default.stats().total_compilations, compiles_after_warm);
+    }
+
+    #[test]
+    fn wave17a4_amendment_a_case8_cancellation_retains_compile_permit_and_saturation_bounds_work() {
+        use std::sync::Barrier;
+
+        // Part A: Caller timeout during blocking compilation retains CompilationPermit on the
+        // continuing compilation worker until it exits, rejecting overload without accumulation.
+        let exec = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: 4,
+            max_active_executions: 2,
+            max_active_compilations: 1,
+            max_pending_waiters: 1,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let mod_a = build_const_add_wasm(11);
+        let mod_b = build_const_add_wasm(12);
+        let sha_a = SandboxedExtensionPolicyV1::sha256_module(&mod_a);
+        let sha_b = SandboxedExtensionPolicyV1::sha256_module(&mod_b);
+        let mut policy_a_short = SandboxedExtensionPolicyV1::with_allowed_hash(sha_a);
+        policy_a_short.limits.timeout_ms = 40;
+        let policy_b = SandboxedExtensionPolicyV1::with_allowed_hash(sha_b);
+
+        let compile_entered = Arc::new(Barrier::new(2));
+        let compile_release = Arc::new(Barrier::new(2));
+        let ce = Arc::clone(&compile_entered);
+        let cr = Arc::clone(&compile_release);
+        let weak_a: Arc<Mutex<Option<wasmi::EngineWeak>>> = Arc::new(Mutex::new(None));
+        let weak_a_cb = Arc::clone(&weak_a);
+
+        set_test_hooks(
+            &exec,
+            TestHooks {
+                on_compile_start: Some(Arc::new(move |sha| {
+                    if sha == sha_a {
+                        ce.wait();
+                        cr.wait();
+                    }
+                })),
+                on_engine_created: Some(Arc::new(move |sha, w| {
+                    if sha == sha_a {
+                        *weak_a_cb.lock().unwrap() = Some(w);
+                    }
+                })),
+                ..TestHooks::default()
+            },
+        );
+
+        let exec_t1 = exec.clone();
+        let mod_a_t1 = mod_a.clone();
+        let t1 = std::thread::spawn(move || {
+            exec_t1.execute_scalar_i32(&policy_a_short, &mod_a_t1, "addk", 5)
+        });
+        compile_entered.wait();
+
+        // Caller 1 times out and returns while the compilation worker is still blocked!
+        let timeout_err = t1.join().unwrap().unwrap_err();
+        assert!(
+            matches!(
+                timeout_err,
+                WasmSandboxError::ExecutionTimeout { limit_ms: 40, .. }
+            ),
+            "expected ExecutionTimeout when caller cancels/times out waiting on compile, got {timeout_err:?}"
+        );
+        assert_eq!(
+            exec.stats().active_compilations,
+            1,
+            "Case 8: continuing compilation MUST retain its CompilationPermit after caller returns"
+        );
+        assert_eq!(exec.stats().active_executions, 0);
+
+        // Distinct compile attempt while `active_compilations == max_active_compilations (1)` MUST fail closed!
+        let sat_err = exec
+            .execute_scalar_i32(&policy_b, &mod_b, "addk", 5)
+            .unwrap_err();
+        assert_eq!(
+            sat_err,
+            WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "active_compilations".to_string(),
+                limit: 1,
+            }
+        );
+
+        // Release blocked compilation worker -> permit releases and orphaned Module A's Engine drops cleanly.
+        compile_release.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exec.stats().active_compilations > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for continuing compilation to release permit"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(exec.stats().cached_modules, 0);
+        // Because `CompilationPermit::finalize_and_release` drops any orphaned Module/Engine
+        // BEFORE decrementing `active_compilations`, the Engine MUST already be reclaimed the
+        // instant `active_compilations` reaches 0 (zero transient live-engine overage, zero sleep).
+        let w = weak_a
+            .lock()
+            .unwrap()
+            .take()
+            .expect("Case 8: on_engine_created must have recorded Module A's EngineWeak");
+        assert!(
+            w.upgrade().is_none(),
+            "Case 8: cancelled compilation with zero remaining readers must drop its Engine before releasing active_compilations"
+        );
+
+        // Now Module B compiles and executes cleanly once capacity freed!
+        assert_eq!(
+            exec.execute_scalar_i32(&policy_b, &mod_b, "addk", 5)
+                .unwrap()
+                .0,
+            17
+        );
+
+        // Part B: Active execution saturation (`max_active_executions == 1`) rejects cleanly.
+        let exec_cap1 = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_active_executions: 1,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let exec_entered = Arc::new(Barrier::new(2));
+        let exec_release = Arc::new(Barrier::new(2));
+        let ee = Arc::clone(&exec_entered);
+        let er = Arc::clone(&exec_release);
+        set_test_hooks(
+            &exec_cap1,
+            TestHooks {
+                on_before_export_call: Some(Arc::new(move |_| {
+                    ee.wait();
+                    er.wait();
+                })),
+                ..TestHooks::default()
+            },
+        );
+        let e_run = exec_cap1.clone();
+        let mod_b_run = mod_b.clone();
+        let pol_b_run = policy_b.clone();
+        let t_run =
+            std::thread::spawn(move || e_run.execute_scalar_i32(&pol_b_run, &mod_b_run, "addk", 1));
+        exec_entered.wait();
+        assert_eq!(
+            exec_cap1
+                .execute_scalar_i32(&policy_b, &mod_b, "addk", 2)
+                .unwrap_err(),
+            WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "active_executions".to_string(),
+                limit: 1,
+            }
+        );
+        exec_release.wait();
+        assert_eq!(t_run.join().unwrap().unwrap().0, 13);
+        assert_eq!(exec_cap1.stats().active_executions, 0);
+    }
+
+    #[test]
+    fn wave17a4_adversarial_metadata_budget_input_cap_zero_limits_and_simd_disabled() {
+        // 1. Metadata byte budget triggers LRU eviction even while `entries.len() < max_cached_modules`.
+        let m1 = build_const_add_wasm(1);
+        let m2 = build_const_add_wasm(2);
+        let p1 = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&m1),
+        );
+        let p2 = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&m2),
+        );
+
+        let probe = WasmiExtensionExecutorV1::new();
+        assert_eq!(probe.execute_scalar_i32(&p1, &m1, "addk", 0).unwrap().0, 1);
+        let single_entry_meta = probe.stats().cache_metadata_bytes;
+        assert!(single_entry_meta > 0);
+
+        // Cap metadata budget to hold exactly 1 entry even though `max_cached_modules == 8`.
+        let exec_meta = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: 8,
+            max_cache_metadata_bytes: single_entry_meta,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let weaks: Arc<Mutex<Vec<wasmi::EngineWeak>>> = Arc::new(Mutex::new(Vec::new()));
+        let weaks_cb = Arc::clone(&weaks);
+        set_test_hooks(
+            &exec_meta,
+            TestHooks {
+                on_engine_created: Some(Arc::new(move |_, w| {
+                    weaks_cb.lock().unwrap().push(w);
+                })),
+                ..TestHooks::default()
+            },
+        );
+        assert_eq!(
+            exec_meta
+                .execute_scalar_i32(&p1, &m1, "addk", 10)
+                .unwrap()
+                .0,
+            11
+        );
+        assert_eq!(exec_meta.stats().cached_modules, 1);
+        assert_eq!(
+            exec_meta
+                .execute_scalar_i32(&p2, &m2, "addk", 10)
+                .unwrap()
+                .0,
+            12
+        );
+        assert_eq!(exec_meta.stats().cached_modules, 1);
+        assert_eq!(exec_meta.stats().evictions, 1);
+        assert!(
+            weaks.lock().unwrap()[0].upgrade().is_none(),
+            "metadata-budget eviction must drop evicted module's Engine"
+        );
+        assert!(weaks.lock().unwrap()[1].upgrade().is_some());
+
+        // Single entry exceeding `max_cache_metadata_bytes` still runs cleanly and reclaims Engine!
+        let exec_tiny_meta = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: 8,
+            max_cache_metadata_bytes: single_entry_meta.saturating_sub(1),
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let tiny_weaks: Arc<Mutex<Vec<wasmi::EngineWeak>>> = Arc::new(Mutex::new(Vec::new()));
+        let tiny_cb = Arc::clone(&tiny_weaks);
+        set_test_hooks(
+            &exec_tiny_meta,
+            TestHooks {
+                on_engine_created: Some(Arc::new(move |_, w| {
+                    tiny_cb.lock().unwrap().push(w);
+                })),
+                ..TestHooks::default()
+            },
+        );
+        assert_eq!(
+            exec_tiny_meta
+                .execute_scalar_i32(&p1, &m1, "addk", 5)
+                .unwrap()
+                .0,
+            6
+        );
+        assert_eq!(exec_tiny_meta.stats().cached_modules, 0);
+        assert!(tiny_weaks.lock().unwrap()[0].upgrade().is_none());
+
+        // 2. `max_module_input_bytes` tighter than `policy.limits.max_module_bytes` rejects pre-permit.
+        let exec_small_in = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_module_input_bytes: m1.len().saturating_sub(1),
+            ..WasmiExecutorLimitsV1::default()
+        });
+        assert_eq!(
+            exec_small_in
+                .execute_scalar_i32(&p1, &m1, "addk", 0)
+                .unwrap_err(),
+            WasmSandboxError::ModuleTooLarge {
+                len: m1.len(),
+                max: m1.len().saturating_sub(1),
+            }
+        );
+        assert_eq!(exec_small_in.stats().total_compilations, 0);
+
+        // 3. Zero limits fail closed cleanly without compiling (`max_active_executions == 0`,
+        //    `max_active_compilations == 0`).
+        let exec_zero_exec = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_active_executions: 0,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        assert_eq!(
+            exec_zero_exec
+                .execute_scalar_i32(&p1, &m1, "addk", 0)
+                .unwrap_err(),
+            WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "active_executions".to_string(),
+                limit: 0,
+            }
+        );
+        assert_eq!(exec_zero_exec.stats().total_compilations, 0);
+
+        let exec_zero_comp = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_active_compilations: 0,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        assert_eq!(
+            exec_zero_comp
+                .execute_scalar_i32(&p1, &m1, "addk", 0)
+                .unwrap_err(),
+            WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "active_compilations".to_string(),
+                limit: 0,
+            }
+        );
+        assert_eq!(exec_zero_comp.stats().total_compilations, 0);
+
+        // `timeout_ms == 0` rejects pre-permit without incrementing `rejected_overloads` or compiling.
+        let mut p_zero_to = p1.clone();
+        p_zero_to.limits.timeout_ms = 0;
+        let overloads_before = exec_zero_comp.stats().rejected_overloads;
+        assert!(matches!(
+            exec_zero_comp.execute_scalar_i32(&p_zero_to, &m1, "addk", 0),
+            Err(WasmSandboxError::ExecutionTimeout { limit_ms: 0, .. })
+        ));
+        assert_eq!(exec_zero_comp.stats().total_compilations, 0);
+        assert_eq!(exec_zero_comp.stats().rejected_overloads, overloads_before);
+
+        // 4. Cache-hit revocation of `allowed_module_hashes` rejects in preflight without recompiling.
+        let exec_rev = WasmiExtensionExecutorV1::new();
+        assert_eq!(
+            exec_rev.execute_scalar_i32(&p1, &m1, "addk", 1).unwrap().0,
+            2
+        );
+        let revoked_policy = SandboxedExtensionPolicyV1::default();
+        assert!(matches!(
+            exec_rev.execute_scalar_i32(&revoked_policy, &m1, "addk", 1),
+            Err(WasmSandboxError::UntrustedModuleHash { .. })
+        ));
+        assert_eq!(exec_rev.stats().total_compilations, 1);
+        assert_eq!(exec_rev.stats().cache_hits, 0);
+
+        // 5. Wasm SIMD (`v128.const` / `0xfd 0x0c ...`) is rejected because `simd` is disabled.
+        let mut simd_body = vec![0xfd, 0x0c];
+        simd_body.extend_from_slice(&[0u8; 16]);
+        simd_body.extend_from_slice(&[0x1a, 0x20, 0x00]);
+        let simd_wasm = build_single_export_wasm(&[0x7f], &[0x7f], None, 0, "simd_op", &simd_body);
+        let simd_policy = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&simd_wasm),
+        );
+        assert_eq!(
+            exec_rev
+                .execute_scalar_i32(&simd_policy, &simd_wasm, "simd_op", 7)
+                .unwrap_err(),
+            WasmSandboxError::MalformedSectionOrLeb128
+        );
+    }
+
+    #[test]
+    fn wave17a4_adversarial_compilation_profile_stack_heights_start_fn_and_call_depth() {
+        let m_int = build_const_add_wasm(4);
+        let p_int = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&m_int),
+        );
+
+        // 1. Valid profile with `min_stack_height_bytes > wasmi default max (1_000_000)` and `min <= max`
+        //    MUST succeed without panicking inside `wasmi::Config`.
+        let big_stack_exec = WasmiExtensionExecutorV1::with_limits_and_profile(
+            WasmiExecutorLimitsV1::default(),
+            WasmiCompilationProfileV1 {
+                min_stack_height_bytes: 2 * 1024 * 1024,
+                max_stack_height_bytes: 4 * 1024 * 1024,
+                ..WasmiCompilationProfileV1::default()
+            },
+        );
+        assert_eq!(
+            big_stack_exec
+                .execute_scalar_i32(&p_int, &m_int, "addk", 10)
+                .expect("valid min <= max above 1 MiB must not panic wasmi::Config")
+                .0,
+            14
+        );
+
+        // 2. Invalid profile (`min_stack_height_bytes > max_stack_height_bytes`) MUST fail closed
+        //    pre-spawn without incrementing `total_compilations` or panicking a worker thread.
+        let bad_stack_exec = WasmiExtensionExecutorV1::with_limits_and_profile(
+            WasmiExecutorLimitsV1::default(),
+            WasmiCompilationProfileV1 {
+                min_stack_height_bytes: 1_024,
+                max_stack_height_bytes: 512,
+                ..WasmiCompilationProfileV1::default()
+            },
+        );
+        let bad_err = bad_stack_exec
+            .execute_scalar_i32(&p_int, &m_int, "addk", 10)
+            .unwrap_err();
+        assert!(
+            matches!(bad_err, WasmSandboxError::ExecutionTrap(ref msg) if msg.contains("min_stack_height_bytes")),
+            "expected descriptive pre-spawn profile validation error, got {bad_err:?}"
+        );
+        assert_eq!(bad_stack_exec.stats().total_compilations, 0);
+
+        // 3. `allow_start_fn = false` vs `true` on one shared cache: a `(start)` module succeeds
+        //    under `allow_start_fn = true` and MUST miss & fail under `allow_start_fn = false`.
+        let mut with_start = swarm_torch::wasm_sandbox::WASM_MAGIC_AND_VERSION_V1.to_vec();
+        push_section(&mut with_start, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0]);
+        push_section(&mut with_start, 3, &[2, 0, 1]);
+        let mut sec7 = vec![1];
+        push_name(&mut sec7, "id");
+        sec7.extend_from_slice(&[0x00, 0x00]);
+        push_section(&mut with_start, 7, &sec7);
+        push_section(&mut with_start, 8, &[1]);
+        push_section(
+            &mut with_start,
+            10,
+            &[2, 4, 0, 0x20, 0x00, 0x0b, 3, 0, 0x01, 0x0b],
+        );
+        let p_start = SandboxedExtensionPolicyV1::with_allowed_hash(
+            SandboxedExtensionPolicyV1::sha256_module(&with_start),
+        );
+
+        let exec_allow = WasmiExtensionExecutorV1::new();
+        let exec_forbid_start = exec_allow.with_compilation_profile(WasmiCompilationProfileV1 {
+            allow_start_fn: false,
+            ..WasmiCompilationProfileV1::default()
+        });
+        let exec_tight_depth = exec_allow.with_compilation_profile(WasmiCompilationProfileV1 {
+            max_call_depth: 16,
+            ..WasmiCompilationProfileV1::default()
+        });
+        assert_eq!(
+            exec_allow
+                .execute_scalar_i32(&p_start, &with_start, "id", 9)
+                .unwrap()
+                .0,
+            9
+        );
+        assert_eq!(exec_allow.stats().total_compilations, 1);
+        assert_eq!(
+            exec_forbid_start
+                .execute_scalar_i32(&p_start, &with_start, "id", 9)
+                .unwrap_err(),
+            WasmSandboxError::MalformedSectionOrLeb128
+        );
+        assert_eq!(exec_allow.stats().total_compilations, 2);
+        assert_eq!(exec_allow.stats().cached_modules, 1);
+
+        // 4. `max_call_depth` change partitions the cache into distinct entries.
+        assert_eq!(
+            exec_tight_depth
+                .execute_scalar_i32(&p_start, &with_start, "id", 9)
+                .unwrap()
+                .0,
+            9
+        );
+        assert_eq!(exec_allow.stats().total_compilations, 3);
+        assert_eq!(exec_allow.stats().cached_modules, 2);
+    }
+
+    #[test]
+    fn wave17a4_adversarial_independent_limits_no_hot_starvation_singleflight_timeouts_and_panic_recovery(
+    ) {
+        use std::sync::Barrier;
+
+        // 1. Independent limits & zero cold-compile head-of-line starvation:
+        //    `max_active_executions = 2`, `max_active_compilations = 1`, `max_pending_waiters = 4`.
+        //    Warm a hot module, then block 1 cold compile + 3 secondary waiters (`pending_waiters = 3 >
+        //    max_active_executions = 2`) and prove the cached hot module still executes cleanly!
+        let exec = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_cached_modules: 4,
+            max_active_executions: 2,
+            max_active_compilations: 1,
+            max_pending_waiters: 4,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let hot_mod = Arc::new(build_const_add_wasm(1));
+        let cold_mod = Arc::new(build_const_add_wasm(2));
+        let hot_sha = SandboxedExtensionPolicyV1::sha256_module(&hot_mod);
+        let cold_sha = SandboxedExtensionPolicyV1::sha256_module(&cold_mod);
+        let hot_policy = Arc::new(SandboxedExtensionPolicyV1::with_allowed_hash(hot_sha));
+        let cold_policy = Arc::new(SandboxedExtensionPolicyV1::with_allowed_hash(cold_sha));
+
+        assert_eq!(
+            exec.execute_scalar_i32(&hot_policy, &hot_mod, "addk", 5)
+                .unwrap()
+                .0,
+            6
+        );
+
+        let cold_entered = Arc::new(Barrier::new(2));
+        let cold_release = Arc::new(Barrier::new(2));
+        let ce = Arc::clone(&cold_entered);
+        let cr = Arc::clone(&cold_release);
+        set_test_hooks(
+            &exec,
+            TestHooks {
+                on_compile_start: Some(Arc::new(move |sha| {
+                    if sha == cold_sha {
+                        ce.wait();
+                        cr.wait();
+                    }
+                })),
+                ..TestHooks::default()
+            },
+        );
+
+        let mut cold_threads = Vec::new();
+        {
+            let e = exec.clone();
+            let p = Arc::clone(&cold_policy);
+            let m = Arc::clone(&cold_mod);
+            cold_threads.push(std::thread::spawn(move || {
+                e.execute_scalar_i32(&p, &m, "addk", 10)
+            }));
+        }
+        cold_entered.wait();
+
+        for i in 1..=3 {
+            let e = exec.clone();
+            let p = Arc::clone(&cold_policy);
+            let m = Arc::clone(&cold_mod);
+            cold_threads.push(std::thread::spawn(move || {
+                e.execute_scalar_i32(&p, &m, "addk", 10 + i)
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exec.stats().pending_waiters < 3 {
+            assert!(Instant::now() < deadline, "timed out waiting for 3 waiters");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Cold waiters MUST NOT hold ExecutionPermits (`active_executions == 0`), so hot cached
+        // module executes immediately with zero starvation!
+        assert_eq!(exec.stats().active_executions, 0);
+        assert_eq!(exec.stats().pending_waiters, 3);
+        assert_eq!(
+            exec.execute_scalar_i32(&hot_policy, &hot_mod, "addk", 20)
+                .expect("cached hot module must not be starved by cold compile waiters")
+                .0,
+            21
+        );
+
+        cold_release.wait();
+        let mut succeeded = 0usize;
+        for h in cold_threads {
+            match h.join().unwrap() {
+                Ok((v, _)) => {
+                    assert!((12..=15).contains(&v));
+                    succeeded += 1;
+                }
+                Err(WasmSandboxError::ExecutorCapacityExhausted { resource, limit }) => {
+                    assert_eq!(resource, "active_executions");
+                    assert_eq!(limit, 2);
+                }
+                Err(other) => panic!("unexpected error from cold compile caller: {other:?}"),
+            }
+        }
+        assert!(succeeded >= 1);
+        assert_eq!(exec.stats().total_compilations, 2);
+        assert_eq!(exec.stats().active_executions, 0);
+        assert_eq!(exec.stats().active_compilations, 0);
+        assert_eq!(exec.stats().pending_waiters, 0);
+
+        // 2. `max_pending_waiters == 0`: initiator succeeds while secondary waiter fails closed immediately.
+        let exec_no_wait = WasmiExtensionExecutorV1::with_limits(WasmiExecutorLimitsV1 {
+            max_pending_waiters: 0,
+            ..WasmiExecutorLimitsV1::default()
+        });
+        let nw_enter = Arc::new(Barrier::new(2));
+        let nw_rel = Arc::new(Barrier::new(2));
+        let nwe = Arc::clone(&nw_enter);
+        let nwr = Arc::clone(&nw_rel);
+        set_test_hooks(
+            &exec_no_wait,
+            TestHooks {
+                on_compile_start: Some(Arc::new(move |_| {
+                    nwe.wait();
+                    nwr.wait();
+                })),
+                ..TestHooks::default()
+            },
+        );
+        let t_init = {
+            let e = exec_no_wait.clone();
+            let p = Arc::clone(&cold_policy);
+            let m = Arc::clone(&cold_mod);
+            std::thread::spawn(move || e.execute_scalar_i32(&p, &m, "addk", 1))
+        };
+        nw_enter.wait();
+        assert_eq!(
+            exec_no_wait
+                .execute_scalar_i32(&cold_policy, &cold_mod, "addk", 2)
+                .unwrap_err(),
+            WasmSandboxError::ExecutorCapacityExhausted {
+                resource: "pending_waiters".to_string(),
+                limit: 0,
+            }
+        );
+        nw_rel.wait();
+        assert_eq!(t_init.join().unwrap().unwrap().0, 3);
+
+        // 3. Initiator times out while Waiter 2 stays waiting -> Waiter 2 succeeds & publishes cache!
+        let exec_partial = WasmiExtensionExecutorV1::new();
+        let pt_enter = Arc::new(Barrier::new(2));
+        let pt_rel = Arc::new(Barrier::new(2));
+        let pte = Arc::clone(&pt_enter);
+        let ptr = Arc::clone(&pt_rel);
+        set_test_hooks(
+            &exec_partial,
+            TestHooks {
+                on_compile_start: Some(Arc::new(move |_| {
+                    pte.wait();
+                    ptr.wait();
+                })),
+                ..TestHooks::default()
+            },
+        );
+        let mut short_pol = (*cold_policy).clone();
+        short_pol.limits.timeout_ms = 40;
+        let t_short = {
+            let e = exec_partial.clone();
+            let m = Arc::clone(&cold_mod);
+            std::thread::spawn(move || e.execute_scalar_i32(&short_pol, &m, "addk", 10))
+        };
+        pt_enter.wait();
+        let t_patient = {
+            let e = exec_partial.clone();
+            let p = Arc::clone(&cold_policy);
+            let m = Arc::clone(&cold_mod);
+            std::thread::spawn(move || e.execute_scalar_i32(&p, &m, "addk", 20))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exec_partial.stats().pending_waiters < 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            t_short.join().unwrap(),
+            Err(WasmSandboxError::ExecutionTimeout { limit_ms: 40, .. })
+        ));
+        pt_rel.wait();
+        assert_eq!(t_patient.join().unwrap().unwrap().0, 22);
+        assert_eq!(exec_partial.stats().cached_modules, 1);
+        assert_eq!(exec_partial.stats().total_compilations, 1);
+        assert_eq!(
+            exec_partial
+                .execute_scalar_i32(&cold_policy, &cold_mod, "addk", 30)
+                .unwrap()
+                .0,
+            32
+        );
+        assert_eq!(exec_partial.stats().total_compilations, 1);
+        assert_eq!(exec_partial.stats().cache_hits, 1);
+
+        // 4. Both initiator AND waiter time out before worker finishes -> orphaned Engine drops
+        //    immediately before `active_compilations` hits 0.
+        let exec_all_to = WasmiExtensionExecutorV1::new();
+        let at_enter = Arc::new(Barrier::new(2));
+        let at_rel = Arc::new(Barrier::new(2));
+        let ate = Arc::clone(&at_enter);
+        let atr = Arc::clone(&at_rel);
+        let orphan_weak: Arc<Mutex<Option<wasmi::EngineWeak>>> = Arc::new(Mutex::new(None));
+        let ow_cb = Arc::clone(&orphan_weak);
+        set_test_hooks(
+            &exec_all_to,
+            TestHooks {
+                on_compile_start: Some(Arc::new(move |_| {
+                    ate.wait();
+                    atr.wait();
+                })),
+                on_engine_created: Some(Arc::new(move |_, w| {
+                    *ow_cb.lock().unwrap() = Some(w);
+                })),
+                ..TestHooks::default()
+            },
+        );
+        let mut short1 = (*cold_policy).clone();
+        short1.limits.timeout_ms = 40;
+        let short2 = short1.clone();
+        let t_s1 = {
+            let e = exec_all_to.clone();
+            let m = Arc::clone(&cold_mod);
+            std::thread::spawn(move || e.execute_scalar_i32(&short1, &m, "addk", 1))
+        };
+        at_enter.wait();
+        let t_s2 = {
+            let e = exec_all_to.clone();
+            let m = Arc::clone(&cold_mod);
+            std::thread::spawn(move || e.execute_scalar_i32(&short2, &m, "addk", 2))
+        };
+        assert!(matches!(
+            t_s1.join().unwrap(),
+            Err(WasmSandboxError::ExecutionTimeout { .. })
+        ));
+        assert!(matches!(
+            t_s2.join().unwrap(),
+            Err(WasmSandboxError::ExecutionTimeout { .. })
+        ));
+        at_rel.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exec_all_to.stats().active_compilations > 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(exec_all_to.stats().cached_modules, 0);
+        let w = orphan_weak
+            .lock()
+            .unwrap()
+            .take()
+            .expect("worker must have created an Engine");
+        assert!(
+            w.upgrade().is_none(),
+            "orphaned Engine after all single-flight callers timed out must drop before active_compilations==0"
+        );
+
+        // 5. Compilation worker panic recovery: `CompilationPermit::drop` cleans up `in_flight` &
+        //    `active_compilations`, wakes waiters without deadlock, and subsequent compile succeeds!
+        let exec_panic = WasmiExtensionExecutorV1::new();
+        let panic_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let panic_enter = Arc::new(Barrier::new(2));
+        let panic_go = Arc::new(Barrier::new(2));
+        let po = Arc::clone(&panic_once);
+        let pe = Arc::clone(&panic_enter);
+        let pg = Arc::clone(&panic_go);
+        set_test_hooks(
+            &exec_panic,
+            TestHooks {
+                on_compile_start: Some(Arc::new(move |_| {
+                    if po.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        pe.wait();
+                        pg.wait();
+                        panic!("simulated worker panic");
+                    }
+                })),
+                ..TestHooks::default()
+            },
+        );
+        let t_p1 = {
+            let e = exec_panic.clone();
+            let p = Arc::clone(&cold_policy);
+            let m = Arc::clone(&cold_mod);
+            std::thread::spawn(move || e.execute_scalar_i32(&p, &m, "addk", 1))
+        };
+        panic_enter.wait();
+        let t_p2 = {
+            let e = exec_panic.clone();
+            let p = Arc::clone(&cold_policy);
+            let m = Arc::clone(&cold_mod);
+            std::thread::spawn(move || e.execute_scalar_i32(&p, &m, "addk", 2))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exec_panic.stats().pending_waiters < 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic_go.wait();
+        assert!(matches!(
+            t_p1.join().unwrap(),
+            Err(WasmSandboxError::ExecutionTrap(ref msg)) if msg.contains("terminated unexpectedly")
+        ));
+        assert!(matches!(
+            t_p2.join().unwrap(),
+            Err(WasmSandboxError::ExecutionTrap(ref msg)) if msg.contains("terminated unexpectedly")
+        ));
+        assert_eq!(exec_panic.stats().active_compilations, 0);
+        assert_eq!(exec_panic.stats().pending_waiters, 0);
+        assert_eq!(exec_panic.stats().cached_modules, 0);
+        assert_eq!(
+            exec_panic
+                .execute_scalar_i32(&cold_policy, &cold_mod, "addk", 5)
+                .expect("executor must recover cleanly after worker panic")
+                .0,
+            7
         );
     }
 }

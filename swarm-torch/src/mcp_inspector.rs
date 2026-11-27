@@ -16,7 +16,7 @@ use swarm_torch_core::run_graph::{
     node_def_hash_v1, node_id_from_key, op_hash_v0, validate_graph_v1, ExecutionTrust, NodeV1,
 };
 
-use crate::artifacts::dp_ledger::{DpLedgerEntryV1, DP_LEDGER_REL_PATH};
+use crate::artifacts::dp_ledger::DP_LEDGER_REL_PATH;
 use crate::artifacts::{hex_lower, RunArtifactBundle, TrustPolicy, VerifiedBundleV1};
 use crate::report::{is_node_unsafe, load_report_from_verified, LoadWarning, Report};
 use crate::scheduler::topological_sort_nodes;
@@ -760,31 +760,39 @@ fn tool_trace_aggregation_budget(
     verified: &VerifiedBundleV1,
     report: &Report,
 ) -> Result<Value, (i64, String)> {
-    // Only trust ledger bytes verified inside the Ed25519-signed manifest (`AR-14-04`)!
-    let ledger_entries: Vec<DpLedgerEntryV1> = match verified.get_bytes(DP_LEDGER_REL_PATH) {
-        Some(raw) => crate::artifacts::parse_and_validate_dp_ledger_slice(raw).map_err(|e| {
+    // Only trust ledger bytes verified inside the Ed25519-signed manifest (`AR-14-04`, `Wave 17B-2`)!
+    let validated_ledger = match verified.get_bytes(DP_LEDGER_REL_PATH) {
+        Some(raw) => crate::artifacts::parse_and_validate_dp_ledger_v2_slice(raw).map_err(|e| {
             (
                 JSONRPC_BUNDLE_VERIFICATION_FAILED,
-                format!("verified dp ledger failed bounded/structural validation: {e}"),
+                format!("verified dp ledger failed exact/bounded validation: {e}"),
             )
         })?,
-        None => Vec::new(),
+        None => crate::artifacts::ValidatedDpLedgerV2::empty(),
     };
+    let ledger_entries = &validated_ledger.entries_v1_view;
 
     let latest_ledger = ledger_entries.last();
+    let has_entries = latest_ledger.is_some();
     let guarantees_dp = latest_ledger
-        .map(|e| e.guarantees_differential_privacy)
+        .map(|e| {
+            e.guarantees_differential_privacy
+                && e.accounting_classification
+                    == crate::artifacts::dp_ledger::VERIFIED_DP_CLASSIFICATION_V1
+        })
         .unwrap_or(false);
     let accounting_cls = latest_ledger
         .map(|e| e.accounting_classification.as_str())
         .unwrap_or(crate::artifacts::dp_ledger::EXPERIMENTAL_DP_CLASSIFICATION_V1);
-    let privacy_notice = if guarantees_dp
-        && accounting_cls == crate::artifacts::dp_ledger::VERIFIED_DP_CLASSIFICATION_V1
-    {
-        "Certified DpFedAvgV1 mechanism protected: exact integer-lattice L2 clipping (B=65536), exact i128 summation, Canonne-Kamath-Steinke (2020) Discrete Gaussian noise, and Poisson(q) cohort subsampling under the trusted central coordinator model (protecting against external bundle observers)."
-    } else {
-        "Experimental hypothetical RDP budget accounting only: SwarmRoundCoordinator does not execute Poisson client subsampling or calibrated Gaussian noise injection."
-    };
+    let privacy_notice = crate::artifacts::dp_mechanism_notice_v1(guarantees_dp);
+    let latest_eps_outward = report
+        .dp_assurance
+        .as_ref()
+        .map(|a| a.evidence.cumulative_epsilon_upper_display.clone());
+    let target_delta_outward = report
+        .dp_assurance
+        .as_ref()
+        .map(|a| a.evidence.target_delta_display.clone());
     let dp_metrics: Vec<Value> = report
         .metrics
         .iter()
@@ -807,16 +815,24 @@ fn tool_trace_aggregation_budget(
 
     Ok(json!({
         "strict_signature_verified": verified.is_strict_verified(),
+        "freshness_status": "external_anchor_not_checked_offline",
         "guarantees_differential_privacy": guarantees_dp,
         "accounting_classification": accounting_cls,
         "privacy_notice": privacy_notice,
+        "dp_replay_mode": if has_entries { Some(validated_ledger.replay_mode) } else { None },
+        "numerical_contract_version": if has_entries { validated_ledger.numerical_contract_version.as_deref() } else { None },
+        "profile_digest_sha256": validated_ledger.profile_identity.as_ref().map(|p| &p.profile_digest_sha256),
+        "budget_exhausted_at_migration": validated_ledger.budget_exhausted_at_migration,
+        "abandoned_attempt_count": validated_ledger.abandoned_attempt_count,
         "dp_ledger_present_in_signed_manifest": verified.get_bytes(DP_LEDGER_REL_PATH).is_some(),
         "dp_ledger_entry_count": ledger_entries.len(),
         "committed_rounds": latest_ledger.map(|e| e.committed_rounds).unwrap_or(0),
-        "latest_converted_epsilon": latest_ledger.map(|e| e.converted_epsilon),
-        "latest_optimal_alpha": latest_ledger.map(|e| e.optimal_alpha),
+        "latest_converted_epsilon": validated_ledger.conservative_converted_epsilon,
+        "latest_converted_epsilon_outward_display": latest_eps_outward,
+        "latest_optimal_alpha": validated_ledger.conservative_optimal_alpha,
         "target_delta": latest_ledger.map(|e| e.target_delta),
-        "cumulative_rdp_orders": latest_ledger.map(|e| &e.cumulative_rdp_orders),
+        "target_delta_outward_display": target_delta_outward,
+        "cumulative_rdp_orders": validated_ledger.conservative_cumulative_rdp_orders.map(|a| a.to_vec()),
         "dp_ledger_entries": ledger_entries,
         "aggregation_metrics": dp_metrics,
     }))
@@ -1519,10 +1535,10 @@ mod tests {
 
         // Signing a spoofed ledger (guarantees_differential_privacy=true with experimental classification)
         // into the manifest fails closed with JSONRPC_BUNDLE_VERIFICATION_FAILED (-32001).
-        let mut spoofed_entry: DpLedgerEntryV1 =
+        let mut spoofed_entry: crate::artifacts::DpLedgerEntryV2 =
             serde_json::from_slice(cert_ledger_bytes.split(|&b| b == b'\n').next().unwrap())
                 .unwrap();
-        spoofed_entry.accounting_classification =
+        spoofed_entry.profile_identity.accounting_classification =
             "experimental_hypothetical_budget_only".to_string();
         let spoofed_line = serde_json::to_string(&spoofed_entry).unwrap() + "\n";
         fs::write(

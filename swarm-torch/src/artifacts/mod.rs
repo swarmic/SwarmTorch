@@ -35,14 +35,18 @@ pub use cas::{
     ROUND_RESUME_STATE_REL_PATH, ROUND_RESUME_STATE_SCHEMA_V1,
 };
 #[allow(deprecated)]
-pub use dp_ledger::reconstruct_dp_accountant_from_ledger;
+pub use dp_ledger::{append_dp_release_record_durable, reconstruct_dp_accountant_from_ledger};
 pub use dp_ledger::{
-    append_dp_release_record_durable, derive_dp_receipt_id, parse_and_validate_dp_ledger_slice,
-    pre_release_debit_dp_accountant, pre_release_debit_verified_dp_accountant,
-    read_dp_ledger_entries, reconstruct_dp_accountant_from_committed_head,
-    reconstruct_dp_accountant_from_verified_bundle, CryptoErrorOrIo, DpLedgerEntryV1,
-    DP_LEDGER_REL_PATH, DP_LEDGER_SCHEMA_V1, EXPERIMENTAL_DP_CLASSIFICATION_V1,
-    VERIFIED_DP_CLASSIFICATION_V1,
+    append_dp_release_record_v2_durable, derive_dp_receipt_id, dp_mechanism_notice_v1,
+    migrate_legacy_v1_dp_ledger_to_v2, parse_and_validate_dp_ledger_slice,
+    parse_and_validate_dp_ledger_v2_slice, pre_release_debit_dp_accountant,
+    pre_release_debit_verified_dp_accountant, read_dp_ledger_entries, read_dp_ledger_entries_v2,
+    read_validated_dp_ledger_v2, reconstruct_dp_accountant_from_committed_head,
+    reconstruct_dp_accountant_from_verified_bundle, CanonicalDpProfileIdentityV2, CryptoErrorOrIo,
+    DpLedgerEntryV1, DpLedgerEntryV2, DpLedgerReplayModeV1, LegacyDpMigrationProvenanceV1,
+    ValidatedDpLedgerV2, DP_COMPOSITION_VERSION_V2, DP_CONVERSION_VERSION_V2, DP_LEDGER_REL_PATH,
+    DP_LEDGER_SCHEMA_V1, DP_LEDGER_SCHEMA_V2, DP_MECHANISM_BOUND_VERSION_V1,
+    DP_ORDER_GRID_VERSION_V1, EXPERIMENTAL_DP_CLASSIFICATION_V1, VERIFIED_DP_CLASSIFICATION_V1,
 };
 pub(crate) use io::atomic_write as write_bytes_atomic_no_symlink;
 pub use io::{

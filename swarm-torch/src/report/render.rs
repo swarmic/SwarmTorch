@@ -2,14 +2,14 @@ use std::cmp::Ordering;
 
 use swarm_torch_core::run_graph::{GraphV1, NodeId};
 
-use super::load::{load_report, load_report_with_policy};
+use super::load::{load_report, load_report_with_policy, LoadWarning};
 use super::model::{
     build_registry_trust_index, format_transform_names, format_unsafe_reasons,
-    is_node_unsafe_with_index, Report,
+    is_node_unsafe_with_index, materialization_status_label, Report,
 };
 use crate::artifacts::{
-    hex_lower, reject_path_or_parent_symlink, write_bytes_atomic_no_symlink, TrustPolicy,
-    VerificationStatus,
+    hex_lower, reject_path_or_parent_symlink, write_bytes_atomic_no_symlink, DpLedgerReplayModeV1,
+    TrustPolicy, VerificationStatus, VERIFIED_DP_CLASSIFICATION_V1,
 };
 
 pub fn generate_report_html(
@@ -207,12 +207,16 @@ pub(crate) fn render_timeline(report: &Report) -> String {
         let derived_unsafe = node_unsafe_by_id.get(&m.node_id).copied().unwrap_or(true);
         let unsafe_reasons = format_unsafe_reasons(&m.unsafe_reasons);
         let transforms = format_transform_names(&m.applied_transforms);
+        let status_label = materialization_status_label(m.status);
+        let error_code_label = m.error_code.as_deref().unwrap_or("none");
         rows.push(TimelineRow {
             ts: m.ts_unix_nanos,
             kind: "materialization",
             name: m.asset_key.clone(),
             detail: format!(
-                "rows={} bytes={} cache_hit={} unsafe={} unsafe_reasons={} transforms={} node_id={} node_def_hash={}",
+                "status={} error_code={} rows={} bytes={} cache_hit={} unsafe={} unsafe_reasons={} transforms={} node_id={} node_def_hash={}",
+                status_label,
+                error_code_label,
                 m.rows
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "?".to_string()),
@@ -306,11 +310,109 @@ pub(crate) fn render_html(report: &Report) -> String {
         }
     }
 
-    if let Some(ref dp_cls) = report.dp_accounting_classification {
+    if let Some(ref dp) = report.dp_assurance {
+        let is_strict = matches!(
+            dp.artifact_verification_and_freshness
+                .artifact_verification_status,
+            VerificationStatus::VerifiedStrict { .. }
+        );
+        let replay_mode_label = match dp.evidence.replay_mode {
+            DpLedgerReplayModeV1::ExactCanonicalV2 => "exact_canonical_v2",
+            DpLedgerReplayModeV1::ExactCanonicalV2FromLegacyMigration => {
+                "exact_canonical_v2_from_legacy_migration"
+            }
+            DpLedgerReplayModeV1::LegacyV1ReadOnlyCompat => "legacy_v1_read_only_compat",
+        };
+        let box_cls = if dp.guarantees_differential_privacy
+            && is_strict
+            && !dp.evidence.budget_exhausted_at_migration
+            && dp.evidence.replay_mode != DpLedgerReplayModeV1::LegacyV1ReadOnlyCompat
+        {
+            "ok"
+        } else {
+            "warn"
+        };
+        html.push_str(&format!("<div class=\"{box_cls}\">"));
         html.push_str(&format!(
-            "<p><strong>DP accounting classification:</strong> <code>{}</code> (guarantees_differential_privacy=<code>false</code>)</p>",
-            escape_html(dp_cls)
+            "<p><strong>DP accounting classification:</strong> <code>{}</code> (guarantees_differential_privacy=<code>{}</code>)</p>",
+            escape_html(&dp.accounting_classification),
+            dp.guarantees_differential_privacy
         ));
+        html.push_str(&format!(
+            "<p><strong>Mechanism scope:</strong> {}</p>",
+            escape_html(&dp.mechanism_notice)
+        ));
+        html.push_str(&format!(
+            "<p><strong>Supporting accounting evidence:</strong> replay_mode=<code>{}</code>, ledger_schema=<code>{}</code>, numerical_contract=<code>{}</code>, committed_rounds=<code>{}</code>, abandoned_attempts=<code>{}</code>, budget_exhausted_at_migration=<code>{}</code>, epsilon_upper=<code>{}</code>, target_delta=<code>{}</code>, optimal_alpha=<code>{}</code>, unit=<code>{:?}</code>, adjacency=<code>{:?}</code>, conversion=<code>{:?}</code></p>",
+            escape_html(replay_mode_label),
+            escape_html(&dp.evidence.ledger_schema_version),
+            escape_html(
+                dp.evidence
+                    .numerical_contract_version
+                    .as_deref()
+                    .unwrap_or("legacy_unversioned")
+            ),
+            dp.evidence.committed_rounds,
+            dp.evidence.abandoned_attempt_count,
+            dp.evidence.budget_exhausted_at_migration,
+            escape_html(&dp.evidence.cumulative_epsilon_upper_display),
+            escape_html(&dp.evidence.target_delta_display),
+            dp.evidence.optimal_alpha,
+            dp.evidence.unit,
+            dp.evidence.adjacency,
+            dp.evidence.conversion_formula,
+        ));
+        if let Some(ref digest) = dp.evidence.profile_digest_sha256 {
+            html.push_str(&format!(
+                "<p><strong>Canonical profile digest:</strong> <code>{}</code></p>",
+                escape_html(digest)
+            ));
+        }
+        html.push_str(&format!(
+            "<p><strong>Private authority boundary:</strong> {}</p>",
+            escape_html(&dp.evidence.private_authority_note)
+        ));
+        html.push_str(&format!(
+            "<p><strong>Artifact verification &amp; freshness:</strong> signature_verified=<code>{}</code>, freshness_status=<code>{}</code></p>",
+            is_strict,
+            escape_html(&dp.artifact_verification_and_freshness.freshness_status)
+        ));
+        if dp.guarantees_differential_privacy && !is_strict {
+            html.push_str("<p><strong>Warning:</strong> ledger claims certified mechanism protection, but bundle signature was NOT verified (<code>UnverifiedLegacyPermissive</code>).</p>");
+        }
+        if dp.evidence.replay_mode == DpLedgerReplayModeV1::LegacyV1ReadOnlyCompat {
+            html.push_str("<p><strong>Legacy V1 advisory:</strong> unmigrated legacy v1 ledger inspected read-only using conservative componentwise-max outward replay; migrate to <code>swarmtorch.dp_ledger.v2</code> before further certified training.</p>");
+        }
+        html.push_str("</div>");
+    } else if let Some(ref dp_cls) = report.dp_accounting_classification {
+        let guarantees_dp = dp_cls == VERIFIED_DP_CLASSIFICATION_V1;
+        html.push_str(&format!(
+            "<p><strong>DP accounting classification:</strong> <code>{}</code> (guarantees_differential_privacy=<code>{}</code>)</p>",
+            escape_html(dp_cls),
+            guarantees_dp
+        ));
+    }
+
+    if !report.load_warnings.is_empty() {
+        html.push_str("<div class=\"warn\"><strong>Load warnings:</strong><ul>");
+        for w in &report.load_warnings {
+            match w {
+                LoadWarning::SourceDescriptorBoundsExceeded { asset_key, message } => {
+                    html.push_str(&format!(
+                        "<li>source_descriptor_bounds_exceeded: asset=<code>{}</code> detail=<code>{}</code></li>",
+                        escape_html(asset_key),
+                        escape_html(message)
+                    ));
+                }
+                LoadWarning::SnapshotPairMismatch { message } => {
+                    html.push_str(&format!(
+                        "<li>snapshot_pair_mismatch: <code>{}</code></li>",
+                        escape_html(message)
+                    ));
+                }
+            }
+        }
+        html.push_str("</ul></div>");
     }
 
     if unsafe_nodes.is_empty() && unsafe_datasets.is_empty() && unsafe_materializations.is_empty() {

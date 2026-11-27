@@ -4402,7 +4402,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         explicit_tau: Option<f32>,
         subsampling_q_override: Option<f64>,
         verified_proof: Option<&swarm_torch_core::dp::VerifiedDpMechanismRoundV1>,
-    ) -> Result<Option<crate::artifacts::DpLedgerEntryV1>, RoundError> {
+    ) -> Result<Option<crate::artifacts::DpLedgerEntryV2>, RoundError> {
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
         let Some(acc) = self.dp_accountant.as_mut() else {
             if path_is_present_no_symlink(&run_dir.join(crate::artifacts::DP_LEDGER_REL_PATH))? {
@@ -6838,7 +6838,8 @@ mod tests {
 
         // Idempotent retry of identical receipt_id does NOT double-debit!
         let replayed =
-            crate::artifacts::append_dp_release_record_durable(&run_dir, &crashed_entry).unwrap();
+            crate::artifacts::append_dp_release_record_v2_durable(&run_dir, &crashed_entry)
+                .unwrap();
         assert!(!replayed);
         assert_eq!(
             crate::artifacts::read_dp_ledger_entries(&run_dir)

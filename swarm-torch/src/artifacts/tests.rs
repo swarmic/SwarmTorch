@@ -4463,7 +4463,7 @@ fn register_source_and_cas_bindings_reject_oversized_content_type_and_custom_aut
 fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_segregation_and_crash_tail(
 ) {
     use super::dp_ledger::{
-        append_dp_release_record_durable, parse_and_validate_dp_ledger_slice,
+        append_dp_release_record_v2_durable, parse_and_validate_dp_ledger_slice,
         pre_release_debit_dp_accountant, pre_release_debit_verified_dp_accountant,
         read_dp_ledger_entries, reconstruct_dp_accountant_from_committed_head,
         reconstruct_dp_accountant_from_verified_bundle, CryptoErrorOrIo, DP_LEDGER_REL_PATH,
@@ -4474,6 +4474,9 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
         DpAdjacencyV1, DpConversionFormulaV1, DpFedAvgMechanismV1, DpFedAvgRoundInputV1,
         DpMechanismProfileV1, DpNoiseEntropyV1, DpUnitV1, PrivacyAccountingClassificationV1,
         RdpAccountantV1, SampledDpCohortV1,
+    };
+    use swarm_torch_core::dp_enclosure::{
+        encode_f32_canonical_le_hex, encode_f64_canonical_le_hex,
     };
     use swarm_torch_core::traits::PeerId;
 
@@ -4796,9 +4799,9 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     )
     .unwrap();
     assert!(newly_appended);
-    assert!(entry1.guarantees_differential_privacy);
+    assert!(entry1.profile_identity.guarantees_differential_privacy);
     assert_eq!(
-        entry1.accounting_classification,
+        entry1.profile_identity.accounting_classification,
         VERIFIED_DP_CLASSIFICATION_V1
     );
     assert_eq!(entry1.committed_rounds, 1);
@@ -4819,15 +4822,18 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     assert!(recovered_r1_from_r0.guarantees_differential_privacy());
     assert_eq!(recovered_r1_from_r0.committed_rounds(), 1);
 
-    // Idempotent retry on duplicate `receipt_id` returns `Ok(false)` when all fields agree,
-    // and fails closed on any conflicting payload field.
-    assert!(!append_dp_release_record_durable(&run_dir, &entry1).unwrap());
+    // Idempotent retry on duplicate `receipt_id`/`attempt_id` returns `Ok(false)` when all fields agree,
+    // and fails closed on any conflicting payload field (Amendment C Case 8).
+    assert!(!append_dp_release_record_v2_durable(&run_dir, &entry1).unwrap());
     let mut conflicting_q = entry1.clone();
-    conflicting_q.subsampling_rate_q = 0.75;
-    assert!(append_dp_release_record_durable(&run_dir, &conflicting_q).is_err());
+    conflicting_q.subsampling_rate_q_hex = encode_f64_canonical_le_hex(0.75).unwrap();
+    assert!(append_dp_release_record_v2_durable(&run_dir, &conflicting_q).is_err());
     let mut conflicting_parent = entry1.clone();
     conflicting_parent.parent_digest_hex = other_parent_hex.clone();
-    assert!(append_dp_release_record_durable(&run_dir, &conflicting_parent).is_err());
+    assert!(append_dp_release_record_v2_durable(&run_dir, &conflicting_parent).is_err());
+    let mut conflicting_attempt = entry1.clone();
+    conflicting_attempt.receipt_id = hex_lower(&[0xEE; 32]);
+    assert!(append_dp_release_record_v2_durable(&run_dir, &conflicting_attempt).is_err());
 
     // Seal signed manifest covering round 1, then verify strict bundle reconstruction & classification segregation.
     let manifest_r1 = bundle.finalize_signed_manifest(&signer).unwrap();
@@ -4892,21 +4898,26 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     // 6. Direct append of a mixed-classification experimental entry onto a certified ledger MUST fail closed!
     let mut mixed_exp = entry2.clone();
     mixed_exp.receipt_id = hex_lower(&[0xAB; 32]);
+    mixed_exp.attempt_id = hex_lower(&[0xAB; 32]);
     mixed_exp.committed_rounds = 3;
-    mixed_exp.guarantees_differential_privacy = false;
-    mixed_exp.accounting_classification = EXPERIMENTAL_DP_CLASSIFICATION_V1.to_string();
-    assert!(append_dp_release_record_durable(&run_dir, &mixed_exp).is_err());
+    mixed_exp.profile_identity.guarantees_differential_privacy = false;
+    mixed_exp.profile_identity.accounting_classification =
+        EXPERIMENTAL_DP_CLASSIFICATION_V1.to_string();
+    assert!(append_dp_release_record_v2_durable(&run_dir, &mixed_exp).is_err());
 
     // 7. Parse validation rejects tampered epsilon/alpha, mismatched bool/string pairs, ExampleLevel verified,
     //    out-of-range sigma_z noise_multiplier, non-monotonic committed_rounds, decreasing RDP orders,
     //    mutated clipping_radius_tau, and mixed-classification NDJSON slices.
     let mut bad_bool_str = entry1.clone();
-    bad_bool_str.accounting_classification = EXPERIMENTAL_DP_CLASSIFICATION_V1.to_string();
+    bad_bool_str.profile_identity.accounting_classification =
+        EXPERIMENTAL_DP_CLASSIFICATION_V1.to_string();
     let bad_bytes = format!("{}\n", serde_json::to_string(&bad_bool_str).unwrap());
     assert!(parse_and_validate_dp_ledger_slice(bad_bytes.as_bytes()).is_err());
 
     let mut bad_false_verified_str = entry1.clone();
-    bad_false_verified_str.guarantees_differential_privacy = false;
+    bad_false_verified_str
+        .profile_identity
+        .guarantees_differential_privacy = false;
     let bad_false_verified_bytes = format!(
         "{}\n",
         serde_json::to_string(&bad_false_verified_str).unwrap()
@@ -4914,27 +4925,29 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     assert!(parse_and_validate_dp_ledger_slice(bad_false_verified_bytes.as_bytes()).is_err());
 
     let mut bad_example_unit = entry1.clone();
-    bad_example_unit.unit = DpUnitV1::ExampleLevel;
+    bad_example_unit.profile_identity.unit = DpUnitV1::ExampleLevel;
     let bad_unit_bytes = format!("{}\n", serde_json::to_string(&bad_example_unit).unwrap());
     assert!(parse_and_validate_dp_ledger_slice(bad_unit_bytes.as_bytes()).is_err());
 
     let mut bad_huge_sigma = entry1.clone();
-    bad_huge_sigma.noise_multiplier = 300.0;
+    bad_huge_sigma.profile_identity.noise_multiplier_hex =
+        encode_f32_canonical_le_hex(300.0).unwrap();
     let bad_sigma_bytes = format!("{}\n", serde_json::to_string(&bad_huge_sigma).unwrap());
     assert!(parse_and_validate_dp_ledger_slice(bad_sigma_bytes.as_bytes()).is_err());
 
     let mut bad_eps = entry1.clone();
-    bad_eps.converted_epsilon = 0.0001;
+    bad_eps.converted_epsilon_hex = encode_f64_canonical_le_hex(0.0001).unwrap();
     let bad_eps_bytes = format!("{}\n", serde_json::to_string(&bad_eps).unwrap());
     assert!(parse_and_validate_dp_ledger_slice(bad_eps_bytes.as_bytes()).is_err());
 
     let mut bad_alpha = entry1.clone();
-    bad_alpha.optimal_alpha += 1.0;
+    bad_alpha.optimal_alpha_hex =
+        encode_f64_canonical_le_hex(entry1.optimal_alpha_f64().unwrap() + 1.0).unwrap();
     let bad_alpha_bytes = format!("{}\n", serde_json::to_string(&bad_alpha).unwrap());
     assert!(parse_and_validate_dp_ledger_slice(bad_alpha_bytes.as_bytes()).is_err());
 
     let mut bad_tau_drift = entry2.clone();
-    bad_tau_drift.clipping_radius_tau = 2.0;
+    bad_tau_drift.step_clipping_radius_tau_hex = encode_f32_canonical_le_hex(2.0).unwrap();
     let drift_bytes = format!(
         "{}\n{}\n",
         serde_json::to_string(&entry1).unwrap(),
@@ -4956,6 +4969,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
 
     let mut bad_decreasing_orders = entry1.clone();
     bad_decreasing_orders.receipt_id = hex_lower(&[0xCD; 32]);
+    bad_decreasing_orders.attempt_id = hex_lower(&[0xCD; 32]);
     bad_decreasing_orders.committed_rounds = 3;
     let decreasing_bytes = format!(
         "{}\n{}\n{}\n",

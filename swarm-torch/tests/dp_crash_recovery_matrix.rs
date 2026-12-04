@@ -6107,3 +6107,225 @@ fn t_17b3b_round2_commit_prepared_mid_round_bind_and_round_zero_begin_attempt() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+/// Golden pre-migration artifact & DP authority recovery compatibility test (`ADR-0026`):
+/// Verifies under `ed25519-dalek 3.0.0` + `curve25519-dalek 5.1.0` that:
+/// 1. A `ManifestSignatureV1` captured from commit `29f4b7ef` (`ed25519-dalek 2.1.1`) passes
+///    strict verification and rejects 1-bit tampering; and
+/// 2. Persisted signed DP authority artifacts captured from `29f4b7ef` (`journal.ndjson`,
+///    independent `*.anchor.json`, and `STDPENC2` encrypted sampling blob) recover cleanly
+///    preserving the pre-existing `attempt_id` and charged spend floor, and fail closed if
+///    a single byte of a persisted Ed25519 signature is tampered.
+#[test]
+fn dalek3_verifies_29f4b7ef_manifest_signature_and_persisted_dp_authority_recovery() {
+    use swarm_torch::artifacts::{
+        compute_manifest_entries_hash_v1, verify_manifest_signature_v1, ManifestSignatureV1,
+    };
+
+    // 1. Pre-migration ManifestSignatureV1 captured at 29f4b7ef (ed25519-dalek 2.1.1)
+    let kp = KeyPair::from_seed([0xA5u8; 32]).unwrap();
+    let run_id = RunId::from_bytes([0x22u8; 16]);
+    let manifest_pk_hex = "29e5833a915a6429a4e3a7948475c338ef436eb82be89c92f059704403db9d55";
+    let golden_manifest_sig_hex = "273fdfa3e04ffd4634fac565d3e45b7e2993f38ea7b05afe6b05134d1d881e4e25b093b1aad559126371f613716eac30b578e416de8f85ee0855e874ef976d0f";
+    let expected_entries_hash_hex =
+        "36200c73cc95b6168d57507df7f10913cb51c57ba35410f9032a080e028a0614";
+    let payload_sha: String = sha256_bytes(b"{\"run\":\"golden\"}")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut manifest = ManifestV1 {
+        schema_version: 1,
+        run_id,
+        hash_algo: "sha256".to_string(),
+        entries: vec![ManifestEntryV1 {
+            path: "run.json".to_string(),
+            sha256: payload_sha,
+            bytes: 16,
+            required: true,
+        }],
+        signature: Some(ManifestSignatureV1 {
+            signer_public_key: manifest_pk_hex.to_string(),
+            signed_unix_nanos: 1_700_000_123_000_000_000,
+            entries_hash: expected_entries_hash_hex.to_string(),
+            signature: golden_manifest_sig_hex.to_string(),
+        }),
+    };
+    let entries_hash = compute_manifest_entries_hash_v1(&manifest.entries).unwrap();
+    let actual_entries_hash_hex: String = entries_hash.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(actual_entries_hash_hex, expected_entries_hash_hex);
+    let (verified_pk, verified_ts) = verify_manifest_signature_v1(&manifest, &entries_hash)
+        .expect("ed25519-dalek 3.0.0 must verify 29f4b7ef ManifestSignatureV1");
+    assert_eq!(&verified_pk, kp.public_key());
+    assert_eq!(verified_ts, 1_700_000_123_000_000_000);
+
+    // 1-bit tamper on signature fails strict verification
+    let mut tampered = golden_manifest_sig_hex.to_string();
+    tampered.replace_range(0..2, "26");
+    manifest.signature.as_mut().unwrap().signature = tampered;
+    assert!(
+        verify_manifest_signature_v1(&manifest, &entries_hash).is_err(),
+        "tampered 29f4b7ef manifest signature must fail closed"
+    );
+
+    // 2. Persisted 29f4b7ef DP authority journal + spend anchor + STDPENC2 blob recovery
+    const GOLDEN_JOURNAL: &[u8] = include_bytes!("fixtures/pre_dalek3_29f4b7ef/journal.ndjson");
+    const GOLDEN_ANCHOR: &[u8] = include_bytes!(
+        "fixtures/pre_dalek3_29f4b7ef/domain_b5ededed2f4e3cfc3df3a7684aeddcf316c6bf05a6f725631e2d26371f815bca.anchor.json"
+    );
+    const GOLDEN_BLOB: &[u8] = include_bytes!(
+        "fixtures/pre_dalek3_29f4b7ef/0133e570a6ece6f51355d9bd3d5f3af1f20a96d72a4cef6d45068d7f029a46c6.enc"
+    );
+    assert!(GOLDEN_BLOB.starts_with(PRIVATE_BLOB_MAGIC_V2));
+
+    let base = unique_test_dir("dalek3_pre_migration_29f4b7ef");
+    let bdir = base.join("bundle");
+    let adir = base.join("auth");
+    let andir = base.join("anchor");
+    let bundle = RunArtifactBundle::create(&bdir, run_id).unwrap();
+    let run_dir = bundle.run_dir().to_path_buf();
+    drop(bundle);
+
+    fs::create_dir_all(adir.join("blobs")).unwrap();
+    fs::create_dir_all(&andir).unwrap();
+    fs::write(adir.join("journal.ndjson"), GOLDEN_JOURNAL).unwrap();
+    fs::write(
+        andir.join(
+            "domain_b5ededed2f4e3cfc3df3a7684aeddcf316c6bf05a6f725631e2d26371f815bca.anchor.json",
+        ),
+        GOLDEN_ANCHOR,
+    )
+    .unwrap();
+    fs::write(
+        adir.join("blobs")
+            .join("0133e570a6ece6f51355d9bd3d5f3af1f20a96d72a4cef6d45068d7f029a46c6.enc"),
+        GOLDEN_BLOB,
+    )
+    .unwrap();
+
+    let creds = DpAuthorityCredentialsV1::from_master_seed([0xB6u8; 32]).unwrap();
+    assert_eq!(
+        creds.public_key_hex(),
+        "46cf625953bba4290471a8ee2a2d975b14750bf6500e12fbf6715c3c5e9df632"
+    );
+    let p1 = KeyPair::from_seed([0xC1u8; 32]).unwrap().peer_id();
+    let p2 = KeyPair::from_seed([0xC2u8; 32]).unwrap().peer_id();
+    let peers = vec![p1, p2];
+
+    let store = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+    let anchor = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let mut ctrl = DpAttemptControllerV1::new(
+        store,
+        anchor,
+        creds.clone(),
+        CoordinatorOwnershipGenerationV1::new(2, [0x02u8; 32]).unwrap(),
+    );
+    let rec = ctrl
+        .recover_and_reconcile(&peers, Some(&run_dir), &TrustPolicy::LegacyPermissive, 1_200)
+        .expect(
+            "ed25519-dalek 3.0.0 must recover 29f4b7ef signed DP authority journal + anchor + STDPENC2",
+        );
+    match rec {
+        DpRecoveryOutcomeV1::ResumeCollection(r) => {
+            assert_eq!(
+                r.attempt_id,
+                "3d1c5cdfa2536beebf881d019be5ae9b0f213969b76bf951008334f3b6093ee8"
+            );
+            assert!(
+                r.already_charged,
+                "29f4b7ef spend floor charge must be preserved after recovery"
+            );
+            assert_eq!(r.sampled_cohort.sampled_peers().len(), 2);
+        }
+        other => panic!("expected ResumeCollection for 29f4b7ef fixture, got {other:?}"),
+    }
+    drop(ctrl);
+
+    // Negative tamper test: corrupt 1 hex nibble of a persisted Ed25519 signature in journal.ndjson -> MUST fail closed
+    let mut bad_journal = String::from_utf8(GOLDEN_JOURNAL.to_vec()).unwrap();
+    let needle = "\"signature_hex\":\"";
+    let pos = bad_journal.find(needle).unwrap() + needle.len();
+    let replacement = if &bad_journal[pos..pos + 1] == "0" {
+        "1"
+    } else {
+        "0"
+    };
+    bad_journal.replace_range(pos..pos + 1, replacement);
+    fs::write(adir.join("journal.ndjson"), bad_journal).unwrap();
+
+    let store_bad = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+    let anchor_bad = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let mut ctrl_bad = DpAttemptControllerV1::new(
+        store_bad,
+        anchor_bad,
+        creds.clone(),
+        CoordinatorOwnershipGenerationV1::new(3, [0x03u8; 32]).unwrap(),
+    );
+    let bad_j_res = ctrl_bad.recover_and_reconcile(
+        &peers,
+        Some(&run_dir),
+        &TrustPolicy::LegacyPermissive,
+        1_300,
+    );
+    assert!(
+        matches!(
+            bad_j_res,
+            Ok(DpRecoveryOutcomeV1::Halted(
+                DpAuthorityHaltReasonV1::JournalIntegrityViolation { .. }
+            )) | Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::JournalIntegrityViolation { .. }
+            ))
+        ),
+        "tampered 29f4b7ef DP journal signature must halt with JournalIntegrityViolation, got {bad_j_res:?}"
+    );
+    drop(ctrl_bad);
+
+    // Restore valid journal and corrupt 1 hex nibble of persisted spend anchor signature -> MUST fail closed
+    fs::write(adir.join("journal.ndjson"), GOLDEN_JOURNAL).unwrap();
+    let mut bad_anchor_val: serde_json::Value = serde_json::from_slice(GOLDEN_ANCHOR).unwrap();
+    let sig_field = bad_anchor_val
+        .get_mut("signature_hex")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap();
+    let mut tampered_anchor_sig = sig_field;
+    let arep = if &tampered_anchor_sig[0..1] == "0" {
+        "1"
+    } else {
+        "0"
+    };
+    tampered_anchor_sig.replace_range(0..1, arep);
+    bad_anchor_val["signature_hex"] = serde_json::Value::String(tampered_anchor_sig);
+    fs::write(
+        andir.join(
+            "domain_b5ededed2f4e3cfc3df3a7684aeddcf316c6bf05a6f725631e2d26371f815bca.anchor.json",
+        ),
+        serde_json::to_vec_pretty(&bad_anchor_val).unwrap(),
+    )
+    .unwrap();
+    let store_bad_a = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+    let anchor_bad_a = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let mut ctrl_bad_a = DpAttemptControllerV1::new(
+        store_bad_a,
+        anchor_bad_a,
+        creds,
+        CoordinatorOwnershipGenerationV1::new(4, [0x04u8; 32]).unwrap(),
+    );
+    let bad_a_res = ctrl_bad_a.recover_and_reconcile(
+        &peers,
+        Some(&run_dir),
+        &TrustPolicy::LegacyPermissive,
+        1_400,
+    );
+    assert!(
+        matches!(
+            bad_a_res,
+            Ok(DpRecoveryOutcomeV1::Halted(
+                DpAuthorityHaltReasonV1::SpendAnchorDivergence { .. }
+            )) | Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::SpendAnchorDivergence { .. }
+            ))
+        ),
+        "tampered 29f4b7ef DP spend anchor signature must halt with SpendAnchorDivergence, got {bad_a_res:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

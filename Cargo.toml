@@ -19,7 +19,7 @@ exclude = [
 [workspace.package]
 version = "0.3.0-alpha.17"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 authors = ["SwarmTorch Contributors"]
 license = "MPL-2.0"
 repository = "https://github.com/swarmic/SwarmTorch"
@@ -35,19 +35,21 @@ postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 
 # Async runtimes (narrow feature selection per crate; no workspace-wide "full")
 # Embassy runtime lives in isolated `adapters/swarm-torch-runtime-embassy` (`ADR-0002`, `ADR-0003`).
-# Floor 1.53.3 remediates RUSTSEC-2026-0386 while preserving Rust 1.75/1.81 MSRV.
+# Floor 1.53.3 remediates RUSTSEC-2026-0386 (workspace MSRV is 1.85 via ed25519-dalek 3.0 / ADR-0026).
 tokio = { version = "1.53.3", default-features = false }
 
-# Cryptography
-ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["alloc", "zeroize"] }
+# Cryptography (`ADR-0026`: permanent retirement of RUSTSEC-2026-0620).
+# Direct `curve25519-dalek = "5.1.0"` floor travels into published `swarm-torch-core` metadata so
+# downstream consumers cannot resolve vulnerable `5.0.0` via `ed25519-dalek 3.0.0`'s `^5.0.0`.
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+curve25519-dalek = { version = "5.1.0", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 subtle = { version = "2.6", default-features = false }
-# Keep `zeroize` at `1.8.2` in root `Cargo.lock` (MSRV 1.75 core / 1.81 host; do NOT enable `zeroize_derive`,
-# whose 1.5.0 release requires edition 2024 / Rust 1.85). Avoid a `<1.9.0` SemVer upper bound in the library
-# manifest because `adapters/swarm-torch-transport-iroh` (`iroh-base 1.4.2`, MSRV 1.91) requires `zeroize ^1.9`;
-# enforce 1.75/1.81 compatibility via locked `Cargo.lock` + `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`.
+# Keep `zeroize` at `1.8.2` in root `Cargo.lock` (audited in `supply-chain/imports.lock`).
+# Avoid a `<1.9.0` SemVer upper bound in the library manifest because
+# `adapters/swarm-torch-transport-iroh` (`iroh-base 1.4.2`, MSRV 1.91) requires `zeroize ^1.9`.
 zeroize = { version = "1.8.2", default-features = false }
-# Host-only private DP authority AEAD + KDF (`AF-1` / `A1`, Rust 1.81 MSRV; optional under `swarm-torch/std`).
+# Host-only private DP authority AEAD + KDF (`AF-1` / `A1`; optional under `swarm-torch/std`).
 # Explicit `aes`, `ctr`, `ghash`, and `polyval` zeroize pins are required because `aes-gcm 0.10.3` does not forward `zeroize`.
 aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
 aes = { version = "0.8", default-features = false, features = ["zeroize"] }

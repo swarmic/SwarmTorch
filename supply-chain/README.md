@@ -18,12 +18,15 @@ This directory is the `cargo vet` store for this workspace.
   - `cargo-audit` `0.22.1`
   - `cargo-vet` `0.10.2`
 - First-party `safe-to-deploy` audits exist in `audits.toml` for:
-  - `ed25519-dalek 2.1.1`
+  - `aes-gcm 0.10.3`
+  - `curve25519-dalek 5.1.0`
+  - `ed25519-dalek 3.0.0` (plus historical `2.1.1`)
   - `fs4 1.1.0`
   - `getrandom 0.2.17`
+  - `hkdf 0.12.4`
   - `portable-atomic 1.15.0`
   - `postcard 1.1.3`
-  - `sha2 0.10.9`
+  - `sha2 0.10.9` and `0.11.0`
 
 ## Exemption Policy
 

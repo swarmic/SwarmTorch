@@ -39,6 +39,9 @@ serde = { workspace = true }
 postcard = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
+# Direct security floor (`>= 5.1.0, < 6`, `ADR-0026`) so published `swarm-torch-core` metadata
+# prevents downstream consumers from resolving vulnerable `curve25519-dalek 5.0.0` (RUSTSEC-2026-0620).
+curve25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 
 # no_std compatible random

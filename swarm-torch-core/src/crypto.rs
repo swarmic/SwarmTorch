@@ -266,6 +266,13 @@ impl Signature {
     }
 
     /// Convert to internal Dalek signature.
+    ///
+    /// # Compatibility (`ADR-0026`)
+    ///
+    /// Returns `ed25519_dalek::Signature` from `ed25519-dalek 3.x` (migrated from `2.x` during
+    /// pre-1.0 alpha to permanently retire `RUSTSEC-2026-0620`). Callers that want type-level
+    /// stability across upstream cryptographic major versions should prefer [`Self::as_bytes`] and
+    /// [`Self::from_bytes`].
     pub fn to_dalek(&self) -> Result<DalekSignature, CryptoError> {
         DalekSignature::from_slice(&self.0).map_err(|_| CryptoError::InvalidSignatureEncoding)
     }

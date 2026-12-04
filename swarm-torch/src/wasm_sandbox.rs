@@ -1659,8 +1659,7 @@ mod legacy_vm {
                         let current_pages = (self.memory.len() / WASM_PAGE_BYTES) as u32;
                         let delta_u32 = delta as u32;
                         let new_pages = current_pages.checked_add(delta_u32);
-                        if delta < 0
-                            || new_pages.map_or(true, |np| np > self.limits.max_memory_pages)
+                        if delta < 0 || new_pages.is_none_or(|np| np > self.limits.max_memory_pages)
                         {
                             if self.limits.trap_on_grow_failure {
                                 return Err(WasmSandboxError::MemoryGrowTrap {

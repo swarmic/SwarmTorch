@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rust: [stable, "1.81", "1.75"]
+        rust: [stable, "1.85"]
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
@@ -31,6 +31,21 @@ jobs:
           toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
+
+      - name: Record effective compiler & build qualification receipt
+        shell: bash
+        run: |
+          {
+            echo "### Build Qualification Receipt (\`${{ github.job }}\` / \`${{ matrix.rust }}\`)"
+            echo "- \`rustc -vV\`:"
+            echo '```text'
+            rustc -vV
+            echo '```'
+            echo "- \`cargo --version\`: \`$(cargo --version)\`"
+            echo "- \`RUSTFLAGS\`: \`${RUSTFLAGS:-<unset>}\`"
+            echo "- \`CARGO_ENCODED_RUSTFLAGS\`: \`${CARGO_ENCODED_RUSTFLAGS:-<unset>}\`"
+            echo "- \`RUSTC_BOOTSTRAP\`: \`${RUSTC_BOOTSTRAP:-<unset>}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Version cohort & adapter inventory gate (stable only)
         if: matrix.rust == 'stable'
@@ -52,17 +67,11 @@ jobs:
         if: matrix.rust == 'stable'
         run: cargo test --doc --workspace --locked
 
-      - name: Check (MSRV 1.81 swarm-torch)
-        if: matrix.rust == '1.81'
-        run: cargo check -p swarm-torch --locked
-
-      - name: Build (MSRV 1.75 core std)
-        if: matrix.rust == '1.75'
-        run: cargo build -p swarm-torch-core --lib --verbose --locked
-
-      - name: Build (MSRV 1.75 portable crates no_std minimal & alloc)
-        if: matrix.rust == '1.75'
+      - name: Check (MSRV 1.85 full workspace & portable no_std crates)
+        if: matrix.rust == '1.85'
         run: |
+          cargo check --workspace --all-targets --all-features --locked
+          cargo build -p swarm-torch-core --lib --verbose --locked
           cargo build -p swarm-torch-core --no-default-features --verbose --locked
           cargo build -p swarm-torch-core --no-default-features --features alloc --verbose --locked
           cargo check -p swarm-torch-models --no-default-features --locked
@@ -115,6 +124,20 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
+
+      - name: Record effective compiler & build qualification receipt
+        shell: bash
+        run: |
+          {
+            echo "### Build Qualification Receipt (\`${{ github.job }}\`)"
+            echo "- \`rustc -vV\`:"
+            echo '```text'
+            rustc -vV
+            echo '```'
+            echo "- \`RUSTFLAGS\`: \`${RUSTFLAGS:-<unset>}\`"
+            echo "- \`CARGO_ENCODED_RUSTFLAGS\`: \`${CARGO_ENCODED_RUSTFLAGS:-<unset>}\`"
+            echo "- \`RUSTC_BOOTSTRAP\`: \`${RUSTC_BOOTSTRAP:-<unset>}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install supply-chain tools
         run: |
@@ -172,12 +195,23 @@ jobs:
             --ignore RUSTSEC-2026-0547 \
             --ignore RUSTSEC-2026-0548 \
             --ignore RUSTSEC-2026-0403
+          advisory_rev="$(git -C "${RUNNER_TEMP}/rustsec-advisory-db" rev-parse HEAD 2>/dev/null || echo unknown)"
+          advisory_date="$(git -C "${RUNNER_TEMP}/rustsec-advisory-db" show -s --format=%cI HEAD 2>/dev/null || echo unknown)"
+          {
+            echo "### Advisory Database Freshness Receipt"
+            echo "- \`rustsec-advisory-db\` HEAD: \`${advisory_rev}\` (committed \`${advisory_date}\`)"
+            echo "- Scanned UTC: \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`"
+            echo "- Scanner versions: \`$(cargo deny --version)\`, \`$(cargo audit --version)\`, \`$(cargo vet --version)\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: cargo vet (blocking, locked imports)
         run: cargo vet --locked
 
       - name: Supply-chain exception register & negative-control policy gate
         run: bash .github/scripts/check-supply-chain-policy.sh
+
+      - name: Supply-chain policy adversarial self-test suite
+        run: bash .github/scripts/test-supply-chain-policy.sh
 
   windows_artifact_trust:
     runs-on: windows-latest
@@ -188,6 +222,20 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
+
+      - name: Record effective compiler & build qualification receipt (Windows)
+        shell: bash
+        run: |
+          {
+            echo "### Build Qualification Receipt (\`${{ github.job }}\`)"
+            echo "- \`rustc -vV\`:"
+            echo '```text'
+            rustc -vV
+            echo '```'
+            echo "- \`RUSTFLAGS\`: \`${RUSTFLAGS:-<unset>}\`"
+            echo "- \`CARGO_ENCODED_RUSTFLAGS\`: \`${CARGO_ENCODED_RUSTFLAGS:-<unset>}\`"
+            echo "- \`RUSTC_BOOTSTRAP\`: \`${RUSTC_BOOTSTRAP:-<unset>}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build workspace (Windows)
         run: cargo build --workspace --verbose --locked
@@ -208,6 +256,21 @@ jobs:
           toolchain: stable
           targets: thumbv6m-none-eabi,thumbv7em-none-eabihf,riscv32imc-unknown-none-elf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
+
+      - name: Record effective compiler & embedded target receipt
+        shell: bash
+        run: |
+          {
+            echo "### Build Qualification Receipt (\`${{ github.job }}\`)"
+            echo "- \`rustc -vV\`:"
+            echo '```text'
+            rustc -vV
+            echo '```'
+            echo "- Targets: \`thumbv6m-none-eabi\`, \`thumbv7em-none-eabihf\`, \`riscv32imc-unknown-none-elf\`"
+            echo "- \`RUSTFLAGS\`: \`${RUSTFLAGS:-<unset>}\`"
+            echo "- \`CARGO_ENCODED_RUSTFLAGS\`: \`${CARGO_ENCODED_RUSTFLAGS:-<unset>}\`"
+            echo "- \`RUSTC_BOOTSTRAP\`: \`${RUSTC_BOOTSTRAP:-<unset>}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Check core minimal no_std (Cortex-M0+ thumbv6m)
         run: cargo check -p swarm-torch-core --target thumbv6m-none-eabi --no-default-features --locked
@@ -243,6 +306,20 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (Node 24)
+
+      - name: Record effective compiler & adapter build receipt
+        shell: bash
+        run: |
+          {
+            echo "### Build Qualification Receipt (\`${{ github.job }}\`)"
+            echo "- \`rustc -vV\`:"
+            echo '```text'
+            rustc -vV
+            echo '```'
+            echo "- \`RUSTFLAGS\`: \`${RUSTFLAGS:-<unset>}\`"
+            echo "- \`CARGO_ENCODED_RUSTFLAGS\`: \`${CARGO_ENCODED_RUSTFLAGS:-<unset>}\`"
+            echo "- \`RUSTC_BOOTSTRAP\`: \`${RUSTC_BOOTSTRAP:-<unset>}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Lockfile & version-cohort gate (all 6 adapters & 7 lockfiles)
         run: |

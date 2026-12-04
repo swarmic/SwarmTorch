@@ -4,6 +4,10 @@ This register governs every RustSec advisory exception across `adapters/*/deny.t
 `.github/workflows/rust.yml` (`cargo audit --file adapters/*/Cargo.lock --ignore ...`).
 
 Root `deny.toml` and root `Cargo.lock` maintain **zero** advisory ignores.
+`RUSTSEC-2026-0620` (`curve25519-dalek < 5.1.0`) was permanently retired under `ADR-0026` (Option A)
+by upgrading `swarm-torch-core` to `ed25519-dalek 3.0.0` with a direct `curve25519-dalek >= 5.1.0, < 6`
+floor; `.github/scripts/check-supply-chain-policy.sh` permanently forbids any `RUSTSEC-2026-0620`
+ignore or any `curve25519-dalek < 5.1.0` lockfile entry across root and all six standalone adapters.
 
 ## Policy
 
@@ -37,4 +41,4 @@ The following four standalone adapters carry **zero** ignored advisories in both
 - `adapters/swarm-torch-runtime-embassy` (`unmaintained = "all"`, `unsound = "all"`, `yanked = "deny"`)
 - `adapters/swarm-torch-wasm` (`wasmi 2.0.3`; `unmaintained = "all"`, `unsound = "all"`, `yanked = "deny"`)
 - `adapters/swarm-torch-mcp` (`rmcp 3.11.0`; `unsound = "all"`, `yanked = "deny"`; 1 informational `cargo audit` warning for transitive `chrono 0.4.45` `RUSTSEC-2026-0543`)
-- `adapters/swarm-torch-transport-iroh` (`iroh 1.4.1`, `url 2.5.9`; `unsound = "all"`, `yanked = "deny"`; 2 informational `cargo audit` warnings for transitive `chrono 0.4.45` and `paste 1.0.15`)
+- `adapters/swarm-torch-transport-iroh` (`iroh 1.4.1`, `url 2.5.9`, deduplicated single `ed25519-dalek 3.0.0` / `curve25519-dalek 5.1.0`; `unsound = "all"`, `yanked = "deny"`; 2 informational `cargo audit` warnings for transitive `chrono 0.4.45` and `paste 1.0.15`)

@@ -1,128 +1,950 @@
 #!/usr/bin/env bash
-# Supply-chain policy & negative-control gate:
-# 1. Enforces zero RUSTSEC ignores in root deny.toml and zero unused-ignored-advisory waivers
-#    across root + all per-adapter deny.toml files.
-# 2. Enforces 100% registration of every ignored RUSTSEC advisory (in adapters/*/deny.toml and
-#    CI cargo audit --ignore flags) inside supply-chain/adapter-advisory-exceptions.md with an
-#    owner and ISO review date.
-# 3. Enforces 100% registration of every [[exemptions.<crate>]] entry in supply-chain/config.toml
+# Supply-chain policy, zero-affected-Dalek enforcement (`ADR-0026` Option A), & negative-control gate:
+# 1. Enforces yanked="deny", unsound="all", unused-ignored-advisory="deny" across root + all 6
+#    standalone adapter deny.toml files, requires ZERO advisory ignores in root deny.toml and
+#    in the 4 zero-exception adapters (embassy, wasm, mcp, iroh), and forbids retired advisories
+#    (RUSTSEC-2026-0620) in any deny.toml or cargo audit invocation.
+# 2. Enforces 100% registration & exact per-scope binding of every ignored RUSTSEC advisory
+#    (across adapters/*/deny.toml and .github/workflows/*.yml cargo audit --ignore flags) inside
+#    supply-chain/adapter-advisory-exceptions.md, with real UTC expiry checks (now_utc >= expiry).
+# 3. Inspects EVERY curve25519-dalek entry across all 7+ Cargo.lock files: forbids ANY affected
+#    copy (< 5.1.0 final, including 4.1.3 and 5.0.0), requires crates.io + valid SHA-256 on
+#    patched copies, verifies swarm-torch-core's direct curve25519-dalek >= 5.1.0 floor in
+#    manifests, and records whole-lockfile SHA-256 provenance digests.
+# 4. Enforces stable-build qualification against the active rustc compiler, RUSTC_BOOTSTRAP,
+#    RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS/.cargo/config*, rust-toolchain*, and .github/workflows/*.yml.
+# 5. Enforces 100% registration of every [[exemptions.<crate>]] in supply-chain/config.toml
 #    inside supply-chain/exemption-rationale.md.
-# 4. Runs an offline negative-control cargo-deny check against root deny.toml proving that a
-#    vulnerable crate, an unsound crate, a prohibited copyleft license, a wildcard version, and
-#    an unknown git source ALL fail the policy gate.
+# 6. Runs offline negative-control cargo-deny fixtures against root deny.toml proving:
+#    (a) a vulnerable crate (RUSTSEC-2026-0007), unsound crates (RUSTSEC-2026-0386,
+#        RUSTSEC-2026-0002), a prohibited GPL license, a wildcard version, and an unknown git
+#        source ALL fail with their specific category/advisory diagnostics; and
+#    (b) a clean fixture containing vulnerable curve25519-dalek 5.0.0 fails specifically with
+#        error[vulnerability] for RUSTSEC-2026-0620 (proving the advisory is unwaived).
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
+
+POLICY_ROOT="${SWARMTORCH_POLICY_ROOT:-$(git rev-parse --show-toplevel)}"
+cd "$POLICY_ROOT"
+
+# Select a Python 3.11+ interpreter (tomllib stdlib) across Linux and Windows Git Bash.
+PYTHON_BIN=""
+for candidate in python3 python; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    if "$candidate" -c 'import sys, tomllib; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+      PYTHON_BIN="$candidate"
+      break
+    fi
+  fi
+done
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "::error::Python 3.11+ with stdlib tomllib is required by check-supply-chain-policy.sh"
+  exit 1
+fi
 
 fail=0
 
-# 1. Root deny.toml must have zero active RUSTSEC ignores in its ignore array
-root_ignores=$(awk '
-  /^[[:space:]]*ignore[[:space:]]*=/ { in_ign=1 }
-  in_ign { print }
-  in_ign && /\]/ { in_ign=0 }
-' deny.toml | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' || true)
-if [[ -n "$root_ignores" ]]; then
-  echo "::error file=deny.toml::root deny.toml must have zero RUSTSEC ignores, found: $root_ignores"
-  fail=1
-else
-  echo "ok   root deny.toml has 0 RUSTSEC ignores"
-fi
+# Phases 1-5: TOML-accurate config, scope, expiry, Dalek lockfile identity, stable-build, & vet checks
+set +e
+"$PYTHON_BIN" - <<'PYEOF'
+import datetime
+import glob
+import hashlib
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
 
-# Ensure no deny.toml allows unused-ignored-advisory or omits yanked = "deny" / unsound = "all"
-for cfg in deny.toml adapters/*/deny.toml; do
-  cfg_fail=0
-  if grep -qE 'unused-ignored-advisory[[:space:]]*=[[:space:]]*"allow"' "$cfg"; then
-    echo "::error file=$cfg::unused-ignored-advisory = \"allow\" is forbidden"
-    cfg_fail=1
-  fi
-  if ! grep -qE '^yanked[[:space:]]*=[[:space:]]*"deny"' "$cfg"; then
-    echo "::error file=$cfg::must explicitly set yanked = \"deny\""
-    cfg_fail=1
-  fi
-  if ! grep -qE '^unsound[[:space:]]*=[[:space:]]*"all"' "$cfg"; then
-    echo "::error file=$cfg::must explicitly set unsound = \"all\""
-    cfg_fail=1
-  fi
-  if ! grep -qE '^unused-ignored-advisory[[:space:]]*=[[:space:]]*"deny"' "$cfg"; then
-    echo "::error file=$cfg::must explicitly set unused-ignored-advisory = \"deny\""
-    cfg_fail=1
-  fi
-  if [[ "$cfg_fail" -eq 0 ]]; then
-    echo "ok   $cfg enforces yanked=deny, unsound=all, unused-ignored-advisory=deny"
-  else
-    fail=1
-  fi
-done
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+DALEK_ADVISORY = "RUSTSEC-2026-0620"
+RETIRED_FORBIDDEN_ADVISORIES = {DALEK_ADVISORY}
 
-# 2. Every RUSTSEC-* ignored in adapters/*/deny.toml or .github/workflows/rust.yml must be registered
-reg_file="supply-chain/adapter-advisory-exceptions.md"
-if [[ ! -f "$reg_file" ]]; then
-  echo "::error file=$reg_file::missing adapter advisory exception register"
-  exit 1
-fi
 
-ignored_ids=$(
-  {
-    for cfg in adapters/*/deny.toml; do
-      awk '
-        /^[[:space:]]*ignore[[:space:]]*=/ { in_ign=1 }
-        in_ign { print }
-        in_ign && /\]/ { in_ign=0 }
-      ' "$cfg" | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' || true
-    done
-    grep -hoE -- '--ignore([[:space:]]+|=)RUSTSEC-[0-9]{4}-[0-9]{4}' .github/workflows/*.yml 2>/dev/null \
-      | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' || true
-  } | sort -u
+def posix_glob(pattern: str) -> list[str]:
+    return sorted(pathlib.Path(p).as_posix() for p in glob.glob(pattern))
+
+
+ALLOWED_ROOT_IGNORES: set[str] = set()
+ZERO_EXCEPTION_ADAPTERS = {
+    "adapters/swarm-torch-runtime-embassy",
+    "adapters/swarm-torch-wasm",
+    "adapters/swarm-torch-mcp",
+    "adapters/swarm-torch-transport-iroh",
+}
+REQUIRED_ADAPTERS = [
+    "adapters/swarm-torch-runtime-embassy",
+    "adapters/swarm-torch-wasm",
+    "adapters/swarm-torch-mcp",
+    "adapters/swarm-torch-transport-iroh",
+    "adapters/swarm-torch-transport-zenoh",
+    "adapters/swarm-torch-backends",
+]
+REQUIRED_LOCKFILES = ["Cargo.lock"] + [f"{a}/Cargo.lock" for a in REQUIRED_ADAPTERS]
+REQUIRED_DENY_CONFIGS = ["deny.toml"] + [f"{a}/deny.toml" for a in REQUIRED_ADAPTERS]
+ALL_LOCKFILES = sorted(set(REQUIRED_LOCKFILES) | set(posix_glob("adapters/*/Cargo.lock")))
+ALL_DENY_CONFIGS = sorted(set(REQUIRED_DENY_CONFIGS) | set(posix_glob("adapters/*/deny.toml")))
+
+errors = []
+
+
+def err(msg: str, file_path: str | None = None) -> None:
+    prefix = f"::error file={file_path}::" if file_path else "::error::"
+    print(f"{prefix}{msg}")
+    errors.append(msg)
+
+
+def parse_utc(ts: str) -> datetime.datetime:
+    ts = ts.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", ts):
+        return datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc
+        )
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ts):
+        return datetime.datetime.strptime(ts, "%Y-%m-%d").replace(
+            tzinfo=datetime.timezone.utc
+        )
+    raise ValueError(f"Unsupported UTC timestamp format: {ts!r}")
+
+
+now_override = os.environ.get("SWARMTORCH_POLICY_NOW_UTC", "").strip()
+try:
+    now_utc = (
+        parse_utc(now_override)
+        if now_override
+        else datetime.datetime.now(datetime.timezone.utc)
+    )
+except ValueError as exc:
+    err(f"invalid SWARMTORCH_POLICY_NOW_UTC: {exc}")
+    sys.exit(1)
+
+print(f"info policy evaluation UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+
+
+def extract_ignore_ids(deny_cfg: dict, cfg_path: str) -> list[str]:
+    advisories = deny_cfg.get("advisories", {})
+    ignores = advisories.get("ignore", [])
+    if not isinstance(ignores, list):
+        err("advisories.ignore must be a list", cfg_path)
+        return []
+    ids: list[str] = []
+    for entry in ignores:
+        if isinstance(entry, dict):
+            # Enforce cargo-deny 0.19 compatibility: only { id, reason } keys permitted.
+            unknown_keys = set(entry.keys()) - {"id", "reason"}
+            if unknown_keys:
+                err(
+                    f"unsupported cargo-deny 0.19 ignore keys {sorted(unknown_keys)} in {entry}",
+                    cfg_path,
+                )
+            adv_id = entry.get("id")
+            reason = entry.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                err(f"advisory ignore entry must carry a non-empty reason: {entry!r}", cfg_path)
+            if not isinstance(adv_id, str) or not re.fullmatch(
+                r"RUSTSEC-\d{4}-\d{4}", adv_id
+            ):
+                err(f"malformed advisory ignore id: {entry!r}", cfg_path)
+            else:
+                ids.append(adv_id)
+        else:
+            err(
+                f"advisory ignore entry must be an inline table {{ id, reason }}, found: {entry!r}",
+                cfg_path,
+            )
+    return ids
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Validate all 7 deny.toml files (baseline flags, root allowlist, Embassy exclusion)
+# ---------------------------------------------------------------------------
+deny_ignores_by_cfg: dict[str, list[str]] = {}
+for cfg_path in ALL_DENY_CONFIGS:
+    p = pathlib.Path(cfg_path)
+    if not p.is_file():
+        err(f"missing cargo-deny config {cfg_path}", cfg_path)
+        continue
+    try:
+        parsed = tomllib.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        err(f"failed to parse TOML: {exc}", cfg_path)
+        continue
+
+    adv = parsed.get("advisories", {})
+    cfg_ok = True
+    if adv.get("yanked") != "deny":
+        err('must explicitly set yanked = "deny"', cfg_path)
+        cfg_ok = False
+    if adv.get("unsound") != "all":
+        err('must explicitly set unsound = "all"', cfg_path)
+        cfg_ok = False
+    if adv.get("unused-ignored-advisory") != "deny":
+        err('must explicitly set unused-ignored-advisory = "deny"', cfg_path)
+        cfg_ok = False
+
+    ids = extract_ignore_ids(parsed, cfg_path)
+    deny_ignores_by_cfg[cfg_path] = ids
+
+    retired_hit = sorted(set(ids) & RETIRED_FORBIDDEN_ADVISORIES)
+    if retired_hit:
+        err(
+            f"RETIRED ADVISORY WAIVER FORBIDDEN: {cfg_path} must not ignore permanently retired "
+            f"advisory {retired_hit}",
+            cfg_path,
+        )
+        cfg_ok = False
+
+    if cfg_path == "deny.toml":
+        unexpected_root = sorted(set(ids) - ALLOWED_ROOT_IGNORES)
+        if unexpected_root:
+            err(
+                f"root deny.toml must carry zero advisory ignores, found unauthorized ignore(s): "
+                f"{unexpected_root}",
+                cfg_path,
+            )
+            cfg_ok = False
+    elif cfg_path in {f"{a}/deny.toml" for a in ZERO_EXCEPTION_ADAPTERS}:
+        if ids:
+            err(
+                f"zero-exception adapter {cfg_path} must carry zero advisory ignores, found: {ids}",
+                cfg_path,
+            )
+            cfg_ok = False
+
+    if cfg_ok:
+        print(
+            f"ok   {cfg_path} enforces yanked=deny, unsound=all, unused-ignored-advisory=deny "
+            f"(ignores={ids})"
+        )
+
+# ---------------------------------------------------------------------------
+# Phase 2: Parse cargo audit invocations in .github/workflows/*.{yml,yaml} & .cargo/audit.toml
+# ---------------------------------------------------------------------------
+workflow_files = sorted(
+    set(posix_glob(".github/workflows/*.yml")) | set(posix_glob(".github/workflows/*.yaml"))
+)
+audit_ignores_by_lockfile: dict[str, set[str]] = {}
+all_workflow_ignores: set[str] = set()
+
+
+def parse_audit_tokens(tokens: list[str], wf_path: str) -> None:
+    # Split token stream on top-level shell command separators.
+    cmds: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in ("&&", "||", ";", "|"):
+            if cur:
+                cmds.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        cmds.append(cur)
+
+    for cmd in cmds:
+        if not cmd:
+            continue
+        # Strip leading env/var assignments (e.g., `FOO=bar cargo audit ...`).
+        start = 0
+        while start < len(cmd) and (
+            cmd[start] == "env" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", cmd[start])
+        ):
+            start += 1
+        if start >= len(cmd):
+            continue
+        cmd = cmd[start:]
+        head = pathlib.Path(cmd[0]).name
+        if head in ("echo", "printf"):
+            continue
+        # Unwrap `sh -c '...'` / `bash -lc '...'` subshell invocations.
+        if head in ("sh", "bash", "zsh", "dash"):
+            for i, tok in enumerate(cmd[1:], 1):
+                if re.fullmatch(r"-[A-Za-z]*c", tok) and i + 1 < len(cmd):
+                    inspect_shell_script(cmd[i + 1], wf_path)
+                    break
+            continue
+
+        audit_arg_start: int | None = None
+        if head in ("cargo-audit", "cargo-audit.exe"):
+            audit_arg_start = 2 if len(cmd) > 1 and cmd[1] == "audit" else 1
+        elif head in ("cargo", "cargo.exe"):
+            j = 1
+            # Skip optional `+toolchain` and global cargo flags before subcommand.
+            while j < len(cmd):
+                t = cmd[j]
+                if t.startswith("+") or t in (
+                    "-q",
+                    "--quiet",
+                    "-v",
+                    "--verbose",
+                    "-vv",
+                    "--locked",
+                    "--offline",
+                    "--frozen",
+                ) or t.startswith("--color=") or t.startswith("-Z"):
+                    j += 1
+                elif t in ("--color", "-C", "--config") and j + 1 < len(cmd):
+                    j += 2
+                else:
+                    break
+            if j < len(cmd) and cmd[j] == "audit":
+                audit_arg_start = j + 1
+
+        if audit_arg_start is None:
+            continue
+        args = cmd[audit_arg_start:]
+        # Ignore purely informational `cargo audit --version` / `--help` calls.
+        if any(a in ("--version", "-V", "--help", "-h", "help") for a in args):
+            continue
+
+        lf = "Cargo.lock"
+        ignores: set[str] = set()
+        k = 0
+        while k < len(args):
+            tok = args[k]
+            if tok in ("--file", "-f") and k + 1 < len(args):
+                lf = pathlib.Path(args[k + 1]).as_posix()
+                k += 2
+                continue
+            if tok.startswith("--file="):
+                lf = pathlib.Path(tok.split("=", 1)[1]).as_posix()
+                k += 1
+                continue
+            if tok.startswith("-f="):
+                lf = pathlib.Path(tok.split("=", 1)[1]).as_posix()
+                k += 1
+                continue
+            if tok == "--ignore" and k + 1 < len(args):
+                adv = args[k + 1]
+                if not re.fullmatch(r"RUSTSEC-\d{4}-\d{4}", adv):
+                    err(
+                        f"unsupported non-RUSTSEC cargo-audit --ignore {adv!r} for {lf}",
+                        wf_path,
+                    )
+                else:
+                    ignores.add(adv)
+                k += 2
+                continue
+            if tok.startswith("--ignore="):
+                adv = tok.split("=", 1)[1]
+                if not re.fullmatch(r"RUSTSEC-\d{4}-\d{4}", adv):
+                    err(
+                        f"unsupported non-RUSTSEC cargo-audit --ignore {adv!r} for {lf}",
+                        wf_path,
+                    )
+                else:
+                    ignores.add(adv)
+                k += 1
+                continue
+            k += 1
+        audit_ignores_by_lockfile.setdefault(lf, set()).update(ignores)
+        all_workflow_ignores.update(ignores)
+
+
+def inspect_shell_script(script_text: str, wf_path: str) -> None:
+    joined = re.sub(r"\\\r?\n[ \t]*", " ", script_text)
+    for line in joined.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "audit" not in stripped:
+            continue
+        cmd_line = re.sub(r"^\s*-?\s*run:\s*", "", stripped)
+        # Raw fail-closed guard against any retired advisory --ignore regardless of shell syntax.
+        for retired in sorted(RETIRED_FORBIDDEN_ADVISORIES):
+            if re.search(rf"--ignore(?:=|\s+)[\"']?{re.escape(retired)}\b", cmd_line):
+                err(
+                    f"RETIRED ADVISORY WAIVER FORBIDDEN: {wf_path} references --ignore for "
+                    f"permanently retired advisory {retired}",
+                    wf_path,
+                )
+        # Split on shell separators outside quotes using shlex punctuation_chars.
+        try:
+            lex = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|")
+            lex.whitespace_split = True
+            tokens = list(lex)
+        except ValueError as exc:
+            if re.search(r"\bcargo(?:-audit|\s+(?:\+\S+\s+)?audit)\b", cmd_line):
+                err(f"failed to parse cargo audit command {cmd_line!r}: {exc}", wf_path)
+            continue
+        parse_audit_tokens(tokens, wf_path)
+
+
+for wf_path in workflow_files:
+    raw_text = pathlib.Path(wf_path).read_text(encoding="utf-8")
+    inspect_shell_script(raw_text, wf_path)
+
+# Reject hidden cargo-audit ignores in checked-in .cargo/audit.toml files.
+audit_toml_candidates = sorted(
+    set(
+        [".cargo/audit.toml"]
+        + posix_glob("swarm-torch*/.cargo/audit.toml")
+        + posix_glob("adapters/*/.cargo/audit.toml")
+    )
+)
+for audit_toml in audit_toml_candidates:
+    ap = pathlib.Path(audit_toml)
+    if not ap.is_file():
+        continue
+    try:
+        parsed_audit = tomllib.loads(ap.read_text(encoding="utf-8"))
+    except Exception as exc:
+        err(f"failed to parse {audit_toml}: {exc}", audit_toml)
+        continue
+    adv_tbl = parsed_audit.get("advisories", {})
+    if isinstance(adv_tbl, dict) and adv_tbl.get("ignore"):
+        err(
+            f"UNAUTHORIZED AUDIT.TOML IGNORE: {audit_toml} must not declare [advisories].ignore "
+            f"(found {adv_tbl.get('ignore')!r}); all ignores must be explicit in CI and register",
+            audit_toml,
+        )
+
+for lf in ALL_LOCKFILES:
+    if lf not in audit_ignores_by_lockfile:
+        err(
+            f"missing blocking `cargo audit --file {lf}` invocation in .github/workflows/*.yml",
+            ".github/workflows/rust.yml",
+        )
+
+unexpected_root_audit = sorted(audit_ignores_by_lockfile.get("Cargo.lock", set()) - ALLOWED_ROOT_IGNORES)
+if unexpected_root_audit:
+    err(
+        f"root cargo audit invocation must carry zero --ignore flags, found unauthorized "
+        f"ignore(s): {unexpected_root_audit}",
+        ".github/workflows/rust.yml",
+    )
+else:
+    print("ok   Cargo.lock has zero cargo-audit ignores")
+
+for adapter_dir in sorted(ZERO_EXCEPTION_ADAPTERS):
+    alf = f"{adapter_dir}/Cargo.lock"
+    if audit_ignores_by_lockfile.get(alf):
+        err(
+            f"zero-exception adapter {alf} cargo audit invocation must carry zero --ignore flags, "
+            f"found: {sorted(audit_ignores_by_lockfile[alf])}",
+            ".github/workflows/rust.yml",
+        )
+    else:
+        print(f"ok   {alf} has zero cargo-audit ignores")
+
+for lf, ids in sorted(audit_ignores_by_lockfile.items()):
+    retired_hit = sorted(ids & RETIRED_FORBIDDEN_ADVISORIES)
+    if retired_hit:
+        err(
+            f"RETIRED ADVISORY WAIVER FORBIDDEN: cargo audit for {lf} must not ignore permanently "
+            f"retired advisory {retired_hit}",
+            ".github/workflows/rust.yml",
+        )
+
+# ---------------------------------------------------------------------------
+# Phase 3: Validate supply-chain/adapter-advisory-exceptions.md & enforce UTC expiry + scope binding
+# ---------------------------------------------------------------------------
+reg_path = pathlib.Path("supply-chain/adapter-advisory-exceptions.md")
+if not reg_path.is_file():
+    err("missing advisory exception register", str(reg_path))
+    sys.exit(1)
+
+reg_text = reg_path.read_text(encoding="utf-8")
+reg_rows: dict[str, list[str]] = {}
+reg_deny_scopes: dict[str, set[str]] = {}
+reg_lock_scopes: dict[str, set[str]] = {}
+for line in reg_text.splitlines():
+    m = re.match(r"^\|\s*`(RUSTSEC-\d{4}-\d{4})`\s*\|(.*)$", line)
+    if m:
+        adv_id = m.group(1)
+        if adv_id in reg_rows:
+            err(f"duplicate exception register row for {adv_id}", str(reg_path))
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        reg_rows[adv_id] = cells
+        scope_cell_clean = re.sub(r"\([^)]*\)", "", cells[1]) if len(cells) > 1 else ""
+        deny_set: set[str] = set()
+        lock_set: set[str] = set()
+        for tok in re.findall(r"`([^`]+)`", scope_cell_clean):
+            tok_norm = tok.strip()
+            if tok_norm == "root":
+                deny_set.add("deny.toml")
+                lock_set.add("Cargo.lock")
+            elif tok_norm.startswith("adapters/"):
+                deny_set.add(f"{tok_norm}/deny.toml")
+                lock_set.add(f"{tok_norm}/Cargo.lock")
+        reg_deny_scopes[adv_id] = deny_set
+        reg_lock_scopes[adv_id] = lock_set
+
+all_ignored_ids = sorted(
+    set().union(*deny_ignores_by_cfg.values(), all_workflow_ignores)
 )
 
-for id in $ignored_ids; do
-  row=$(grep -E "^\|[[:space:]]*\`${id}\`[[:space:]]*\|" "$reg_file" || true)
-  if [[ -z "$row" ]]; then
-    echo "::error file=$reg_file::ignored advisory ${id} is missing from exception register"
-    fail=1
-  elif ! grep -qE '202[6-9]-[0-9]{2}-[0-9]{2}' <<<"$row"; then
-    echo "::error file=$reg_file::exception row for ${id} is missing an ISO review/expiry date"
-    fail=1
-  else
-    echo "ok   ${id} is registered with owner and review target in ${reg_file}"
-  fi
-done
+for cfg_path, ids in sorted(deny_ignores_by_cfg.items()):
+    for adv_id in ids:
+        if adv_id in reg_rows and cfg_path not in reg_deny_scopes.get(adv_id, set()):
+            err(
+                f"SCOPE VIOLATION: advisory {adv_id} ignored in {cfg_path}, which is outside "
+                f"its registered scopes {sorted(reg_deny_scopes.get(adv_id, set()))}",
+                cfg_path,
+            )
 
-# 3. Every [[exemptions.<crate>]] in supply-chain/config.toml must appear in exemption-rationale.md
-rationale_file="supply-chain/exemption-rationale.md"
-if [[ ! -f "$rationale_file" ]]; then
-  echo "::error file=$rationale_file::missing cargo-vet exemption rationale register"
-  exit 1
+for lf, ids in sorted(audit_ignores_by_lockfile.items()):
+    for adv_id in sorted(ids):
+        if adv_id in reg_rows and lf not in reg_lock_scopes.get(adv_id, set()):
+            err(
+                f"SCOPE VIOLATION: advisory {adv_id} ignored by cargo-audit for {lf}, which is "
+                f"outside its registered scopes {sorted(reg_lock_scopes.get(adv_id, set()))}",
+                ".github/workflows/rust.yml",
+            )
+
+for adv_id in all_ignored_ids:
+    if adv_id not in reg_rows:
+        err(
+            f"ignored advisory {adv_id} is missing from exception register",
+            str(reg_path),
+        )
+        continue
+    cells = reg_rows[adv_id]
+    row_joined = " | ".join(cells)
+
+    # Extract explicit UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) first, else ISO dates (`YYYY-MM-DD`).
+    full_utc_matches = re.findall(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", row_joined)
+    date_matches = re.findall(r"\d{4}-\d{2}-\d{2}", row_joined)
+
+    if not full_utc_matches and not date_matches:
+        err(
+            f"exception row for {adv_id} is missing an ISO review/expiry date",
+            str(reg_path),
+        )
+        continue
+    # Validate non-empty Owner column (3rd column from the right: Owner | Last Reviewed | Target).
+    if len(cells) < 8 or not cells[-3].strip():
+        err(
+            f"exception row for {adv_id} is missing a non-empty Owner column",
+            str(reg_path),
+        )
+        continue
+    # The rightmost column is the Review / Expiry Target.
+    target_cell = cells[-1]
+    m_target_utc = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)", target_cell)
+    m_target_date = re.search(r"(\d{4}-\d{2}-\d{2})", target_cell)
+    if not m_target_utc and not m_target_date:
+        err(
+            f"exception row for {adv_id} review/expiry target column lacks an ISO date: "
+            f"{target_cell!r}",
+            str(reg_path),
+        )
+        continue
+    target_str = m_target_utc.group(1) if m_target_utc else m_target_date.group(1)
+    target_utc = parse_utc(target_str)
+    if now_utc >= target_utc:
+        err(
+            f"EXPIRED EXCEPTION: {adv_id} review/expiry target {target_str} has passed "
+            f"(current UTC {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')})",
+            str(reg_path),
+        )
+    else:
+        print(
+            f"ok   {adv_id} is registered with owner and active review/expiry target "
+            f"({target_str}) in {reg_path}"
+        )
+
+# ---------------------------------------------------------------------------
+# Phase 4: Permanent zero-affected-Dalek lockfile & downstream-floor manifest gate
+# ---------------------------------------------------------------------------
+def parse_semver(ver: str):
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", ver)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+
+
+def is_dalek_patched(ver: str) -> bool:
+    """Return True iff version is strictly >= 5.1.0 final (patched for RUSTSEC-2026-0620)."""
+    sv = parse_semver(ver)
+    if sv is None:
+        return False
+    major, minor, patch, pre = sv
+    if (major, minor, patch) > (5, 1, 0):
+        return True
+    if (major, minor, patch) == (5, 1, 0) and pre is None:
+        return True
+    return False
+
+
+def is_dalek_req_safe(req: str) -> bool:
+    """Return True iff a Cargo version requirement enforces curve25519-dalek >= 5.1.0, < 6."""
+    req = req.strip()
+    # Bare `5.1.0` or `^5.1.0` implicitly bounds `< 6.0.0` in Cargo SemVer (explicit `< 6` optional).
+    m = re.fullmatch(r"\^?\s*(\d+)\.(\d+)\.(\d+)(?:\s*,\s*<\s*6(?:\.0(?:\.0)?)?)?", req)
+    if not m:
+        # Explicit `>= 5.1.0` MUST carry an explicit `< 6` upper bound.
+        m = re.fullmatch(r">=\s*(\d+)\.(\d+)\.(\d+)\s*,\s*<\s*6(?:\.0(?:\.0)?)?", req)
+    if not m:
+        return False
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return major == 5 and (minor, patch) >= (1, 0)
+
+
+# 4a. Enforce direct `curve25519-dalek >= 5.1.0, < 6` floor in swarm-torch-core/Cargo.toml so
+# downstream consumers cannot resolve vulnerable 5.0.0 through ed25519-dalek 3.0.0's `^5.0.0`.
+root_manifest_path = pathlib.Path("Cargo.toml")
+core_manifest_path = pathlib.Path("swarm-torch-core/Cargo.toml")
+if not root_manifest_path.is_file() or not core_manifest_path.is_file():
+    err("missing Cargo.toml or swarm-torch-core/Cargo.toml for Dalek floor check")
+else:
+    root_manifest = tomllib.loads(root_manifest_path.read_text(encoding="utf-8"))
+    core_manifest = tomllib.loads(core_manifest_path.read_text(encoding="utf-8"))
+    ws_deps = root_manifest.get("workspace", {}).get("dependencies", {})
+    core_deps = core_manifest.get("dependencies", {})
+    dalek_dep = core_deps.get("curve25519-dalek")
+    if dalek_dep is None:
+        err(
+            "MISSING DOWNSTREAM DALEK FLOOR: swarm-torch-core/Cargo.toml must declare direct "
+            "curve25519-dalek >= 5.1.0 dependency to block vulnerable 5.0.0 resolution",
+            "swarm-torch-core/Cargo.toml",
+        )
+    else:
+        if isinstance(dalek_dep, dict) and dalek_dep.get("optional") is True:
+            err(
+                "DOWNSTREAM DALEK FLOOR OPTIONAL: swarm-torch-core/Cargo.toml curve25519-dalek "
+                "dependency must be non-optional",
+                "swarm-torch-core/Cargo.toml",
+            )
+        if isinstance(dalek_dep, dict) and dalek_dep.get("workspace") is True:
+            ws_dalek = ws_deps.get("curve25519-dalek")
+            req_str = ws_dalek.get("version", "") if isinstance(ws_dalek, dict) else str(ws_dalek or "")
+        elif isinstance(dalek_dep, dict):
+            req_str = str(dalek_dep.get("version", ""))
+        else:
+            req_str = str(dalek_dep)
+        if not is_dalek_req_safe(req_str):
+            err(
+                f"UNSAFE DOWNSTREAM DALEK FLOOR: swarm-torch-core curve25519-dalek requirement "
+                f"{req_str!r} does not enforce >= 5.1.0, < 6",
+                "swarm-torch-core/Cargo.toml",
+            )
+        else:
+            print(
+                f"ok   swarm-torch-core/Cargo.toml enforces direct downstream curve25519-dalek "
+                f"floor ({req_str!r})"
+            )
+
+# 4b. Inspect every curve25519-dalek entry across all 7+ lockfiles (zero affected copies permitted).
+for lf in ALL_LOCKFILES:
+    lf_path = pathlib.Path(lf)
+    if not lf_path.is_file():
+        err(f"missing lockfile {lf}", lf)
+        continue
+    raw = lf_path.read_bytes()
+    lf_sha = hashlib.sha256(raw).hexdigest()
+    try:
+        lock_doc = tomllib.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        err(f"failed to parse lockfile TOML: {exc}", lf)
+        continue
+
+    pkgs = lock_doc.get("package", [])
+    dalek_pkgs = [p for p in pkgs if p.get("name") == "curve25519-dalek"]
+    patched_copies = []
+    affected_copies = []
+
+    for p in dalek_pkgs:
+        ver = str(p.get("version", ""))
+        src = p.get("source")
+        chk = p.get("checksum")
+        if is_dalek_patched(ver):
+            if src != CRATES_IO_SOURCE or not isinstance(chk, str) or not re.fullmatch(r"[0-9a-f]{64}", chk):
+                err(
+                    f"patched curve25519-dalek {ver} in {lf} must come from crates.io with valid lowercase SHA-256 checksum",
+                    lf,
+                )
+            patched_copies.append((ver, chk))
+        else:
+            affected_copies.append(ver)
+            err(
+                f"AFFECTED DALEK FORBIDDEN: {lf} contains vulnerable curve25519-dalek {ver!r} "
+                f"(< 5.1.0 final; {DALEK_ADVISORY} is permanently retired under ADR-0026)",
+                lf,
+            )
+
+    patched_summary = ", ".join(f"{v} (patched)" for v, _ in patched_copies) or "none"
+    affected_summary = ", ".join(affected_copies) or "none"
+    print(
+        f"ok   {lf} sha256={lf_sha[:16]}... dalek_affected=[{affected_summary}] "
+        f"dalek_patched=[{patched_summary}]"
+    )
+
+# ---------------------------------------------------------------------------
+# Phase 5: Stable-build qualification & checked-in workflow/config audit
+# ---------------------------------------------------------------------------
+rustc_vv = os.environ.get("SWARMTORCH_POLICY_RUSTC_VV", "").strip()
+rustc_bin = os.environ.get("RUSTC", "").strip() or "rustc"
+if not rustc_vv:
+    try:
+        rustc_vv = subprocess.check_output(
+            [rustc_bin, "-vV"], text=True, stderr=subprocess.STDOUT
+        ).strip()
+    except Exception as exc:
+        err(f"failed to inspect effective rustc compiler identity via `{rustc_bin} -vV`: {exc}")
+
+if rustc_vv:
+    m_rel = re.search(r"^release:\s*(\S+)", rustc_vv, re.M)
+    m_host = re.search(r"^host:\s*(\S+)", rustc_vv, re.M)
+    m_commit = re.search(r"^commit-hash:\s*(\S+)", rustc_vv, re.M)
+    release = m_rel.group(1) if m_rel else ""
+    host = m_host.group(1) if m_host else "unknown"
+    commit = m_commit.group(1) if m_commit else "unknown"
+    # Qualified builds MUST use a stable release compiler (strict X.Y.Z, no -nightly/-beta/-dev).
+    if not re.fullmatch(r"\d+\.\d+\.\d+", release):
+        err(
+            f"UNSUPPORTED COMPILER QUALIFICATION: SwarmTorch CI requires a stable release compiler; "
+            f"active rustc release {release!r} is not a stable release channel (X.Y.Z)"
+        )
+    else:
+        print(
+            f"ok   effective compiler qualified stable: rustc {release} "
+            f"(host={host}, commit={commit[:12]})"
+        )
+
+rustc_bootstrap = os.environ.get("RUSTC_BOOTSTRAP", "").strip()
+if rustc_bootstrap:
+    err(
+        f"UNSUPPORTED BUILD OVERRIDE: RUSTC_BOOTSTRAP={rustc_bootstrap!r} is forbidden under "
+        f"SwarmTorch's stable-toolchain qualification policy"
+    )
+
+rustup_toolchain = os.environ.get("RUSTUP_TOOLCHAIN", "").strip()
+if rustup_toolchain and re.search(r"\b(?:nightly|beta|dev)\b", rustup_toolchain, re.I):
+    err(
+        f"UNSUPPORTED BUILD OVERRIDE: RUSTUP_TOOLCHAIN={rustup_toolchain!r} selects a non-stable "
+        f"toolchain under SwarmTorch's stable-toolchain qualification policy"
+    )
+
+FORBIDDEN_FLAG_PATTERNS = [
+    (
+        re.compile(
+            r"(?:^|[\s\x1f\"'=])--cfg(?:=|[\s\x1f]+|\\x1f)(?:\\?[\"'])?nightly(?:\\?[\"']|[\s\x1f]|$)"
+        ),
+        "--cfg nightly",
+    ),
+    (
+        re.compile(
+            r"curve25519_dalek_backend\s*=\s*(?:\\?[\"'])?(?:avx512|unstable_avx512)(?:\\?[\"'])?"
+        ),
+        "curve25519_dalek_backend=avx512/unstable_avx512",
+    ),
+]
+
+
+def check_flag_value(source_label: str, val: str, file_path: str | None = None) -> None:
+    for pat, label in FORBIDDEN_FLAG_PATTERNS:
+        if pat.search(val):
+            err(
+                f"UNSUPPORTED BUILD OVERRIDE: {source_label} enables forbidden {label} "
+                f"under SwarmTorch's stable-toolchain qualification policy",
+                file_path,
+            )
+
+
+flag_env_vars = [
+    k
+    for k in os.environ
+    if k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS")
+    or (k.startswith("CARGO_TARGET_") and k.endswith("_RUSTFLAGS"))
+]
+for k in sorted(flag_env_vars):
+    check_flag_value(f"environment variable {k}", os.environ.get(k, ""))
+
+
+def flatten_rustflags(val) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        return "\x1f".join(str(item) for item in val)
+    return ""
+
+
+cargo_cfg_candidates = sorted(
+    set(
+        [".cargo/config.toml", ".cargo/config"]
+        + posix_glob("swarm-torch*/.cargo/config.toml")
+        + posix_glob("swarm-torch*/.cargo/config")
+        + posix_glob("adapters/*/.cargo/config.toml")
+        + posix_glob("adapters/*/.cargo/config")
+    )
+)
+for cargo_cfg in cargo_cfg_candidates:
+    cp = pathlib.Path(cargo_cfg)
+    if not cp.is_file():
+        continue
+    try:
+        parsed_cfg = tomllib.loads(cp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        err(f"UNSUPPORTED BUILD CONFIG: failed to parse {cargo_cfg}: {exc}", cargo_cfg)
+        continue
+    build_tbl = parsed_cfg.get("build", {})
+    if isinstance(build_tbl, dict) and "rustflags" in build_tbl:
+        check_flag_value(
+            f"{cargo_cfg} [build].rustflags",
+            flatten_rustflags(build_tbl["rustflags"]),
+            cargo_cfg,
+        )
+    target_tbl = parsed_cfg.get("target", {})
+    if isinstance(target_tbl, dict):
+        for tname, tcfg in target_tbl.items():
+            if isinstance(tcfg, dict) and "rustflags" in tcfg:
+                check_flag_value(
+                    f"{cargo_cfg} [target.{tname}].rustflags",
+                    flatten_rustflags(tcfg["rustflags"]),
+                    cargo_cfg,
+                )
+    env_tbl = parsed_cfg.get("env", {})
+    if isinstance(env_tbl, dict):
+        for ek, ev in env_tbl.items():
+            raw_v = ev.get("value", "") if isinstance(ev, dict) else ev
+            sv = str(raw_v).strip()
+            if ek == "RUSTC_BOOTSTRAP" and sv:
+                err(
+                    f"UNSUPPORTED BUILD CONFIG: {cargo_cfg} [env].RUSTC_BOOTSTRAP={sv!r} is forbidden",
+                    cargo_cfg,
+                )
+            elif ek == "RUSTUP_TOOLCHAIN" and re.search(r"\b(?:nightly|beta|dev)\b", sv, re.I):
+                err(
+                    f"UNSUPPORTED BUILD CONFIG: {cargo_cfg} [env].RUSTUP_TOOLCHAIN={sv!r} is forbidden",
+                    cargo_cfg,
+                )
+            elif ek == "RUSTC" and sv:
+                err(
+                    f"UNSUPPORTED BUILD CONFIG: {cargo_cfg} [env].RUSTC={sv!r} overrides compiler identity",
+                    cargo_cfg,
+                )
+            elif "RUSTFLAGS" in ek:
+                check_flag_value(f"{cargo_cfg} [env].{ek}", sv, cargo_cfg)
+
+toolchain_files = sorted(
+    set(
+        ["rust-toolchain", "rust-toolchain.toml"]
+        + posix_glob("swarm-torch*/rust-toolchain")
+        + posix_glob("swarm-torch*/rust-toolchain.toml")
+        + posix_glob("adapters/*/rust-toolchain")
+        + posix_glob("adapters/*/rust-toolchain.toml")
+    )
+)
+for tc_file in toolchain_files:
+    tp = pathlib.Path(tc_file)
+    if not tp.is_file():
+        continue
+    tc_txt = tp.read_text(encoding="utf-8")
+    if re.search(r"\b(?:nightly|beta|dev)\b", tc_txt, re.I):
+        err(
+            f"UNSUPPORTED BUILD CONFIG: {tc_file} selects a non-stable toolchain channel",
+            tc_file,
+        )
+
+WORKFLOW_FORBIDDEN_PATTERNS = [
+    (
+        re.compile(r"^\s*toolchain:\s*[\"']?(?:nightly|beta|dev)\b", re.M),
+        "non-stable toolchain selection",
+    ),
+    (
+        re.compile(r"^\s*rust:\s*\[[^\]]*\b(?:nightly|beta|dev)\b", re.M),
+        "non-stable rust matrix entry",
+    ),
+    (
+        re.compile(r"^\s*-\s*[\"']?(?:nightly|beta|dev)(?:-[^\s\"']+)?[\"']?\s*$", re.M),
+        "non-stable matrix list entry",
+    ),
+    (
+        re.compile(r"\bRUSTUP_TOOLCHAIN\s*[:=]\s*[\"']?(?:nightly|beta|dev)\b"),
+        "non-stable RUSTUP_TOOLCHAIN override",
+    ),
+    (
+        re.compile(r"\brustup\s+(?:toolchain\s+install|default|override\s+set)\b[^\n]*\b(?:nightly|beta|dev)\b"),
+        "rustup non-stable toolchain command",
+    ),
+    (
+        re.compile(r"\bcargo\s+\+(?:nightly|beta|dev)\b"),
+        "cargo +nightly/+beta/+dev invocation",
+    ),
+    (
+        re.compile(r"--cfg(?:=|\s+|\\x1f)(?:\\?[\"'])?nightly\b"),
+        "--cfg nightly flag",
+    ),
+    (
+        re.compile(
+            r"curve25519_dalek_backend\s*=\s*(?:\\?[\"'])?(?:avx512|unstable_avx512)(?:\\?[\"'])?"
+        ),
+        "avx512 dalek backend override",
+    ),
+]
+for wf_path in workflow_files:
+    wf_txt = pathlib.Path(wf_path).read_text(encoding="utf-8")
+    for pat, label in WORKFLOW_FORBIDDEN_PATTERNS:
+        if pat.search(wf_txt):
+            err(
+                f"UNSUPPORTED CI QUALIFICATION: {wf_path} contains {label} incompatible with "
+                f"SwarmTorch's stable-toolchain qualification policy",
+                wf_path,
+            )
+    for line in wf_txt.splitlines():
+        ls = line.lstrip()
+        if not ls or ls.startswith("#"):
+            continue
+        if "RUSTC_BOOTSTRAP" not in ls:
+            continue
+        # Allow purely diagnostic echo lines that report `${RUSTC_BOOTSTRAP:-<unset>}`.
+        if re.match(r"^echo\b", ls) and "${RUSTC_BOOTSTRAP" in ls and not re.search(r"\bRUSTC_BOOTSTRAP\s*=", ls):
+            continue
+        if re.search(r"\bRUSTC_BOOTSTRAP\s*[:=]\s*[\"']?[^\"'\s}]+", ls):
+            err(
+                f"UNSUPPORTED CI QUALIFICATION: {wf_path} contains RUSTC_BOOTSTRAP assignment "
+                f"incompatible with SwarmTorch's stable-toolchain qualification policy",
+                wf_path,
+            )
+print(
+    f"ok   stable-build qualification verified across env, .cargo/config*, rust-toolchain*, and {len(workflow_files)} workflow(s)"
+)
+
+# ---------------------------------------------------------------------------
+# Phase 6: Every [[exemptions.<crate>]] in supply-chain/config.toml must appear in exemption-rationale.md
+# ---------------------------------------------------------------------------
+vet_cfg_path = pathlib.Path("supply-chain/config.toml")
+rationale_path = pathlib.Path("supply-chain/exemption-rationale.md")
+if not vet_cfg_path.is_file() or not rationale_path.is_file():
+    err("missing supply-chain/config.toml or supply-chain/exemption-rationale.md")
+else:
+    vet_cfg = tomllib.loads(vet_cfg_path.read_text(encoding="utf-8"))
+    rationale_txt = rationale_path.read_text(encoding="utf-8")
+    unrationed = 0
+    for crate, entries in vet_cfg.get("exemptions", {}).items():
+        for entry in entries:
+            ver = entry.get("version", "")
+            marker = f"`{crate}` (`{ver}`)"
+            if marker not in rationale_txt:
+                err(
+                    f"unrationed cargo-vet exemption: {crate} {ver}",
+                    str(rationale_path),
+                )
+                unrationed += 1
+    if unrationed == 0:
+        print(
+            f"ok   100% of supply-chain/config.toml exemptions are rationed in {rationale_path}"
+        )
+
+sys.exit(1 if errors else 0)
+PYEOF
+py_rc=$?
+set -e
+if [[ "$py_rc" -ne 0 ]]; then
+  fail=1
 fi
 
-unrationed=0
-while IFS=$'\t' read -r crate ver; do
-  [[ -z "$crate" ]] && continue
-  if ! grep -qF "\`${crate}\` (\`${ver}\`)" "$rationale_file"; then
-    echo "::error file=$rationale_file::unrationed cargo-vet exemption: ${crate} ${ver}"
-    unrationed=$((unrationed + 1))
-    fail=1
-  fi
-done < <(awk '
-  /^\[\[exemptions\./ {
-    crate=$0
-    sub(/^\[\[exemptions\./, "", crate)
-    sub(/\]\]$/, "", crate)
-    next
-  }
-  crate != "" && /^version[[:space:]]*=/ {
-    ver=$0
-    gsub(/^[^"]*"|".*$/, "", ver)
-    print crate "\t" ver
-    crate=""
-  }
-' supply-chain/config.toml)
-
-if [[ "$unrationed" -eq 0 ]]; then
-  echo "ok   100% of supply-chain/config.toml exemptions are rationed in ${rationale_file}"
+# ---------------------------------------------------------------------------
+# Phase 7: Offline negative-control cargo-deny fixtures (4-category + stale-exception)
+# ---------------------------------------------------------------------------
+if [[ "${SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES:-0}" == "1" ]]; then
+  echo "info skipping cargo-deny negative-control fixtures (SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1)"
+  exit "$fail"
 fi
 
-# 4. Negative-control cargo-deny policy fixture proving prohibited inputs fail all 4 check categories
 if [[ -z "${MSYSTEM:-}" ]] && command -v cargo-deny >/dev/null 2>&1; then
   CARGO_DENY_BIN="cargo-deny"
   tmpdir=$(mktemp -d)
@@ -144,7 +966,6 @@ else
 fi
 trap 'rm -rf "$tmpdir"' EXIT
 
-# Build a valid RFC 8089 file:// URI for PackageId across Unix (/tmp/...) and Windows (C:/...)
 tmp_uri_path="${tmp_native// /%20}"
 if [[ "$tmp_uri_path" == /* ]]; then
   tmp_file_uri="file://${tmp_uri_path}"
@@ -152,8 +973,9 @@ else
   tmp_file_uri="file:///${tmp_uri_path}"
 fi
 
-mkdir -p "$tmpdir/src"
-cat >"$tmpdir/Cargo.toml" <<'EOF'
+# Fixture A: 4-category negative control (vulnerability, unsound, copyleft license, wildcard, git source)
+mkdir -p "$tmpdir/neg/src"
+cat >"$tmpdir/neg/Cargo.toml" <<'EOF'
 [package]
 name = "neg-control-root"
 version = "0.1.0"
@@ -162,34 +984,62 @@ license = "MPL-2.0"
 
 [dependencies]
 prohibited-gpl = "1.0.0"
+bytes = "=1.11.0"
 tokio = "=1.49.0"
 lru = "=0.12.5"
 untrusted-git = "*"
 EOF
-echo "" >"$tmpdir/src/lib.rs"
+echo "" >"$tmpdir/neg/src/lib.rs"
 
-cat >"$tmpdir/metadata.json" <<EOF
+cat >"$tmpdir/neg/metadata.json" <<EOF
 {
   "packages": [
     {
       "name": "neg-control-root",
       "version": "0.1.0",
-      "id": "path+${tmp_file_uri}#0.1.0",
+      "id": "path+${tmp_file_uri}/neg#0.1.0",
       "license": "MPL-2.0",
       "license_file": null,
       "description": null,
       "source": null,
       "dependencies": [
         { "name": "prohibited-gpl", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1.0", "kind": null, "rename": null, "optional": false, "uses_default_features": true, "features": [], "target": null, "registry": null },
+        { "name": "bytes", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "=1.11.0", "kind": null, "rename": null, "optional": false, "uses_default_features": true, "features": [], "target": null, "registry": null },
         { "name": "tokio", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "=1.49.0", "kind": null, "rename": null, "optional": false, "uses_default_features": true, "features": [], "target": null, "registry": null },
         { "name": "lru", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "=0.12.5", "kind": null, "rename": null, "optional": false, "uses_default_features": true, "features": [], "target": null, "registry": null },
         { "name": "untrusted-git", "source": "git+https://example.invalid/evil.git#deadbeef", "req": "*", "kind": null, "rename": null, "optional": false, "uses_default_features": true, "features": [], "target": null, "registry": null }
       ],
-      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "neg_control_root", "src_path": "${tmp_native}/src/lib.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "neg_control_root", "src_path": "${tmp_native}/neg/src/lib.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
       "features": {},
-      "manifest_path": "${tmp_native}/Cargo.toml",
+      "manifest_path": "${tmp_native}/neg/Cargo.toml",
       "metadata": null,
       "publish": [],
+      "authors": [],
+      "categories": [],
+      "keywords": [],
+      "readme": null,
+      "repository": null,
+      "homepage": null,
+      "documentation": null,
+      "edition": "2021",
+      "links": null,
+      "default_run": null,
+      "rust_version": null
+    },
+    {
+      "name": "bytes",
+      "version": "1.11.0",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.11.0",
+      "license": "MIT",
+      "license_file": null,
+      "description": null,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "dependencies": [],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "bytes", "src_path": "${tmp_native}/neg/bytes.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "features": {},
+      "manifest_path": "${tmp_native}/neg/bytes/Cargo.toml",
+      "metadata": null,
+      "publish": null,
       "authors": [],
       "categories": [],
       "keywords": [],
@@ -211,9 +1061,9 @@ cat >"$tmpdir/metadata.json" <<EOF
       "description": null,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "dependencies": [],
-      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "prohibited_gpl", "src_path": "${tmp_native}/prohibited_gpl.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "prohibited_gpl", "src_path": "${tmp_native}/neg/prohibited_gpl.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
       "features": {},
-      "manifest_path": "${tmp_native}/prohibited_gpl/Cargo.toml",
+      "manifest_path": "${tmp_native}/neg/prohibited_gpl/Cargo.toml",
       "metadata": null,
       "publish": null,
       "authors": [],
@@ -237,9 +1087,9 @@ cat >"$tmpdir/metadata.json" <<EOF
       "description": null,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "dependencies": [],
-      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "tokio", "src_path": "${tmp_native}/tokio.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "tokio", "src_path": "${tmp_native}/neg/tokio.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
       "features": {},
-      "manifest_path": "${tmp_native}/tokio/Cargo.toml",
+      "manifest_path": "${tmp_native}/neg/tokio/Cargo.toml",
       "metadata": null,
       "publish": null,
       "authors": [],
@@ -263,9 +1113,9 @@ cat >"$tmpdir/metadata.json" <<EOF
       "description": null,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "dependencies": [],
-      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "lru", "src_path": "${tmp_native}/lru.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "lru", "src_path": "${tmp_native}/neg/lru.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
       "features": {},
-      "manifest_path": "${tmp_native}/lru/Cargo.toml",
+      "manifest_path": "${tmp_native}/neg/lru/Cargo.toml",
       "metadata": null,
       "publish": null,
       "authors": [],
@@ -289,9 +1139,9 @@ cat >"$tmpdir/metadata.json" <<EOF
       "description": null,
       "source": "git+https://example.invalid/evil.git#deadbeef",
       "dependencies": [],
-      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "untrusted_git", "src_path": "${tmp_native}/untrusted_git.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "untrusted_git", "src_path": "${tmp_native}/neg/untrusted_git.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
       "features": {},
-      "manifest_path": "${tmp_native}/untrusted_git/Cargo.toml",
+      "manifest_path": "${tmp_native}/neg/untrusted_git/Cargo.toml",
       "metadata": null,
       "publish": null,
       "authors": [],
@@ -307,20 +1157,22 @@ cat >"$tmpdir/metadata.json" <<EOF
       "rust_version": null
     }
   ],
-  "workspace_members": ["path+${tmp_file_uri}#0.1.0"],
-  "workspace_default_members": ["path+${tmp_file_uri}#0.1.0"],
+  "workspace_members": ["path+${tmp_file_uri}/neg#0.1.0"],
+  "workspace_default_members": ["path+${tmp_file_uri}/neg#0.1.0"],
   "resolve": {
     "nodes": [
       {
-        "id": "path+${tmp_file_uri}#0.1.0",
+        "id": "path+${tmp_file_uri}/neg#0.1.0",
         "dependencies": [
           "registry+https://github.com/rust-lang/crates.io-index#prohibited-gpl@1.0.0",
+          "registry+https://github.com/rust-lang/crates.io-index#bytes@1.11.0",
           "registry+https://github.com/rust-lang/crates.io-index#tokio@1.49.0",
           "registry+https://github.com/rust-lang/crates.io-index#lru@0.12.5",
           "git+https://example.invalid/evil.git#untrusted-git@0.1.0"
         ],
         "deps": [
           { "name": "prohibited_gpl", "pkg": "registry+https://github.com/rust-lang/crates.io-index#prohibited-gpl@1.0.0", "dep_kinds": [{ "kind": null, "target": null }] },
+          { "name": "bytes", "pkg": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.11.0", "dep_kinds": [{ "kind": null, "target": null }] },
           { "name": "tokio", "pkg": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.49.0", "dep_kinds": [{ "kind": null, "target": null }] },
           { "name": "lru", "pkg": "registry+https://github.com/rust-lang/crates.io-index#lru@0.12.5", "dep_kinds": [{ "kind": null, "target": null }] },
           { "name": "untrusted_git", "pkg": "git+https://example.invalid/evil.git#untrusted-git@0.1.0", "dep_kinds": [{ "kind": null, "target": null }] }
@@ -328,21 +1180,22 @@ cat >"$tmpdir/metadata.json" <<EOF
         "features": []
       },
       { "id": "registry+https://github.com/rust-lang/crates.io-index#prohibited-gpl@1.0.0", "dependencies": [], "deps": [], "features": [] },
+      { "id": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.11.0", "dependencies": [], "deps": [], "features": [] },
       { "id": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.49.0", "dependencies": [], "deps": [], "features": [] },
       { "id": "registry+https://github.com/rust-lang/crates.io-index#lru@0.12.5", "dependencies": [], "deps": [], "features": [] },
       { "id": "git+https://example.invalid/evil.git#untrusted-git@0.1.0", "dependencies": [], "deps": [], "features": [] }
     ],
-    "root": "path+${tmp_file_uri}#0.1.0"
+    "root": "path+${tmp_file_uri}/neg#0.1.0"
   },
-  "target_directory": "${tmp_native}/target",
+  "target_directory": "${tmp_native}/neg/target",
   "version": 1,
-  "workspace_root": "${tmp_native}",
+  "workspace_root": "${tmp_native}/neg",
   "metadata": null
 }
 EOF
 
 set +e
-neg_out=$("$CARGO_DENY_BIN" check --config deny.toml --metadata-path "$tmp_native/metadata.json" --disable-fetch 2>&1)
+neg_out=$("$CARGO_DENY_BIN" --manifest-path "$tmp_native/neg/Cargo.toml" check --config deny.toml --metadata-path "$tmp_native/neg/metadata.json" --disable-fetch 2>&1)
 neg_rc=$?
 set -e
 
@@ -351,15 +1204,154 @@ if [[ "$neg_rc" -eq 0 ]]; then
   echo "$neg_out"
   fail=1
 else
-  for expected in "advisories FAILED" "bans FAILED" "licenses FAILED" "sources FAILED" "RUSTSEC-2026-0386" "RUSTSEC-2026-0002"; do
+  neg_ok=1
+  for expected in \
+    "advisories FAILED" \
+    "bans FAILED" \
+    "licenses FAILED" \
+    "sources FAILED" \
+    "error[vulnerability]" \
+    "RUSTSEC-2026-0007" \
+    "error[unsound]" \
+    "RUSTSEC-2026-0386" \
+    "RUSTSEC-2026-0002" \
+    "error[rejected]" \
+    "GPL-3.0-only" \
+    "error[wildcard]" \
+    "error[source-not-allowed]" \
+    "untrusted-git"; do
     if ! grep -qF "$expected" <<<"$neg_out"; then
-      echo "::error::negative-control cargo-deny output missing expected enforcement marker: ${expected}"
+      echo "::error::negative-control cargo-deny output missing expected diagnostic marker: ${expected}"
       echo "$neg_out"
+      neg_ok=0
       fail=1
     fi
   done
-  if [[ "$fail" -eq 0 ]]; then
-    echo "ok   negative-control cargo-deny fixture failed all 4 gates (exit ${neg_rc}: advisories, bans, licenses, sources)"
+  if [[ "$neg_ok" -eq 1 ]]; then
+    echo "ok   negative-control cargo-deny fixture failed all 4 gates with exact diagnostics (exit ${neg_rc}: vulnerability, unsound, GPL license, wildcard, git source)"
+  fi
+fi
+
+# Fixture B: Unwaived RUSTSEC-2026-0620 negative control (vulnerable curve25519-dalek 5.0.0 MUST fail root deny.toml)
+mkdir -p "$tmpdir/dalek500/src"
+cat >"$tmpdir/dalek500/Cargo.toml" <<'EOF'
+[package]
+name = "dalek500-neg-root"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+
+[dependencies]
+curve25519-dalek = "=5.0.0"
+EOF
+echo "" >"$tmpdir/dalek500/src/lib.rs"
+
+cat >"$tmpdir/dalek500/metadata.json" <<EOF
+{
+  "packages": [
+    {
+      "name": "dalek500-neg-root",
+      "version": "0.1.0",
+      "id": "path+${tmp_file_uri}/dalek500#0.1.0",
+      "license": "MPL-2.0",
+      "license_file": null,
+      "description": null,
+      "source": null,
+      "dependencies": [
+        { "name": "curve25519-dalek", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "=5.0.0", "kind": null, "rename": null, "optional": false, "uses_default_features": true, "features": [], "target": null, "registry": null }
+      ],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "dalek500_neg_root", "src_path": "${tmp_native}/dalek500/src/lib.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "features": {},
+      "manifest_path": "${tmp_native}/dalek500/Cargo.toml",
+      "metadata": null,
+      "publish": [],
+      "authors": [],
+      "categories": [],
+      "keywords": [],
+      "readme": null,
+      "repository": null,
+      "homepage": null,
+      "documentation": null,
+      "edition": "2021",
+      "links": null,
+      "default_run": null,
+      "rust_version": null
+    },
+    {
+      "name": "curve25519-dalek",
+      "version": "5.0.0",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+      "license": "BSD-3-Clause",
+      "license_file": null,
+      "description": null,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "dependencies": [],
+      "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "curve25519_dalek", "src_path": "${tmp_native}/dalek500/curve25519_dalek.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+      "features": {},
+      "manifest_path": "${tmp_native}/dalek500/curve25519_dalek/Cargo.toml",
+      "metadata": null,
+      "publish": null,
+      "authors": [],
+      "categories": [],
+      "keywords": [],
+      "readme": null,
+      "repository": null,
+      "homepage": null,
+      "documentation": null,
+      "edition": "2021",
+      "links": null,
+      "default_run": null,
+      "rust_version": null
+    }
+  ],
+  "workspace_members": ["path+${tmp_file_uri}/dalek500#0.1.0"],
+  "workspace_default_members": ["path+${tmp_file_uri}/dalek500#0.1.0"],
+  "resolve": {
+    "nodes": [
+      {
+        "id": "path+${tmp_file_uri}/dalek500#0.1.0",
+        "dependencies": ["registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0"],
+        "deps": [{ "name": "curve25519_dalek", "pkg": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0", "dep_kinds": [{ "kind": null, "target": null }] }],
+        "features": []
+      },
+      { "id": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0", "dependencies": [], "deps": [], "features": [] }
+    ],
+    "root": "path+${tmp_file_uri}/dalek500#0.1.0"
+  },
+  "target_directory": "${tmp_native}/dalek500/target",
+  "version": 1,
+  "workspace_root": "${tmp_native}/dalek500",
+  "metadata": null
+}
+EOF
+
+set +e
+dalek500_out=$("$CARGO_DENY_BIN" --manifest-path "$tmp_native/dalek500/Cargo.toml" check --config deny.toml --metadata-path "$tmp_native/dalek500/metadata.json" --disable-fetch 2>&1)
+dalek500_rc=$?
+set -e
+
+if [[ "$dalek500_rc" -eq 0 ]]; then
+  echo "::error::unwaived RUSTSEC-2026-0620 cargo-deny fixture unexpectedly exited 0 for curve25519-dalek 5.0.0"
+  echo "$dalek500_out"
+  fail=1
+else
+  dalek500_ok=1
+  for expected in \
+    "advisories FAILED" \
+    "bans ok" \
+    "licenses ok" \
+    "sources ok" \
+    "error[vulnerability]" \
+    "RUSTSEC-2026-0620"; do
+    if ! grep -qF "$expected" <<<"$dalek500_out"; then
+      echo "::error::unwaived RUSTSEC-2026-0620 cargo-deny output missing expected diagnostic marker: ${expected}"
+      echo "$dalek500_out"
+      dalek500_ok=0
+      fail=1
+    fi
+  done
+  if [[ "$dalek500_ok" -eq 1 ]]; then
+    echo "ok   unwaived RUSTSEC-2026-0620 cargo-deny fixture failed specifically on curve25519-dalek 5.0.0 vulnerability (exit ${dalek500_rc})"
   fi
 fi
 

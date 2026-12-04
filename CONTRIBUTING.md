@@ -36,10 +36,10 @@ Substantial work—including new public traits/types, wire format changes, crypt
 
 **Process:**
 1. Open an **Architecture Proposal** issue (or email [swarmiclabs@gmail.com](mailto:swarmiclabs@gmail.com)) answering the **5-Question Alignment Brief**:
-   1. **Problem & Seam:** Which crate, module, and existing ADR contract (`ADR-0001`..`ADR-0025`) does this touch?
+   1. **Problem & Seam:** Which crate, module, and existing ADR contract (`ADR-0001`..`ADR-0026`) does this touch?
    2. **Invariants & Bounds:** What numerical, memory (`no_std` / `alloc`), and adversarial/fail-closed invariants must hold?
    3. **Producer $\rightarrow$ Consumer Trace:** How does data flow across admission, authentication, persistence/state transition, and consumer verification?
-   4. **Target Profile Impact:** How does this affect `embedded_min`, `embedded_alloc`, and `edge_std` profiles and MSRV (`1.75` core/models/net floor)?
+   4. **Target Profile Impact:** How does this affect `embedded_min`, `embedded_alloc`, and `edge_std` profiles and MSRV (`1.85` workspace floor, `ADR-0026`)?
    5. **Verification Plan:** What deterministic unit, property, and adversarial regression tests will prove conformance?
 2. Wait for a maintainer to ratify the scope and assign an ADR or roadmap slice before submitting implementation PRs.
 
@@ -97,7 +97,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Full workspace test suite
 cargo test --workspace
 
-# Embedded portability checks (MSRV 1.75 compatible)
+# Embedded portability checks (MSRV 1.85 compatible)
 cargo check -p swarm-torch-core --no-default-features
 cargo check -p swarm-torch-core --no-default-features --features alloc
 cargo check -p swarm-torch-models --no-default-features

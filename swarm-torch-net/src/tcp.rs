@@ -865,7 +865,7 @@ impl TcpTransport {
             let is_empty = state
                 .streams
                 .get(&self.local_addr)
-                .map_or(true, VecDeque::is_empty);
+                .is_none_or(VecDeque::is_empty);
             if is_empty {
                 state
                     .waiters

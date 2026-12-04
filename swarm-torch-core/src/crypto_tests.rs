@@ -836,3 +836,151 @@ fn gradient_validator_fails_closed_on_nan_and_negative_thresholds() {
         );
     }
 }
+
+fn decode_hex_bytes<const N: usize>(hex: &str) -> [u8; N] {
+    assert_eq!(hex.len(), N * 2);
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        let hi = match bytes[2 * i] {
+            b'0'..=b'9' => bytes[2 * i] - b'0',
+            b'a'..=b'f' => bytes[2 * i] - b'a' + 10,
+            _ => panic!("invalid hex digit"),
+        };
+        let lo = match bytes[2 * i + 1] {
+            b'0'..=b'9' => bytes[2 * i + 1] - b'0',
+            b'a'..=b'f' => bytes[2 * i + 1] - b'a' + 10,
+            _ => panic!("invalid hex digit"),
+        };
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    out
+}
+
+/// Golden pre-migration compatibility test (`ADR-0026`):
+/// Every hex vector below was captured verbatim from commit `29f4b7ef` running
+/// `ed25519-dalek 2.1.1` + `curve25519-dalek 4.1.3`. Under `ed25519-dalek 3.0.0` +
+/// `curve25519-dalek 5.1.0`, SwarmTorch MUST derive the identical public key, `PeerId`,
+/// and `session_id`, strictly verify every pre-migration signature, reproduce identical
+/// deterministic RFC 8032 signature bytes, expose `Signature::to_dalek()` cleanly, and
+/// reject 1-bit tampering.
+#[test]
+fn dalek3_verifies_and_reproduces_29f4b7ef_pre_migration_golden_vectors() {
+    let expected_pk: [u8; 32] =
+        decode_hex_bytes("29e5833a915a6429a4e3a7948475c338ef436eb82be89c92f059704403db9d55");
+    let expected_peer_id: [u8; 32] =
+        decode_hex_bytes("a1d577350a959ecd921460e0ed89bd14c1d88583028bb71b7088885da5b55105");
+    let expected_session_id: [u8; 32] =
+        decode_hex_bytes("45c4285a9da6cac4f281ef1553517e0c4e6bd476ffbe466d8410f88c40fe7ee9");
+    let golden_sig_v0 = Signature::from_bytes(decode_hex_bytes(
+        "21a190e4b3638e263a6aa3a1876a39819203f6bb9cbc66d9e605005fefa9a76665d3f528bf5ddc231bab0884c6b2b9ff930d6199b4b25adb2b6f65665a283f09",
+    ));
+    let golden_sig_v1 = Signature::from_bytes(decode_hex_bytes(
+        "16f5f5d7d789d3dfc6c135f81497c6a98db8db5367c8b1a425e68893dedb332dc310785be58bd89cfc6827f814a47f4493454e465eedcf1ba03c222f284cf700",
+    ));
+    let golden_sig_v2 = Signature::from_bytes(decode_hex_bytes(
+        "4025391e42a5cea83f292b9b37694f329436bd33badbc768ad9d094103610fcc46b4eb01c0fa0aaad6be3fe57f5feb8eea986ce27274928d28e194580bc9ca0c",
+    ));
+    let golden_sig_hs_v2 = Signature::from_bytes(decode_hex_bytes(
+        "3ac3c8d3461673a10418837feee5a1918650a0c2b36a70e8725752f708b8ad9efe4df43798eb670e0848d8cc65c7678f2caf1ac88c7b48ba0ee1d2a531c4450a",
+    ));
+
+    let kp = KeyPair::from_seed([0xA5u8; 32]).expect("non-zero seed");
+    assert_eq!(kp.public_key(), &expected_pk);
+    assert_eq!(kp.peer_id().as_bytes(), &expected_peer_id);
+
+    let auth = MessageAuth::new(kp.clone());
+    let swarm_id = [0x11u8; 16];
+    let run_id_bytes = [0x22u8; 16];
+    let policy_digest = [0x33u8; 32];
+    let payload = b"swarmtorch-29f4b7ef-pre-dalek3-golden-payload";
+
+    // v0 envelope
+    assert!(MessageAuth::verify(
+        &expected_pk,
+        (0, 1),
+        7,
+        42,
+        1_700_000_000,
+        payload,
+        &golden_sig_v0
+    )
+    .is_ok());
+    assert_eq!(
+        auth.sign((0, 1), 7, 42, 1_700_000_000, payload),
+        golden_sig_v0
+    );
+
+    // v1 envelope
+    let ctx_v1 = EnvelopeContextV1 {
+        version: (0, 2),
+        swarm_instance_id: swarm_id,
+        session_epoch: 1,
+        round_id: 3,
+        message_type: 7,
+        sequence: 42,
+        timestamp: 1_700_000_000,
+    };
+    assert!(MessageAuth::verify_v1(&expected_pk, &ctx_v1, payload, &golden_sig_v1).is_ok());
+    assert_eq!(auth.sign_v1(&ctx_v1, payload), golden_sig_v1);
+
+    // session handshake v2
+    let recv_peer = KeyPair::from_seed([0x5Au8; 32]).unwrap().peer_id();
+    let challenge_v2 = SessionHandshakeChallengeV2 {
+        swarm_instance_id: swarm_id,
+        run_id: run_id_bytes,
+        policy_digest,
+        receiver_peer: recv_peer,
+        sender_peer: kp.peer_id(),
+        requested_epoch: 1,
+        initial_sequence: 1,
+        receiver_nonce: [0x77u8; 32],
+        issued_at_secs: 1_700_000_000,
+    };
+    let session_id = challenge_v2.derive_session_id().unwrap();
+    assert_eq!(session_id, expected_session_id);
+    assert!(MessageAuth::verify_session_handshake_v2(
+        &expected_pk,
+        &challenge_v2,
+        &golden_sig_hs_v2
+    )
+    .is_ok());
+    assert_eq!(
+        auth.sign_session_handshake_v2(&challenge_v2).unwrap(),
+        golden_sig_hs_v2
+    );
+
+    // v2 envelope
+    let ctx_v2 = EnvelopeContextV2 {
+        version: (0, 3),
+        swarm_instance_id: swarm_id,
+        run_id: run_id_bytes,
+        session_epoch: 1,
+        session_id,
+        round_id: 3,
+        message_type: 7,
+        sequence: 42,
+        timestamp: 1_700_000_000,
+    };
+    assert!(MessageAuth::verify_v2(&expected_pk, &ctx_v2, payload, &golden_sig_v2).is_ok());
+    assert_eq!(auth.sign_v2(&ctx_v2, payload), golden_sig_v2);
+
+    // Signature::to_dalek() exposes ed25519-dalek 3.x Signature with identical bytes
+    let dalek_sig: ed25519_dalek::Signature = golden_sig_v2.to_dalek().unwrap();
+    assert_eq!(&dalek_sig.to_bytes(), golden_sig_v2.as_bytes());
+
+    // Strict tamper rejection on pre-migration signatures
+    let mut bad_sig_bytes = *golden_sig_v2.as_bytes();
+    bad_sig_bytes[63] ^= 0x01;
+    assert_eq!(
+        MessageAuth::verify_v2(
+            &expected_pk,
+            &ctx_v2,
+            payload,
+            &Signature::from_bytes(bad_sig_bytes),
+        ),
+        Err(CryptoError::VerificationFailed)
+    );
+}

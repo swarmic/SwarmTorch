@@ -9,7 +9,7 @@ unmaintained = "all"
 unsound = "all"
 unused-ignored-advisory = "deny"
 # Root workspace maintains zero advisory ignores.
-# Retired history: RUSTSEC-2025-0141 (Wave 9), RUSTSEC-2026-0441 (17A-2), RUSTSEC-2026-0386 (17A-3, tokio >= 1.53.3).
+# Retired history: RUSTSEC-2025-0141 (Wave 9), RUSTSEC-2026-0441 (17A-2), RUSTSEC-2026-0386 (17A-3, tokio >= 1.53.3), RUSTSEC-2026-0620 (ADR-0026, ed25519-dalek 3.0.0 + curve25519-dalek >= 5.1.0).
 ignore = []
 
 [licenses]

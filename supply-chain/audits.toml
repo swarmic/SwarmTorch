@@ -7,11 +7,23 @@ criteria = "safe-to-deploy"
 version = "0.10.3"
 notes = "Wave 17 (17B-3b / AF-1 A1) first-party registry inspection of aes-gcm 0.10.3 (MIT OR Apache-2.0, MSRV 1.56, RustCrypto NCC Group Dec 2019 / Feb 2020 implementation lineage review): verified decrypt_in_place_detached checks tag via subtle::ConstantTimeEq before applying CTR keystream (RUSTSEC-2023-0096 patched) and zeroizes ghash_key under zeroize feature; aes/ghash/polyval zeroize unified explicitly; residual polyval 0.6.2 ManuallyDrop state remanence tracked in exemption-rationale.md"
 
+[[audits.curve25519-dalek]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "5.1.0"
+notes = "Wave 17 (ADR-0026 Option A) first-party registry inspection of curve25519-dalek 5.1.0 (BSD-3-Clause, #![no_std], Rust 1.85.0 MSRV): directly verified RUSTSEC-2026-0620 fix in src/backend/vector/ifma/field.rs:184-195 (negate_lazy bias increased to p_times(32) = 32p) and regression test in ifma/field.rs:860-898; verified zeroize feature propagation and bit-exact RFC 8032 compatibility against pre-migration 29f4b7ef golden vectors"
+
 [[audits.ed25519-dalek]]
 who = "swarmic <swarmflow.io@gmail.com>"
 criteria = "safe-to-deploy"
 version = "2.1.1"
-notes = "Wave 8.1 critical-crypto first-party audit baseline"
+notes = "Wave 8.1 critical-crypto first-party audit baseline (retained as historical record after ADR-0026 upgrade to 3.0.0)"
+
+[[audits.ed25519-dalek]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "3.0.0"
+notes = "Wave 17 (ADR-0026 Option A) first-party registry inspection of ed25519-dalek 3.0.0 (BSD-3-Clause, #![no_std], zero unsafe blocks in src/, Rust 1.85 MSRV): verified ZeroizeOnDrop on SigningKey (src/signing.rs:726) and ExpandedSecretKey (src/hazmat.rs:76), strict verification rejecting small-order R/public keys and non-canonical s in VerifyingKey::verify_strict (src/verifying.rs:367-390), and bit-exact verification/reproduction of pre-migration 29f4b7ef envelopes, manifests, and DP authority journals/anchors"
 
 [[audits.fs4]]
 who = "swarmic <swarmflow.io@gmail.com>"
@@ -48,3 +60,9 @@ who = "swarmic <swarmflow.io@gmail.com>"
 criteria = "safe-to-deploy"
 version = "0.10.9"
 notes = "Wave 8.1 critical-crypto first-party audit baseline"
+
+[[audits.sha2]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "0.11.0"
+notes = "Wave 17 (ADR-0026 Option A) first-party registry inspection of sha2 0.11.0 (MIT OR Apache-2.0, #![no_std], Rust 1.85 MSRV, zero RustSec advisories; SHA-512 digest backend for ed25519-dalek 3.0.0): verified RFC 8032 signature parity with sha2 0.10.9 across pre-migration 29f4b7ef golden vectors"

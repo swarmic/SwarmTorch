@@ -69,10 +69,9 @@ This matrix prevents aspirational scope creep. It is grounded against `ADRs.md` 
 | Python | Optional, bounded Python interop | Evidence: ADR-0009 | Planned | Keep separate crate boundary |
 | Supply chain | Dependency/license/source policy configs | Evidence: SECURITY.md, deny.toml, adapters/*/deny.toml, supply-chain/, .github/workflows/rust.yml, .github/scripts/check-supply-chain-policy.sh | Implemented | `cargo deny` (root `--all-features --locked` + 6 per-adapter configs), `cargo audit` (all 7 lockfiles), `cargo vet --locked`, and negative-control policy gate are all CI-blocking |
 
-MSRV policy is currently tiered by crate:
-- `swarm-torch-core`, `swarm-torch-models`, `swarm-torch-net`, and `swarm-torch-runtime` (`no_std` / `alloc`) are validated on Rust `1.75` in CI.
-- Top-level `swarm-torch` is validated on Rust `1.81` in CI.
-- Standalone adapters under `adapters/` declare per-adapter MSRVs validated in CI (`wasm`: `1.86`, `mcp`: `1.88`, `zenoh`: `1.88`, `iroh`: `1.91`, `backends`: `1.92`).
+MSRV policy is tiered between the root workspace and isolated adapters (`ADR-0026`):
+- All five root workspace crates (`swarm-torch-core`, `swarm-torch-models`, `swarm-torch-net`, `swarm-torch-runtime`, and `swarm-torch`) declare uniform `rust-version = "1.85"` (`edition = "2021"`) and are validated on Rust `1.85` in CI.
+- Standalone adapters under `adapters/` declare per-adapter MSRVs validated in CI (`wasm`: `1.86`, `embassy`: `1.88`, `mcp`: `1.88`, `zenoh`: `1.88`, `iroh`: `1.91`, `backends`: `1.92`).
 
 ## Abstract
 
@@ -321,7 +320,7 @@ SwarmTorch defines a `SwarmRuntime` trait and feature-gated implementations:
 
 - `tokio` runtime wrapper (`TokioRuntime`, usable today)
 - `MockRuntime` deterministic FIFO task/timer scheduler (`#[cfg(feature = "std")]`; under `no_std`/`alloc`, provides `PortableU64Clock` + immediate-advance `sleep` while `try_spawn` returns `Err(SpawnError::ExecutorSpawnerRequired)`)
-- `embassy` runtime wrapper (`EmbassyRuntime` backed by `embassy_time::{Instant, Timer}` and `EmbassyRuntime::try_spawn_task` over `embassy_executor::SendSpawner`, verified on `thumbv6m`/`thumbv7em` and `embassy_executor_integration`; gated on `embassy` feature and outside the Rust 1.75 `embassy` feature check)
+- `embassy` runtime adapter (`adapters/swarm-torch-runtime-embassy`, MSRV `1.88`, `EmbassyRuntime` backed by `embassy-executor 0.10.0` / `embassy-time 0.5.1` / `heapless 0.9.4`, verified on `thumbv6m`/`thumbv7em` and `embassy_executor_integration`, isolated outside root `Cargo.lock`)
 
 Evidence: swarm-torch-runtime/src/lib.rs
 
@@ -465,10 +464,9 @@ Evidence: ADR-0016.
 
 ### MSRV (Current)
 
-MSRV is tiered by crate and enforced in `.github/workflows/rust.yml`:
-- Workspace `[workspace.package].rust-version` is **1.75** (`swarm-torch-core`, `swarm-torch-models`, `swarm-torch-net`, and `swarm-torch-runtime` `no_std`/`alloc` verified on `1.75`).
-- Top-level `swarm-torch` declares `rust-version = "1.81"` (verified on `1.81`).
-- Standalone `adapters/*` declare per-adapter MSRVs verified in CI (`wasm`: `1.86`, `mcp`: `1.88`, `zenoh`: `1.88`, `iroh`: `1.91`, `backends`: `1.92`).
+MSRV is enforced in `.github/workflows/rust.yml` (`ADR-0026`):
+- Workspace `[workspace.package].rust-version` is **1.85** (`swarm-torch-core`, `swarm-torch-models`, `swarm-torch-net`, `swarm-torch-runtime`, and `swarm-torch` verified on `1.85`, with `no_std`/`alloc` and bare-metal targets checked).
+- Standalone `adapters/*` declare per-adapter MSRVs verified in CI (`wasm`: `1.86`, `embassy`: `1.88`, `mcp`: `1.88`, `zenoh`: `1.88`, `iroh`: `1.91`, `backends`: `1.92`).
 
 Evidence: Cargo.toml, swarm-torch/Cargo.toml, adapters/*/Cargo.toml, .github/workflows/rust.yml
 
@@ -646,8 +644,8 @@ SwarmTorch distinguishes between **normative protocol invariants** (enforced acr
 
 | Profile | Target Hardware & Runtime Tier | Typical RAM & Compiler Profile | Codec-Visible Frame / Carrier | `round_timeout_ms` | `min_quorum_ratio` (subject to $n, f, m$ check) | `max_staleness_rounds` | `FedAsyncStalenessDescriptorV1` / `StalenessWeightingPolicy` | Recommended Aggregator & Compressor |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
-| **`EmbeddedLora`** (`no_std + alloc`, Experimental until `P2-06` 6-gate firmware conformance passes) | ARM Cortex-M4/M7, ESP32-C3/S3 (`EmbassyRuntime` + explicit wall-clock or session-lease provider) | 64 KiB – 512 KiB SRAM; verified Rust `1.75` core/models/net | LoRa (`250B` frame $\implies 234\text{B}$ stride), BLE ATT (`247B` MTU $\implies 244\text{B}$ notification / $228\text{B}$ stride), `max_chunks = 256` (~58–59 KiB cap) | `120_000` | `0.30` (re-verified against $2f+3$) | `16` | Polynomial ($a = 0.5$, `hinge = 0`) | `CenteredClipping` ($\mathcal{O}(Lnd)$ time, $\mathcal{O}(d)$ scratch) + `ClassicResidual(SharedSeedSparse)` |
-| **`TacticalMesh`** (`std` Edge / Gateway) | Jetson Orin Nano, Raspberry Pi 5, ROS 2 Robot (`TokioRuntime` `rt,time`) | 512 MiB – 8 GiB; adapter-specific compiler floor (`1.75` core crates, `1.81` `swarm-torch`, `1.86`–`1.92` standalone adapters) | UDP Gossip (`1200B` frame $\implies 1184\text{B}$ stride), `swarm-torch-transport-zenoh`, `swarm-torch-transport-iroh` (1-RTT QUIC stream) | `15_000` | `0.50` (re-verified against $B, f_B$) | `5` | Hinge ($a = 0.5$, `hinge_threshold_rounds = 2`) | Conservative `$s$-Bucketing` ($n \bmod s = 0, f_B = \min(f, B)$) + One-Pass `Multi-Krum` ($1 \le m \le B - f_B - 2$) + `ClassicResidual` |
+| **`EmbeddedLora`** (`no_std + alloc`, Experimental until `P2-06` 6-gate firmware conformance passes) | ARM Cortex-M4/M7, ESP32-C3/S3 (`EmbassyRuntime` + explicit wall-clock or session-lease provider) | 64 KiB – 512 KiB SRAM; verified Rust `1.85` core/models/net (`1.88` Embassy adapter) | LoRa (`250B` frame $\implies 234\text{B}$ stride), BLE ATT (`247B` MTU $\implies 244\text{B}$ notification / $228\text{B}$ stride), `max_chunks = 256` (~58–59 KiB cap) | `120_000` | `0.30` (re-verified against $2f+3$) | `16` | Polynomial ($a = 0.5$, `hinge = 0`) | `CenteredClipping` ($\mathcal{O}(Lnd)$ time, $\mathcal{O}(d)$ scratch) + `ClassicResidual(SharedSeedSparse)` |
+| **`TacticalMesh`** (`std` Edge / Gateway) | Jetson Orin Nano, Raspberry Pi 5, ROS 2 Robot (`TokioRuntime` `rt,time`) | 512 MiB – 8 GiB; uniform `1.85` workspace floor (`1.86`–`1.92` standalone adapters) | UDP Gossip (`1200B` frame $\implies 1184\text{B}$ stride), `swarm-torch-transport-zenoh`, `swarm-torch-transport-iroh` (1-RTT QUIC stream) | `15_000` | `0.50` (re-verified against $B, f_B$) | `5` | Hinge ($a = 0.5$, `hinge_threshold_rounds = 2`) | Conservative `$s$-Bucketing` ($n \bmod s = 0, f_B = \min(f, B)$) + One-Pass `Multi-Krum` ($1 \le m \le B - f_B - 2$) + `ClassicResidual` |
 | **`ClusterFast`** (`std` Server/Cloud) | x86_64 / ARM64 Host (`TokioRuntime` + `swarm-torch-backends`) | $\ge 16$ GiB | Length-prefixed TCP (`u32_le(len)`), Iroh 1-RTT QUIC, Zenoh | `2_000` | `0.80` (re-verified against $4f_B+3$) | `1` | Constant ($a = 0.0$) | Conservative `$s$-Bucketing` + `Bulyan` (`BulyanProfile::IterativeKrumV1`) + `ClassicResidual` / synchronized `EF21` |
 
 Evidence: ADR-0002, ADR-0003, ADR-0019, ADR-0021, ADR-0022, ADR-0023.  

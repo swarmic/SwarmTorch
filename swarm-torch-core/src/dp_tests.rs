@@ -2003,9 +2003,9 @@ fn wave17b1_outward_composition_tiny_step_fractional_balle_zero_and_t_max() {
     let enc = compute_round_rdp_schedule_enclosure_v2(0.05, 1.2).unwrap();
     let rho_2 = enc.orders[3];
     let rho_3 = enc.orders[5];
-    for slot in 0..3 {
-        assert!(enc.orders[slot] <= rho_2);
-        assert!(enc.orders[slot] > 0.0);
+    for &order in enc.orders.iter().take(3) {
+        assert!(order <= rho_2);
+        assert!(order > 0.0);
     }
     assert!(enc.orders[4] >= (rho_2 + 2.0 * rho_3) / 3.0);
 

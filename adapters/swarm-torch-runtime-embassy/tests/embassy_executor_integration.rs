@@ -10,6 +10,8 @@ use swarm_torch_runtime_embassy::{
 };
 
 struct NoopWake;
+// Separate allocations preserve distinct timer-queue identities.
+#[allow(unknown_lints, clippy::manual_noop_waker)]
 impl Wake for NoopWake {
     fn wake(self: Arc<Self>) {}
 }
@@ -113,6 +115,7 @@ fn embassy_sleep_and_try_sleep_handle_nonzero_instant_overflow_and_max_horizon_w
     // Zero-duration sleep completes after Embassy Timer's single-yield contract (distinct waker
     // avoids `Waker::will_wake` collision with `max_sleep` in the host generic timer queue).
     let zero_waker = Waker::from(Arc::new(NoopWake));
+    assert!(!waker.will_wake(&zero_waker));
     let mut zero_cx = Context::from_waker(&zero_waker);
     let mut zero_sleep = rt
         .try_sleep(Duration::ZERO)

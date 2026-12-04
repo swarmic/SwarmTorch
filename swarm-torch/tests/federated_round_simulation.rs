@@ -880,12 +880,7 @@ fn scenario_6_cas_cache_hit_bypass_tamper_rejection_and_post_seal_fence() {
 }
 
 fn futures_poll_ready<F: core::future::Future>(fut: F) -> F::Output {
-    struct NoopWake;
-    impl std::task::Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
-    let waker = std::task::Waker::from(Arc::new(NoopWake));
-    let mut cx = std::task::Context::from_waker(&waker);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let pinned = core::pin::pin!(fut);
     match pinned.poll(&mut cx) {
         core::task::Poll::Ready(out) => out,

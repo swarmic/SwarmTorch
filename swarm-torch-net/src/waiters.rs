@@ -2,22 +2,9 @@
 
 use core::task::Waker;
 use std::collections::VecDeque;
-#[cfg(feature = "tcp-transport")]
-use std::sync::Arc;
-#[cfg(feature = "tcp-transport")]
-use std::task::Wake;
 
 /// Hard bound on distinct queued wakers per virtual endpoint queue.
 const MAX_QUEUED_WAITERS: usize = 256;
-
-/// Safe no-op waker target used only for synchronous non-blocking polls on promoted Tokio sockets.
-#[cfg(feature = "tcp-transport")]
-pub(crate) struct NoopWake;
-
-#[cfg(feature = "tcp-transport")]
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
-}
 
 /// Bounded deduplicated FIFO of async task [`Waker`] handles.
 #[derive(Debug, Default)]

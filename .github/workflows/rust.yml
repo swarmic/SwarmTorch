@@ -431,7 +431,7 @@ jobs:
           echo "| :--- | :--- | ---: |" >> "$GITHUB_STEP_SUMMARY"
           for entry in $LANES; do
             lane="${entry%%=*}"; outcome="${entry#*=}"
-            passed=$(grep -ohE 'test result: ok\. [0-9]+ passed' "$RUNNER_TEMP/$lane.log" 2>/dev/null | awk '{s += $4} END {print s + 0}')
+            passed=$(grep -ohE 'test result: ok\. [0-9]+ passed' "$RUNNER_TEMP/$lane.log" 2>/dev/null | awk '{s += $4} END {print s + 0}') || passed=0
             echo "| $lane | ${outcome:-missing} | $passed |" >> "$GITHUB_STEP_SUMMARY"
             if [[ "$outcome" != "success" ]]; then
               echo "::error::adapter lane '$lane' did not succeed (outcome: ${outcome:-missing})"; fail=1

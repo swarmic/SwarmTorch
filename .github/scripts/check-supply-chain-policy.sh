@@ -1195,7 +1195,7 @@ cat >"$tmpdir/neg/metadata.json" <<EOF
 EOF
 
 set +e
-neg_out=$("$CARGO_DENY_BIN" --manifest-path "$tmp_native/neg/Cargo.toml" check --config deny.toml --metadata-path "$tmp_native/neg/metadata.json" --disable-fetch 2>&1)
+neg_out=$("$CARGO_DENY_BIN" --color never --manifest-path "$tmp_native/neg/Cargo.toml" check --config deny.toml --metadata-path "$tmp_native/neg/metadata.json" --disable-fetch 2>&1)
 neg_rc=$?
 set -e
 
@@ -1326,7 +1326,7 @@ cat >"$tmpdir/dalek500/metadata.json" <<EOF
 EOF
 
 set +e
-dalek500_out=$("$CARGO_DENY_BIN" --manifest-path "$tmp_native/dalek500/Cargo.toml" check --config deny.toml --metadata-path "$tmp_native/dalek500/metadata.json" --disable-fetch 2>&1)
+dalek500_out=$("$CARGO_DENY_BIN" --color never --manifest-path "$tmp_native/dalek500/Cargo.toml" check --config deny.toml --metadata-path "$tmp_native/dalek500/metadata.json" --disable-fetch 2>&1)
 dalek500_rc=$?
 set -e
 

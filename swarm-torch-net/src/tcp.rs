@@ -1112,8 +1112,7 @@ impl TcpTransport {
                         }
                         #[cfg(feature = "tcp-transport")]
                         OsTcpListenerSlot::Tokio(listener) => {
-                            let waker = std::task::Waker::from(Arc::new(crate::waiters::NoopWake));
-                            let mut cx = Context::from_waker(&waker);
+                            let mut cx = Context::from_waker(std::task::Waker::noop());
                             for _ in 0..max_accept_batch {
                                 match listener.poll_accept(&mut cx) {
                                     Poll::Ready(Ok((stream, remote_addr))) => {

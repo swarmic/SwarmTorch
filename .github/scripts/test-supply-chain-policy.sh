@@ -90,7 +90,8 @@ expect_fail() {
 # Case 1: Positive baseline + real offline cargo-deny 4-category & unwaived RUSTSEC-2026-0620 fixtures
 sb_pos="$TMP_BASE/pos"
 seed_sandbox "$sb_pos"
-if ! pos_out="$(SWARMTORCH_POLICY_ROOT="$sb_pos" \
+if ! pos_out="$(CARGO_TERM_COLOR=always \
+  SWARMTORCH_POLICY_ROOT="$sb_pos" \
   SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
   SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=0 \
   bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh" 2>&1)"; then

@@ -914,13 +914,7 @@ pub mod mock_runtime {
         fn mock_sleep_future_repoll_after_completion_zero_limits_and_same_deadline_fifo() {
             use core::sync::atomic::{AtomicUsize, Ordering};
 
-            struct NoopWake;
-            impl Wake for NoopWake {
-                fn wake(self: Arc<Self>) {}
-            }
-
-            let waker = Waker::from(Arc::new(NoopWake));
-            let mut cx = Context::from_waker(&waker);
+            let mut cx = Context::from_waker(Waker::noop());
 
             // (0, 0) zero limits: non-zero sleep fails capacity check; zero sleep completes without slot.
             let zero_rt = MockRuntime::with_deterministic_scheduler_limits(0, 0);
@@ -1087,10 +1081,6 @@ pub mod mock_runtime {
         fn mock_runtime_id_overflow_guards_reject_without_wraparound() {
             use core::sync::atomic::{AtomicUsize, Ordering};
 
-            struct NoopWake;
-            impl Wake for NoopWake {
-                fn wake(self: Arc<Self>) {}
-            }
             struct DropFlag(Arc<AtomicUsize>);
             impl Drop for DropFlag {
                 fn drop(&mut self) {
@@ -1099,8 +1089,7 @@ pub mod mock_runtime {
             }
 
             let rt = MockRuntime::with_deterministic_scheduler_limits(4, 4);
-            let waker = Waker::from(Arc::new(NoopWake));
-            let mut cx = Context::from_waker(&waker);
+            let mut cx = Context::from_waker(Waker::noop());
 
             // Existing timer (id 1) and task (id 1) must stay intact when counters hit u64::MAX.
             let mut first_timer = Box::pin(rt.sleep(Duration::from_millis(50)));
@@ -1180,18 +1169,10 @@ pub mod mock_runtime {
         fn mock_runtime_no_std_alloc_sleep_future_completes_once_and_idempotent_on_repoll() {
             extern crate alloc;
             use alloc::boxed::Box;
-            use alloc::sync::Arc;
-            use alloc::task::Wake;
             use core::task::{Context, Poll, Waker};
 
-            struct NoopWake;
-            impl Wake for NoopWake {
-                fn wake(self: Arc<Self>) {}
-            }
-
             let rt = MockRuntime::new();
-            let waker = Waker::from(Arc::new(NoopWake));
-            let mut cx = Context::from_waker(&waker);
+            let mut cx = Context::from_waker(Waker::noop());
 
             let mut fut = Box::pin(rt.sleep(Duration::from_millis(25)));
             assert_eq!(rt.now(), 25);

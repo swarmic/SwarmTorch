@@ -39,8 +39,22 @@ postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 tokio = { version = "1.53.3", default-features = false }
 
 # Cryptography
-ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["alloc", "zeroize"] }
 sha2 = { version = "0.10", default-features = false }
+subtle = { version = "2.6", default-features = false }
+# Keep `zeroize` at `1.8.2` in root `Cargo.lock` (MSRV 1.75 core / 1.81 host; do NOT enable `zeroize_derive`,
+# whose 1.5.0 release requires edition 2024 / Rust 1.85). Avoid a `<1.9.0` SemVer upper bound in the library
+# manifest because `adapters/swarm-torch-transport-iroh` (`iroh-base 1.4.2`, MSRV 1.91) requires `zeroize ^1.9`;
+# enforce 1.75/1.81 compatibility via locked `Cargo.lock` + `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`.
+zeroize = { version = "1.8.2", default-features = false }
+# Host-only private DP authority AEAD + KDF (`AF-1` / `A1`, Rust 1.81 MSRV; optional under `swarm-torch/std`).
+# Explicit `aes`, `ctr`, `ghash`, and `polyval` zeroize pins are required because `aes-gcm 0.10.3` does not forward `zeroize`.
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+ctr = { version = "0.9", default-features = false, features = ["zeroize"] }
+ghash = { version = "0.5", default-features = false, features = ["zeroize"] }
+polyval = { version = "0.6", default-features = false, features = ["zeroize"] }
+hkdf = { version = "0.12.4", default-features = false }
 
 # Filesystem advisory locking (std-only; MSRV 1.75)
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }

@@ -33,6 +33,15 @@ std = [
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
+    "dep:subtle",
+    "dep:zeroize",
+    "zeroize/alloc",
+    "dep:aes-gcm",
+    "dep:aes",
+    "dep:ctr",
+    "dep:ghash",
+    "dep:polyval",
+    "dep:hkdf",
     "dep:fs4",
     "dep:regex",
 ]
@@ -64,10 +73,20 @@ swarm-torch-net = { workspace = true, default-features = false }
 swarm-torch-runtime = { workspace = true, default-features = false }
 swarm-torch-models = { workspace = true, default-features = false }
 
-# Artifact bundle writing/validation (std-only).
+# Artifact bundle writing/validation & private DP authority (std-only).
 serde = { workspace = true, optional = true }
 serde_json = { version = "1.0", optional = true }
 sha2 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+# `AF-1` (`A1`): AES-256-GCM (0.10.3, patched RUSTSEC-2023-0096) + RFC 5869 HKDF-SHA-384.
+# Direct `aes`/`ctr`/`ghash`/`polyval` optional deps enforce `zeroize` feature unification across the graph.
+aes-gcm = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+ghash = { workspace = true, optional = true }
+polyval = { workspace = true, optional = true }
+hkdf = { workspace = true, optional = true }
 fs4 = { workspace = true, optional = true }
 regex = { version = "1.12", optional = true }
 

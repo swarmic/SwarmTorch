@@ -151,13 +151,18 @@ fn trimmed_mean_new_clamps_ratio() {
 }
 
 #[test]
-fn trimmed_mean_direct_construction_insufficient_updates() {
+fn trimmed_mean_direct_construction_rejects_invalid_ratio_and_empty_updates() {
     let tm = TrimmedMean { trim_ratio: 0.6 };
     let updates = vec![update(vec![1.0, 2.0]), update(vec![3.0, 4.0])];
     let result = tm.aggregate(&updates);
     assert!(
-        matches!(result, Err(crate::Error::InsufficientUpdates)),
-        "guard should return InsufficientUpdates, got {result:?}"
+        matches!(result, Err(crate::Error::InvalidThreshold)),
+        "direct construction with trim_ratio >= 0.5 must return InvalidThreshold, got {result:?}"
+    );
+    let empty_result = TrimmedMean::new(0.2).aggregate(&[]);
+    assert!(
+        matches!(empty_result, Err(crate::Error::InsufficientUpdates)),
+        "empty update slice must return InsufficientUpdates, got {empty_result:?}"
     );
 }
 
@@ -922,5 +927,314 @@ fn topk_keep_count_boundary_and_negative_zero_edge_cases() {
     assert_eq!(
         topk_keep_count(DEFAULT_MAX_COMPRESSION_ELEMENTS, 1.0),
         Some(DEFAULT_MAX_COMPRESSION_ELEMENTS)
+    );
+}
+
+#[test]
+fn wave17b3b_max_cohort_size_trimmed_mean_odd_krum_work_and_bucketing_guards() {
+    // 1. TrimmedMean direct struct mutation with trim_ratio >= 0.5 fails closed even on odd n=5!
+    let mut updates_5 = Vec::new();
+    for i in 0..5u8 {
+        updates_5.push(GradientUpdate {
+            sender: [i + 1; 32],
+            sequence: 1,
+            gradients: alloc::vec![i as f32; 4],
+            round_id: 1,
+        });
+    }
+    let bad_tm = TrimmedMean { trim_ratio: 0.59 };
+    assert_eq!(bad_tm.aggregate(&updates_5), Err(Error::InvalidThreshold));
+    assert_eq!(
+        RobustAggregation::TrimmedMean { trim_ratio: 0.5 }.validate(),
+        Err(Error::InvalidThreshold)
+    );
+
+    // 2. MAX_COHORT_SIZE = 1024 enforced across aggregators (`F2-A`)!
+    let mut oversized = Vec::with_capacity(MAX_COHORT_SIZE + 1);
+    for i in 0..=(MAX_COHORT_SIZE as u32) {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        oversized.push(GradientUpdate {
+            sender: id,
+            sequence: 1,
+            gradients: alloc::vec![1.0],
+            round_id: 1,
+        });
+    }
+    assert_eq!(
+        FedAvg.aggregate(&oversized),
+        Err(Error::ResourceBudgetExceeded)
+    );
+    assert_eq!(
+        CoordinateMedian.aggregate(&oversized),
+        Err(Error::ResourceBudgetExceeded)
+    );
+
+    // 3. bucket_updates_v1 rejects mismatched round_id and duplicate PeerId (`M-05`)!
+    let bcfg = BucketingConfig {
+        bucket_size: 2,
+        byzantine_count: 0,
+        round_seed: [0x55; 32],
+        remainder_policy: BucketRemainderPolicy::StrictExactMultiple,
+    };
+    let mut mismatched_round = updates_5[..4].to_vec();
+    mismatched_round[3].round_id = 99;
+    assert_eq!(
+        bucket_updates_v1(&mismatched_round, &bcfg).unwrap_err(),
+        Error::InvalidGradient
+    );
+    let mut dup_peer = updates_5[..4].to_vec();
+    dup_peer[3].sender = dup_peer[0].sender;
+    assert_eq!(
+        bucket_updates_v1(&dup_peer, &bcfg).unwrap_err(),
+        Error::InvalidGradient
+    );
+    // Neighbouring valid case: distinct senders, uniform round_id buckets cleanly.
+    let (buckets, _) = bucket_updates_v1(&updates_5[..4], &bcfg).unwrap();
+    assert_eq!(buckets.len(), 2);
+    assert!(buckets.iter().all(|b| b.round_id == 1));
+}
+
+#[test]
+fn wave17b3b_max_cohort_size_exact_boundary_is_accepted() {
+    let mut exact = Vec::with_capacity(MAX_COHORT_SIZE);
+    for i in 0..(MAX_COHORT_SIZE as u32) {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        exact.push(GradientUpdate {
+            sender: id,
+            sequence: 1,
+            gradients: alloc::vec![2.0, -1.0],
+            round_id: 1,
+        });
+    }
+    assert_eq!(FedAvg.aggregate(&exact).unwrap(), vec![2.0, -1.0]);
+    assert_eq!(CoordinateMedian.aggregate(&exact).unwrap(), vec![2.0, -1.0]);
+    assert_eq!(
+        TrimmedMean::new(0.2).aggregate(&exact).unwrap(),
+        vec![2.0, -1.0]
+    );
+}
+
+#[cfg(feature = "krum")]
+#[test]
+fn wave17b3b_krum_enforces_pairwise_work_budget_before_distance_matrix() {
+    // Exact boundary: 50^2 * 100_000 == 250_000_000 == default max_work_ops (accepted).
+    assert_eq!(
+        AggregationBudget::default_pairwise().check(MAX_KRUM_PEERS, 100_000, true),
+        Ok(())
+    );
+    // One coordinate over: 50^2 * 100_001 > 250_000_000 must fail before any O(n^2 d) work.
+    let mut over = Vec::with_capacity(MAX_KRUM_PEERS);
+    for i in 0..MAX_KRUM_PEERS {
+        over.push(update_with_meta(
+            i as u8 + 1,
+            0,
+            1,
+            alloc::vec![0.5f32; 100_001],
+        ));
+    }
+    assert_eq!(
+        Krum::new(1).aggregate(&over),
+        Err(Error::ResourceBudgetExceeded)
+    );
+    assert_eq!(
+        Krum::multi(1, 2).aggregate(&over),
+        Err(Error::ResourceBudgetExceeded)
+    );
+}
+
+#[cfg(all(feature = "krum", feature = "bulyan"))]
+#[test]
+fn wave17b3b_robust_aggregation_validate_rejects_unsatisfiable_pairwise_configs() {
+    // Krum: 2f + 3 <= MAX_KRUM_PEERS (50) => f <= 23.
+    assert_eq!(
+        RobustAggregation::Krum { num_byzantine: 23 }.validate(),
+        Ok(())
+    );
+    assert_eq!(
+        RobustAggregation::Krum { num_byzantine: 24 }.validate(),
+        Err(Error::InvalidThreshold)
+    );
+    assert_eq!(
+        RobustAggregation::Krum {
+            num_byzantine: usize::MAX
+        }
+        .validate(),
+        Err(Error::InvalidThreshold)
+    );
+    // MultiKrum: 1 <= m <= MAX_KRUM_PEERS - f - 2.
+    assert_eq!(
+        RobustAggregation::MultiKrum {
+            num_byzantine: 1,
+            num_selected: 47
+        }
+        .validate(),
+        Ok(())
+    );
+    for (f, m) in [(1usize, 0usize), (1, 48), (24, 1), (usize::MAX, 1)] {
+        assert_eq!(
+            RobustAggregation::MultiKrum {
+                num_byzantine: f,
+                num_selected: m
+            }
+            .validate(),
+            Err(Error::InvalidThreshold),
+            "MultiKrum f={f} m={m} must be rejected"
+        );
+    }
+    // Bulyan: 1 <= f and 4f + 3 <= MAX_KRUM_PEERS => f <= 11.
+    let ok_bulyan = RobustAggregation::Bulyan {
+        max_byzantine: 11,
+        profile: BulyanProfile::IterativeKrumV1,
+    };
+    assert_eq!(ok_bulyan.validate(), Ok(()));
+    for f in [0usize, 12, usize::MAX] {
+        assert_eq!(
+            RobustAggregation::Bulyan {
+                max_byzantine: f,
+                profile: BulyanProfile::IterativeKrumV1,
+            }
+            .validate(),
+            Err(Error::InvalidThreshold),
+            "Bulyan f={f} must be rejected"
+        );
+    }
+    // CenteredClipping neighbours: exact MAX_CCLIP_ITERATIONS accepted, one over rejected.
+    assert_eq!(
+        RobustAggregation::CenteredClipping {
+            tau: 0.5,
+            max_iterations: MAX_CCLIP_ITERATIONS
+        }
+        .validate(),
+        Ok(())
+    );
+    assert_eq!(
+        RobustAggregation::CenteredClipping {
+            tau: 0.5,
+            max_iterations: MAX_CCLIP_ITERATIONS + 1
+        }
+        .validate(),
+        Err(Error::InvalidThreshold)
+    );
+    assert_eq!(
+        RobustAggregation::CenteredClipping {
+            tau: f32::INFINITY,
+            max_iterations: 1
+        }
+        .validate(),
+        Err(Error::InfDetected)
+    );
+}
+
+#[test]
+fn wave17b3b_stage2_and_shared_seed_sparse_enforce_max_cohort_size_before_work() {
+    use crate::compression::{
+        MerkleOpeningBatchV1, PreSeedVectorCommitmentV1, SharedSeedScalingProfile,
+        SharedSeedSparsePayloadV1,
+    };
+    use crate::traits::PeerId;
+
+    // 1. `bulyan_stage2_nearest_to_median` and `bulyan_stage2_with_peers` reject > MAX_COHORT_SIZE
+    //    before coordinate inspection or sorting (`L-5`).
+    #[cfg(feature = "bulyan")]
+    {
+        let unit_vec = alloc::vec![1.0f32];
+        let oversized_slices: Vec<&[f32]> =
+            (0..=MAX_COHORT_SIZE).map(|_| unit_vec.as_slice()).collect();
+        assert_eq!(
+            bulyan_stage2_nearest_to_median(&oversized_slices, 1),
+            Err(Error::ResourceBudgetExceeded)
+        );
+        let oversized_with_peers: Vec<(PeerId, &[f32])> = (0..=MAX_COHORT_SIZE)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..4].copy_from_slice(&(i as u32).to_le_bytes());
+                b[31] = 1;
+                (PeerId::new(b), unit_vec.as_slice())
+            })
+            .collect();
+        assert_eq!(
+            bulyan_stage2_with_peers(&oversized_with_peers, 1),
+            Err(Error::ResourceBudgetExceeded)
+        );
+    }
+
+    // 2. `aggregate_shared_seed_sparse_v1` and `aggregate_verifiable_shared_seed_sparse_v1`
+    //    reject > MAX_COHORT_SIZE and > budget.max_peers before index sampling or Merkle opening
+    //    verification (even if dummy/invalid commitments are present!).
+    let seed = [0x42u8; 32];
+    let dummy_payload = SharedSeedSparsePayloadV1 {
+        original_len: 4,
+        k: 2,
+        seed: [0x99u8; 32], // deliberately mismatched vs expected_round_seed!
+        scaling: SharedSeedScalingProfile::UnscaledProjectionV1,
+        values: alloc::vec![1.0, 2.0],
+    };
+    let dummy_commitment = PreSeedVectorCommitmentV1 {
+        original_len: 4,
+        merkle_root: [0u8; 32],
+    };
+    let dummy_openings = MerkleOpeningBatchV1 {
+        proofs: alloc::vec![],
+    };
+
+    let sparse_oversized: Vec<(PeerId, SharedSeedSparsePayloadV1)> = (0..=MAX_COHORT_SIZE)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            b[31] = 1;
+            (PeerId::new(b), dummy_payload.clone())
+        })
+        .collect();
+    let generous_budget = AggregationBudget {
+        max_peers: MAX_COHORT_SIZE + 100,
+        max_dimension: 16,
+        max_scratch_bytes: 16 * 1024 * 1024,
+        max_work_ops: 100_000_000,
+    };
+    assert_eq!(
+        aggregate_shared_seed_sparse_v1(&sparse_oversized, &FedAvg, &generous_budget),
+        Err(Error::ResourceBudgetExceeded)
+    );
+
+    let verifiable_oversized: Vec<(
+        PeerId,
+        PreSeedVectorCommitmentV1,
+        SharedSeedSparsePayloadV1,
+        MerkleOpeningBatchV1,
+    )> = sparse_oversized
+        .iter()
+        .map(|(p, payload)| {
+            (
+                *p,
+                dummy_commitment,
+                payload.clone(),
+                dummy_openings.clone(),
+            )
+        })
+        .collect();
+    // Must reject with ResourceBudgetExceeded BEFORE seed/Merkle verification (`VerificationFailed`)!
+    assert_eq!(
+        aggregate_verifiable_shared_seed_sparse_v1(
+            &verifiable_oversized,
+            &seed,
+            &FedAvg,
+            &generous_budget,
+        ),
+        Err(Error::ResourceBudgetExceeded)
+    );
+    let tight_budget = AggregationBudget {
+        max_peers: 2,
+        ..generous_budget
+    };
+    assert_eq!(
+        aggregate_verifiable_shared_seed_sparse_v1(
+            &verifiable_oversized[..3],
+            &seed,
+            &FedAvg,
+            &tight_budget,
+        ),
+        Err(Error::ResourceBudgetExceeded)
     );
 }

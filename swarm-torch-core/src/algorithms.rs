@@ -221,6 +221,15 @@ impl Topology {
         }
         Ok(Self::Hierarchical { layers })
     }
+
+    /// Validate topology invariants across all variants (`F2-A`, `M-04`).
+    pub fn validate(&self) -> core::result::Result<(), TopologyError> {
+        match *self {
+            Self::FullMesh | Self::Ring | Self::Star => Ok(()),
+            Self::Gossip { fanout } => Self::try_gossip(fanout).map(|_| ()),
+            Self::Hierarchical { layers } => Self::try_hierarchical(layers).map(|_| ()),
+        }
+    }
 }
 
 #[cfg(test)]

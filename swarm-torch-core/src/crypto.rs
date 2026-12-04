@@ -8,6 +8,7 @@ use crate::traits::PeerId;
 use ed25519_dalek::{Signature as DalekSignature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 /// Domain separation tag for legacy v0 envelopes (`(0, 1)`).
 pub const ENVELOPE_DOMAIN_TAG_V0: &[u8] = b"swarmtorch.envelope.v0";
@@ -211,23 +212,27 @@ pub struct SessionHandshakeChallenge {
 }
 
 /// Key pair for signing messages.
+///
+/// The `public` key bytes are derived directly from `secret` and kept private to prevent
+/// caller-side desynchronization between signing key and public key identity (`M-05`).
 #[derive(Clone)]
 pub struct KeyPair {
-    /// Secret signing key.
+    /// Secret signing key (zeroized on drop via `ed25519-dalek/zeroize`).
     secret: SigningKey,
-    /// Public key bytes (32 bytes) - kept for API compatibility.
-    pub public: [u8; 32],
+    /// Public key bytes (32 bytes), derived strictly from `secret`.
+    public: [u8; 32],
 }
 
 impl KeyPair {
     /// Generate a new key pair from seed bytes.
     ///
     /// Returns `Err(CryptoError::AllZeroSeed)` if `seed` is all zeros.
-    pub fn from_seed(seed: [u8; 32]) -> Result<Self, CryptoError> {
+    pub fn from_seed(mut seed: [u8; 32]) -> Result<Self, CryptoError> {
         if seed == [0u8; 32] {
             return Err(CryptoError::AllZeroSeed);
         }
         let secret = SigningKey::from_bytes(&seed);
+        seed.zeroize();
         let public = secret.verifying_key().to_bytes();
         Ok(Self { secret, public })
     }
@@ -743,7 +748,17 @@ impl Default for GradientValidator {
 
 impl GradientValidator {
     /// Validate a gradient vector.
+    ///
+    /// Fails closed with [`GradientValidationError::InvalidThreshold`] if either threshold is
+    /// non-finite (`NaN`/`Infinity`) or negative (`M-05`).
     pub fn validate(&self, gradients: &[f32]) -> Result<(), GradientValidationError> {
+        if !self.max_coordinate_value.is_finite()
+            || self.max_coordinate_value < 0.0
+            || !self.max_gradient_norm.is_finite()
+            || self.max_gradient_norm < 0.0
+        {
+            return Err(GradientValidationError::InvalidThreshold);
+        }
         for (i, &g) in gradients.iter().enumerate() {
             if g.is_nan() {
                 return Err(GradientValidationError::NaN { index: i });
@@ -821,8 +836,10 @@ pub trait PrivacyAccountantHook {
 }
 
 /// Gradient validation error.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GradientValidationError {
+    /// Validator threshold (`max_gradient_norm` or `max_coordinate_value`) is non-finite or negative.
+    InvalidThreshold,
     /// NaN value found.
     NaN { index: usize },
     /// Infinite value found.
@@ -831,6 +848,12 @@ pub enum GradientValidationError {
     CoordinateTooLarge { index: usize, value: f32, max: f32 },
     /// Gradient norm too large.
     NormTooLarge { norm: f32, max: f32 },
+}
+
+/// Zeroize a sensitive byte buffer via `zeroize::Zeroize` (`#![forbid(unsafe_code)]`, `no_std`, `M-05`).
+#[inline]
+pub(crate) fn volatile_zeroize_bytes(buf: &mut [u8]) {
+    zeroize::Zeroize::zeroize(buf);
 }
 
 /// Canonical `no_std` domain-separated SHA-256 counter-mode DRBG (`ADR-0013`, `ADR-0019`, `ADR-0021`, `Wave 16A`).
@@ -856,9 +879,21 @@ pub struct Sha256CounterDrbgV1 {
 impl Sha256CounterDrbgV1 {
     /// Construct a domain-separated SHA-256 counter-mode DRBG.
     pub const fn new(domain: &'static [u8], seed: [u8; 32], param_a: u64, param_b: u64) -> Self {
+        Self::from_seed_ref(domain, &seed, param_a, param_b)
+    }
+
+    /// Construct a domain-separated SHA-256 counter-mode DRBG directly from a borrowed 32-byte
+    /// seed reference (avoiding an unzeroized by-value stack parameter copy when callers hold a
+    /// `zeroize::Zeroizing<[u8; 32]>` seed; `self.seed` is zeroized on `Drop`).
+    pub const fn from_seed_ref(
+        domain: &'static [u8],
+        seed: &[u8; 32],
+        param_a: u64,
+        param_b: u64,
+    ) -> Self {
         Self {
             domain,
-            seed,
+            seed: *seed,
             param_a,
             param_b,
             counter: 0,
@@ -876,7 +911,7 @@ impl Sha256CounterDrbgV1 {
                 .expect("Sha256CounterDrbgV1 64-bit block counter overflow");
             let mut hasher = Sha256::new();
             hasher.update(self.domain);
-            hasher.update(self.seed);
+            hasher.update(self.seed.as_slice());
             hasher.update(self.param_a.to_le_bytes());
             hasher.update(self.param_b.to_le_bytes());
             hasher.update(self.counter.to_le_bytes());
@@ -973,6 +1008,15 @@ impl Sha256CounterDrbgV1 {
                 return (m >> 32) as u32;
             }
         }
+    }
+}
+
+impl Drop for Sha256CounterDrbgV1 {
+    fn drop(&mut self) {
+        volatile_zeroize_bytes(&mut self.seed);
+        volatile_zeroize_bytes(&mut self.block);
+        self.counter = 0;
+        self.offset = 32;
     }
 }
 

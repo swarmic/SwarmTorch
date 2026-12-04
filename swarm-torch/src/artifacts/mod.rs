@@ -28,11 +28,11 @@ pub use cas::{
     put_safetensors_checkpoint_v1, read_committed_head_v1, read_verified_round_resume_state,
     verify_cas_uri_exists, write_committed_head_v1, write_round_resume_state,
     CenteredClippingCenterBlobV1, CheckpointContentDigestV1, CheckpointRecipeKeyV1,
-    CommittedHeadV1, CoordinatorResumeStateV2, HistoricalAnchorsBlobV1, RestoreModeV1,
-    RoundResumeStateV1, CCLIP_CENTER_BLOB_SCHEMA_V1, CHECKPOINT_MANIFESTS_DIR_REL_PREFIX,
-    CHECKPOINT_RECIPE_DOMAIN_TAG_V1, COMMITTED_HEAD_REL_PATH, COMMITTED_HEAD_SCHEMA_V1,
-    COORDINATOR_RESUME_STATE_SCHEMA_V2, HISTORICAL_ANCHORS_BLOB_SCHEMA_V1,
-    ROUND_RESUME_STATE_REL_PATH, ROUND_RESUME_STATE_SCHEMA_V1,
+    CommittedHeadV1, CoordinatorResumeStateV2, DpAuthorityBindingModeV1, HistoricalAnchorsBlobV1,
+    RestoreModeV1, RoundResumeStateV1, CCLIP_CENTER_BLOB_SCHEMA_V1,
+    CHECKPOINT_MANIFESTS_DIR_REL_PREFIX, CHECKPOINT_RECIPE_DOMAIN_TAG_V1, COMMITTED_HEAD_REL_PATH,
+    COMMITTED_HEAD_SCHEMA_V1, COORDINATOR_RESUME_STATE_SCHEMA_V2,
+    HISTORICAL_ANCHORS_BLOB_SCHEMA_V1, ROUND_RESUME_STATE_REL_PATH, ROUND_RESUME_STATE_SCHEMA_V1,
 };
 #[allow(deprecated)]
 pub use dp_ledger::{append_dp_release_record_durable, reconstruct_dp_accountant_from_ledger};

@@ -48,7 +48,6 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
 }
@@ -436,6 +435,7 @@ pub const OBSERVE_SCHEMA_V1: u32 = 1;
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordValidationError {
+    EmptyName,
     NameTooLong { len: usize },
     TooManyAttrs { count: usize },
     AttrKeyTooLong { key: String, len: usize },
@@ -443,6 +443,7 @@ pub enum RecordValidationError {
     MetricUnitTooLong { len: usize },
     NonFiniteMetricValue,
     NonFiniteAttrValue { key: String },
+    EndBeforeStart { start: u64, end: u64 },
     UnsupportedSchemaVersion { expected: u32, got: u32 },
 }
 
@@ -450,6 +451,7 @@ pub enum RecordValidationError {
 impl fmt::Display for RecordValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyName => write!(f, "record name must not be empty"),
             Self::NameTooLong { len } => write!(f, "record name length {len} exceeds maximum"),
             Self::TooManyAttrs { count } => {
                 write!(f, "record attribute count {count} exceeds maximum")
@@ -471,6 +473,12 @@ impl fmt::Display for RecordValidationError {
             }
             Self::NonFiniteAttrValue { key } => {
                 write!(f, "attribute '{key}' float value must be finite")
+            }
+            Self::EndBeforeStart { start, end } => {
+                write!(
+                    f,
+                    "span end_unix_nanos ({end}) precedes start_unix_nanos ({start})"
+                )
             }
             Self::UnsupportedSchemaVersion { expected, got } => {
                 write!(
@@ -498,25 +506,31 @@ fn validate_schema_version(schema_version: u32) -> Result<(), RecordValidationEr
 
 #[cfg(feature = "alloc")]
 fn validate_name_and_attrs(name: &str, attrs: &AttrMap) -> Result<(), RecordValidationError> {
-    if name.len() > MAX_RECORD_NAME_LEN {
-        return Err(RecordValidationError::NameTooLong { len: name.len() });
+    if name.is_empty() {
+        return Err(RecordValidationError::EmptyName);
+    }
+    let name_chars = name.chars().count();
+    if name_chars > MAX_RECORD_NAME_LEN {
+        return Err(RecordValidationError::NameTooLong { len: name_chars });
     }
     if attrs.len() > MAX_RECORD_ATTRS {
         return Err(RecordValidationError::TooManyAttrs { count: attrs.len() });
     }
     for (key, value) in attrs {
-        if key.len() > MAX_ATTR_KEY_LEN {
+        let key_chars = key.chars().count();
+        if key_chars > MAX_ATTR_KEY_LEN {
             return Err(RecordValidationError::AttrKeyTooLong {
                 key: key.clone(),
-                len: key.len(),
+                len: key_chars,
             });
         }
         match value {
             AttrValue::Str(s) => {
-                if s.len() > MAX_ATTR_VALUE_STR_LEN {
+                let s_chars = s.chars().count();
+                if s_chars > MAX_ATTR_VALUE_STR_LEN {
                     return Err(RecordValidationError::AttrValueTooLong {
                         key: key.clone(),
-                        len: s.len(),
+                        len: s_chars,
                     });
                 }
             }
@@ -569,10 +583,18 @@ pub struct MetricRecord {
     pub attrs: AttrMap,
 }
 
-/// Validate a span record against size/count/schema bounds (L-09).
+/// Validate a span record against size/count/schema/timestamp bounds (L-09, M-05).
 #[cfg(feature = "alloc")]
 pub fn validate_span_record(r: &SpanRecord) -> Result<(), RecordValidationError> {
     validate_schema_version(r.schema_version)?;
+    if let Some(end) = r.end_unix_nanos {
+        if end < r.start_unix_nanos {
+            return Err(RecordValidationError::EndBeforeStart {
+                start: r.start_unix_nanos,
+                end,
+            });
+        }
+    }
     validate_name_and_attrs(&r.name, &r.attrs)
 }
 
@@ -583,7 +605,7 @@ pub fn validate_event_record(r: &EventRecord) -> Result<(), RecordValidationErro
     validate_name_and_attrs(&r.name, &r.attrs)
 }
 
-/// Validate a metric record against size/count/finiteness/schema bounds (L-09).
+/// Validate a metric record against size/count/finiteness/schema bounds (L-09, M-05).
 #[cfg(feature = "alloc")]
 pub fn validate_metric_record(r: &MetricRecord) -> Result<(), RecordValidationError> {
     validate_schema_version(r.schema_version)?;
@@ -592,8 +614,9 @@ pub fn validate_metric_record(r: &MetricRecord) -> Result<(), RecordValidationEr
     }
     validate_name_and_attrs(&r.name, &r.attrs)?;
     if let Some(unit) = r.unit.as_ref() {
-        if unit.len() > MAX_METRIC_UNIT_LEN {
-            return Err(RecordValidationError::MetricUnitTooLong { len: unit.len() });
+        let unit_chars = unit.chars().count();
+        if unit_chars > MAX_METRIC_UNIT_LEN {
+            return Err(RecordValidationError::MetricUnitTooLong { len: unit_chars });
         }
     }
     Ok(())
@@ -870,6 +893,65 @@ mod tests {
             Err(RecordValidationError::UnsupportedSchemaVersion {
                 expected: OBSERVE_SCHEMA_V1,
                 got: 99
+            })
+        );
+    }
+
+    #[test]
+    fn wave17b3b_observe_strict_lowercase_hex_non_empty_name_unicode_chars_and_span_order() {
+        assert_eq!(
+            RunId::parse_hex("0123456789ABCDEF0123456789abcdef").unwrap_err(),
+            ParseIdError::InvalidHex
+        );
+        assert_eq!(
+            TraceId::parse_hex("0123456789abcdef0123456789abcdeF").unwrap_err(),
+            ParseIdError::InvalidHex
+        );
+        assert_eq!(
+            SpanId::parse_hex("0123456789abcdeA").unwrap_err(),
+            ParseIdError::InvalidHex
+        );
+
+        let empty_event = EventRecord {
+            schema_version: OBSERVE_SCHEMA_V1,
+            ts_unix_nanos: 1,
+            trace_id: TraceId::from_bytes([1u8; 16]),
+            span_id: None,
+            name: String::new(),
+            attrs: AttrMap::new(),
+        };
+        assert_eq!(
+            validate_event_record(&empty_event),
+            Err(RecordValidationError::EmptyName)
+        );
+
+        // Multi-byte Unicode scalar count: exactly MAX_RECORD_NAME_LEN 'é' chars (512 bytes) succeeds,
+        // MAX_RECORD_NAME_LEN + 1 fails.
+        let unicode_ok = EventRecord {
+            schema_version: OBSERVE_SCHEMA_V1,
+            ts_unix_nanos: 1,
+            trace_id: TraceId::from_bytes([1u8; 16]),
+            span_id: None,
+            name: "é".repeat(MAX_RECORD_NAME_LEN),
+            attrs: AttrMap::new(),
+        };
+        assert!(validate_event_record(&unicode_ok).is_ok());
+
+        let bad_span = SpanRecord {
+            schema_version: OBSERVE_SCHEMA_V1,
+            trace_id: TraceId::from_bytes([1u8; 16]),
+            span_id: SpanId::from_bytes([2u8; 8]),
+            parent_span_id: None,
+            name: "step".to_string(),
+            start_unix_nanos: 200,
+            end_unix_nanos: Some(100),
+            attrs: AttrMap::new(),
+        };
+        assert_eq!(
+            validate_span_record(&bad_span),
+            Err(RecordValidationError::EndBeforeStart {
+                start: 200,
+                end: 100
             })
         );
     }

@@ -804,29 +804,31 @@ impl DpNoiseEntropyV1 {
     /// Draw 256 bits of fresh cryptographically secure entropy from the host OS CSPRNG (`getrandom`).
     #[cfg(feature = "std")]
     pub fn generate_os_csprng() -> Result<Self, CryptoError> {
-        let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).map_err(|_| CryptoError::VerificationFailed)?;
-        if seed == [0u8; 32] {
+        let mut out = Self {
+            seed: [0u8; 32],
+            provenance: DpEntropyProvenanceV1::OsCsprng,
+        };
+        getrandom::getrandom(&mut out.seed).map_err(|_| CryptoError::VerificationFailed)?;
+        if out.seed == [0u8; 32] {
             return Err(CryptoError::AllZeroSeed);
         }
-        Ok(Self {
-            seed,
-            provenance: DpEntropyProvenanceV1::OsCsprng,
-        })
+        Ok(out)
     }
 
     /// Construct a deterministic explicit-seed entropy handle for unit tests and `no_std` simulation.
     ///
     /// Always stamped [`DpEntropyProvenanceV1::ExplicitSeedNonProduction`] and rejects `[0u8; 32]`
     /// with [`CryptoError::AllZeroSeed`].
-    pub fn from_explicit_seed_for_testing(seed: [u8; 32]) -> Result<Self, CryptoError> {
+    pub fn from_explicit_seed_for_testing(mut seed: [u8; 32]) -> Result<Self, CryptoError> {
         if seed == [0u8; 32] {
             return Err(CryptoError::AllZeroSeed);
         }
-        Ok(Self {
+        let out = Self {
             seed,
             provenance: DpEntropyProvenanceV1::ExplicitSeedNonProduction,
-        })
+        };
+        crate::crypto::volatile_zeroize_bytes(&mut seed);
+        Ok(out)
     }
 
     /// Return the entropy provenance tag.
@@ -837,6 +839,12 @@ impl DpNoiseEntropyV1 {
     /// Return a one-way SHA-256 commitment to the entropy handle without exposing the raw seed.
     pub fn commitment_sha256(&self) -> [u8; 32] {
         sha256_slices(&[DP_NOISE_COMMITMENT_DOMAIN_V1, b"handle", &self.seed])
+    }
+}
+
+impl Drop for DpNoiseEntropyV1 {
+    fn drop(&mut self) {
+        crate::crypto::volatile_zeroize_bytes(&mut self.seed);
     }
 }
 
@@ -1169,15 +1177,15 @@ impl SampledDpCohortV1 {
         if subsampling_rate_q == 1.0 {
             return Self::full_cohort_v1(authorized_peers, run_id_bytes, round_id);
         }
-        let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).map_err(|_| CryptoError::VerificationFailed)?;
-        if seed == [0u8; 32] {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(seed.as_mut()).map_err(|_| CryptoError::VerificationFailed)?;
+        if *seed == [0u8; 32] {
             return Err(CryptoError::AllZeroSeed);
         }
         Self::sample_poisson_inner(
             authorized_peers,
             subsampling_rate_q,
-            seed,
+            &seed,
             run_id_bytes,
             round_id,
             DpSamplingProvenanceV1::OsCsprng,
@@ -1220,17 +1228,24 @@ impl SampledDpCohortV1 {
     pub fn sample_poisson_with_explicit_seed_v1(
         authorized_peers: &[PeerId],
         subsampling_rate_q: f64,
-        round_entropy_seed: [u8; 32],
+        mut round_entropy_seed: [u8; 32],
         run_id_bytes: [u8; 16],
         round_id: u64,
     ) -> Result<Self, CryptoError> {
-        if round_entropy_seed == [0u8; 32] {
+        struct ZeroizeSeedRef<'a>(&'a mut [u8; 32]);
+        impl Drop for ZeroizeSeedRef<'_> {
+            fn drop(&mut self) {
+                crate::crypto::volatile_zeroize_bytes(self.0);
+            }
+        }
+        let seed_guard = ZeroizeSeedRef(&mut round_entropy_seed);
+        if *seed_guard.0 == [0u8; 32] {
             return Err(CryptoError::AllZeroSeed);
         }
         Self::sample_poisson_inner(
             authorized_peers,
             subsampling_rate_q,
-            round_entropy_seed,
+            seed_guard.0,
             run_id_bytes,
             round_id,
             DpSamplingProvenanceV1::ExplicitSeedNonProduction,
@@ -1255,7 +1270,7 @@ impl SampledDpCohortV1 {
     fn sample_poisson_inner(
         authorized_peers: &[PeerId],
         subsampling_rate_q: f64,
-        round_entropy_seed: [u8; 32],
+        round_entropy_seed: &[u8; 32],
         run_id_bytes: [u8; 16],
         round_id: u64,
         provenance: DpSamplingProvenanceV1,
@@ -1271,17 +1286,21 @@ impl SampledDpCohortV1 {
         }
 
         let auth_digest = compute_peer_set_digest_v1(b"authorized", &unique);
-        let derived_seed = sha256_slices(&[
+        let derived_seed = zeroize::Zeroizing::new(sha256_slices(&[
             DP_POISSON_SEED_DOMAIN_V1,
-            &round_entropy_seed,
+            round_entropy_seed.as_slice(),
             &run_id_bytes,
             &round_id.to_le_bytes(),
             &auth_digest,
+        ]));
+        let commitment = sha256_slices(&[
+            DP_POISSON_SEED_DOMAIN_V1,
+            b"commit",
+            derived_seed.as_slice(),
         ]);
-        let commitment = sha256_slices(&[DP_POISSON_SEED_DOMAIN_V1, b"commit", &derived_seed]);
-        let mut drbg = Sha256CounterDrbgV1::new(
+        let mut drbg = Sha256CounterDrbgV1::from_seed_ref(
             DP_POISSON_DRBG_DOMAIN_V1,
-            derived_seed,
+            &derived_seed,
             round_id,
             unique.len() as u64,
         );
@@ -1294,7 +1313,12 @@ impl SampledDpCohortV1 {
         }
         let sampled_digest = {
             let mut raw = compute_peer_set_digest_v1(b"sampled", &sampled_peers);
-            raw = sha256_slices(&[DP_COHORT_DIGEST_DOMAIN_V1, b"salted", &derived_seed, &raw]);
+            raw = sha256_slices(&[
+                DP_COHORT_DIGEST_DOMAIN_V1,
+                b"salted",
+                derived_seed.as_slice(),
+                &raw,
+            ]);
             raw
         };
         Ok(Self {
@@ -1991,8 +2015,21 @@ impl DpFedAvgMechanismV1 {
         }
 
         let sigma_z = compute_discrete_sigma_z_v1(profile.noise_multiplier)?;
+        struct ZeroizeI128Vec(Vec<i128>);
+        impl Drop for ZeroizeI128Vec {
+            fn drop(&mut self) {
+                zeroize::Zeroize::zeroize(self.0.as_mut_slice());
+            }
+        }
+        struct ZeroizeI64Vec(Vec<i64>);
+        impl Drop for ZeroizeI64Vec {
+            fn drop(&mut self) {
+                zeroize::Zeroize::zeroize(self.0.as_mut_slice());
+            }
+        }
+
         let mut seen_senders = BTreeSet::new();
-        let mut exact_sum_i128 = vec![0i128; input.parameter_dim];
+        let mut exact_sum_i128 = ZeroizeI128Vec(vec![0i128; input.parameter_dim]);
         let mut clipped_count = 0usize;
 
         for upd in input.client_updates {
@@ -2008,35 +2045,36 @@ impl DpFedAvgMechanismV1 {
             }
             let (quantized, _orig_norm, was_clipped) =
                 clip_and_quantize_l2_lattice_v1(&upd.gradients, profile.clipping_radius_tau)?;
+            let quantized = ZeroizeI64Vec(quantized);
             if was_clipped {
                 clipped_count += 1;
             }
-            for (acc, &q_j) in exact_sum_i128.iter_mut().zip(quantized.iter()) {
+            for (acc, &q_j) in exact_sum_i128.0.iter_mut().zip(quantized.0.iter()) {
                 *acc = acc
                     .checked_add(q_j as i128)
                     .ok_or(CryptoError::InvalidPrivacyParameter)?;
             }
         }
 
-        // Derive context-bound 256-bit DRBG seed from noise entropy.
-        let derived_noise_seed = sha256_slices(&[
+        // Derive context-bound 256-bit DRBG seed from noise entropy (zeroized on drop).
+        let derived_noise_seed = zeroize::Zeroizing::new(sha256_slices(&[
             DP_GAUSSIAN_SEED_DOMAIN_V1,
             &input.noise_entropy.seed,
             &input.run_id_bytes,
             &input.round_id.to_le_bytes(),
             &input.parent_digest_bytes,
             &input.sampled_cohort.sampled_cohort_digest_sha256,
-        ]);
+        ]));
         let noise_commitment = sha256_slices(&[
             DP_NOISE_COMMITMENT_DOMAIN_V1,
             &input.run_id_bytes,
             &input.round_id.to_le_bytes(),
             &input.parent_digest_bytes,
-            &derived_noise_seed,
+            derived_noise_seed.as_slice(),
         ]);
-        let mut drbg = Sha256CounterDrbgV1::new(
+        let mut drbg = Sha256CounterDrbgV1::from_seed_ref(
             DP_GAUSSIAN_DRBG_DOMAIN_V1,
-            derived_noise_seed,
+            &derived_noise_seed,
             input.round_id,
             input.parameter_dim as u64,
         );
@@ -2059,7 +2097,7 @@ impl DpFedAvgMechanismV1 {
             h
         };
 
-        for &sum_j in &exact_sum_i128 {
+        for &sum_j in &exact_sum_i128.0 {
             let z_j = sample_dgauss_u128(sigma_z, &mut drbg)?;
             let noisy_int = sum_j
                 .checked_add(z_j)

@@ -809,3 +809,30 @@ fn sha256_counter_drbg_panics_instead_of_wrapping_on_counter_overflow() {
     drbg.counter = u64::MAX;
     let _ = drbg.next_u32();
 }
+
+#[test]
+fn gradient_validator_fails_closed_on_nan_and_negative_thresholds() {
+    for bad in [
+        GradientValidator {
+            max_gradient_norm: f32::NAN,
+            max_coordinate_value: 10.0,
+        },
+        GradientValidator {
+            max_gradient_norm: 10.0,
+            max_coordinate_value: f32::NAN,
+        },
+        GradientValidator {
+            max_gradient_norm: -1.0,
+            max_coordinate_value: 10.0,
+        },
+        GradientValidator {
+            max_gradient_norm: 10.0,
+            max_coordinate_value: f32::INFINITY,
+        },
+    ] {
+        assert_eq!(
+            bad.validate(&[0.0, 0.1]),
+            Err(GradientValidationError::InvalidThreshold)
+        );
+    }
+}

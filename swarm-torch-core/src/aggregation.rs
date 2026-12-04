@@ -31,6 +31,11 @@ use sha2::{Digest, Sha256};
 /// Maximum gradient vector dimension accepted by default (`10,000,000` coordinates).
 pub const MAX_GRADIENT_DIM: usize = 10_000_000;
 
+/// Canonical maximum peer cohort size enforced across aggregators and round coordinators
+/// (`ADRs.md`, `SECURITY.md`, `F2-A`). Narrower quadratic/cubic aggregators such as [`Krum`]
+/// and [`Bulyan`] enforce tighter per-aggregator bounds ([`MAX_KRUM_PEERS`]).
+pub const MAX_COHORT_SIZE: usize = 1024;
+
 /// Default maximum peers for pairwise $O(n^2 d)$ distance aggregators (`Krum`, `Bulyan`).
 pub const MAX_KRUM_PEERS: usize = 50;
 
@@ -99,6 +104,9 @@ impl Default for AggregationBudget {
 fn validate_gradient_shapes_and_finiteness(updates: &[GradientUpdate]) -> Result<usize> {
     if updates.is_empty() {
         return Err(Error::InsufficientUpdates);
+    }
+    if updates.len() > MAX_COHORT_SIZE {
+        return Err(Error::ResourceBudgetExceeded);
     }
 
     let dim = updates[0].gradients.len();
@@ -368,7 +376,7 @@ pub(crate) fn trimmed_mean_trim_count(total: usize, trim_ratio: f32) -> usize {
 impl RobustAggregator for TrimmedMean {
     #[cfg(feature = "alloc")]
     fn aggregate(&self, updates: &[GradientUpdate]) -> Result<Vec<f32>> {
-        if !self.trim_ratio.is_finite() || self.trim_ratio < 0.0 {
+        if !self.trim_ratio.is_finite() || !(0.0..0.5).contains(&self.trim_ratio) {
             return Err(Error::InvalidThreshold);
         }
         let dim = validate_gradient_shapes_and_finiteness(updates)?;
@@ -538,6 +546,7 @@ impl RobustAggregator for Krum {
         if n > MAX_KRUM_PEERS {
             return Err(Error::ResourceExhausted);
         }
+        AggregationBudget::default_pairwise().check(n, dim, true)?;
 
         let k = n - f - 2;
         if self.num_selected > k {
@@ -764,6 +773,9 @@ fn validate_stage2_inputs<'a>(
         .ok_or(Error::ResourceExhausted)?;
     if count < min_theta {
         return Err(Error::InsufficientPeers);
+    }
+    if count > MAX_COHORT_SIZE {
+        return Err(Error::ResourceBudgetExceeded);
     }
     let dim = first_len.unwrap_or(0);
     if dim == 0 || dim > MAX_GRADIENT_DIM {
@@ -1105,7 +1117,7 @@ impl CenteredClipping {
         center: &[f32],
     ) -> Result<Vec<f32>> {
         let budget = AggregationBudget {
-            max_peers: 10_000,
+            max_peers: MAX_COHORT_SIZE,
             max_dimension: MAX_GRADIENT_DIM,
             max_scratch_bytes: 256 * 1024 * 1024,
             max_work_ops: 500_000_000,
@@ -1353,8 +1365,13 @@ pub fn bucket_updates_v1(
     if config.remainder_policy == BucketRemainderPolicy::StrictExactMultiple && (n % s != 0) {
         return Err(Error::InvalidGradient);
     }
+    let expected_round = updates[0].round_id;
+    if updates.iter().any(|u| u.round_id != expected_round) {
+        return Err(Error::InvalidGradient);
+    }
 
-    // 1. Canonical sort by PeerId (with index tie-break) for arrival-order invariance.
+    // 1. Canonical sort by PeerId (with index tie-break) for arrival-order invariance,
+    // rejecting duplicate peer identities in the same bucketing batch (`M-05`).
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
         updates[a]
@@ -1362,6 +1379,12 @@ pub fn bucket_updates_v1(
             .cmp(&updates[b].sender)
             .then_with(|| a.cmp(&b))
     });
+    if order
+        .windows(2)
+        .any(|w| updates[w[0]].sender == updates[w[1]].sender)
+    {
+        return Err(Error::InvalidGradient);
+    }
 
     // 2. Deterministic Fisher-Yates shuffle seeded by (S_BUCKETING_PERM_DOMAIN_V1, round_seed, n, s).
     let mut rng = crate::crypto::Sha256CounterDrbgV1::new(
@@ -1511,6 +1534,9 @@ pub fn aggregate_shared_seed_sparse_v1(
     if submissions.is_empty() {
         return Err(Error::InsufficientUpdates);
     }
+    if submissions.len() > MAX_COHORT_SIZE || submissions.len() > budget.max_peers {
+        return Err(Error::ResourceBudgetExceeded);
+    }
 
     let first = &submissions[0].1;
     let d = first.original_len as usize;
@@ -1588,6 +1614,9 @@ pub fn aggregate_verifiable_shared_seed_sparse_v1(
 ) -> Result<Vec<f32>> {
     if submissions.is_empty() {
         return Err(Error::InsufficientUpdates);
+    }
+    if submissions.len() > MAX_COHORT_SIZE || submissions.len() > budget.max_peers {
+        return Err(Error::ResourceBudgetExceeded);
     }
 
     let mut verified_payloads = Vec::with_capacity(submissions.len());
@@ -1825,6 +1854,80 @@ pub enum RobustAggregation {
     },
     /// Stateful / iterative Centered Clipping (`CClip`, `ADR-0019` §4, `W11-01`).
     CenteredClipping { tau: f32, max_iterations: usize },
+}
+
+/// Minimum peer count `2f + 3` required by a Krum scoring pass, or `None` on overflow.
+#[cfg(feature = "krum")]
+fn krum_min_peers(num_byzantine: usize) -> Option<usize> {
+    num_byzantine
+        .checked_mul(2)
+        .and_then(|two_f| two_f.checked_add(3))
+}
+
+impl RobustAggregation {
+    /// Validate aggregation hyperparameters across all configured strategies (`M-04`, `M-05`, `F2-A`).
+    ///
+    /// Pairwise strategies (`Krum`, `MultiKrum`, `Bulyan`) are additionally rejected when their
+    /// minimum peer requirement (`2f + 3`, or `4f + 3` for Bulyan) can never be met under the
+    /// unconditional [`MAX_KRUM_PEERS`] ceiling enforced at aggregation time, so an
+    /// unsatisfiable configuration fails at construction instead of on every round.
+    pub fn validate(&self) -> Result<()> {
+        match *self {
+            Self::FedAvg | Self::Median => Ok(()),
+            Self::TrimmedMean { trim_ratio } => TrimmedMean::try_new(trim_ratio).map(|_| ()),
+            #[cfg(feature = "krum")]
+            Self::Krum { num_byzantine } => match krum_min_peers(num_byzantine) {
+                Some(min_peers) if min_peers <= MAX_KRUM_PEERS => Ok(()),
+                _ => Err(Error::InvalidThreshold),
+            },
+            #[cfg(feature = "krum")]
+            Self::MultiKrum {
+                num_byzantine,
+                num_selected,
+            } => {
+                Krum::try_multi(num_byzantine, num_selected)?;
+                match krum_min_peers(num_byzantine) {
+                    // `num_selected <= n - f - 2` must be satisfiable for some `n <= MAX_KRUM_PEERS`.
+                    Some(min_peers)
+                        if min_peers <= MAX_KRUM_PEERS
+                            && num_selected <= MAX_KRUM_PEERS - num_byzantine - 2 =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(Error::InvalidThreshold),
+                }
+            }
+            #[cfg(feature = "bulyan")]
+            Self::Bulyan {
+                max_byzantine,
+                profile,
+            } => {
+                Bulyan::try_new(max_byzantine, profile)?;
+                match max_byzantine
+                    .checked_mul(4)
+                    .and_then(|four_f| four_f.checked_add(3))
+                {
+                    Some(min_peers) if min_peers <= MAX_KRUM_PEERS => Ok(()),
+                    _ => Err(Error::InvalidThreshold),
+                }
+            }
+            Self::CenteredClipping {
+                tau,
+                max_iterations,
+            } => {
+                if tau.is_nan() {
+                    return Err(Error::NanDetected);
+                }
+                if tau.is_infinite() {
+                    return Err(Error::InfDetected);
+                }
+                if tau <= 0.0 || max_iterations == 0 || max_iterations > MAX_CCLIP_ITERATIONS {
+                    return Err(Error::InvalidThreshold);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Default for RobustAggregation {

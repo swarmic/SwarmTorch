@@ -23,9 +23,13 @@ use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use fs4::{FileExt, TryLockError};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
+use subtle::ConstantTimeEq;
 use swarm_torch_core::crypto::{
     fill_os_random_bytes, os_random_32_nonzero, sha256_slices, CryptoError, KeyPair, MessageAuth,
     Signature,
@@ -41,6 +45,7 @@ use swarm_torch_core::dp::{
 };
 use swarm_torch_core::observe::RunId;
 use swarm_torch_core::traits::{GradientUpdate, PeerId};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::artifacts::{
     append_ndjson_with_policy, decode_hex_exact, hex_lower, open_regular_no_symlink,
@@ -64,8 +69,43 @@ const DP_AUTHORITY_RECORD_SIG_DOMAIN_V1: &[u8] = b"swarmtorch.dp_authority.recor
 /// Domain tag for signing independent spend anchor records.
 const DP_SPEND_ANCHOR_SIG_DOMAIN_V1: &[u8] = b"swarmtorch.dp_spend_anchor.sig.v1";
 
-/// Magic header for Encrypt-then-MAC encrypted private blobs (`STDPENC1`).
+/// Magic header for legacy read-only Encrypt-then-MAC private blobs (`STDPENC1`).
 const PRIVATE_BLOB_MAGIC_V1: &[u8; 8] = b"STDPENC1";
+
+/// Magic header for `AF-1` (`A1`) standard AEAD + HKDF-SHA-384 private blobs (`STDPENC2`).
+pub const PRIVATE_BLOB_MAGIC_V2: &[u8; 8] = b"STDPENC2";
+
+/// Binary format version byte inside `STDPENC2` envelope headers.
+pub const STDPENC2_FORMAT_VERSION: u8 = 2;
+
+/// `STDPENC2` suite identifier: `AES-256-GCM` (`aes-gcm 0.10.3`) + RFC 5869 `HKDF-SHA-384`.
+pub const STDPENC2_SUITE_AES256GCM_HKDF_SHA384: u16 = 0x0001;
+
+/// Initial encryption key epoch for continuity-preserving `STDPENC2` blobs derived from `enc_key`.
+pub const STDPENC2_DEFAULT_KEY_EPOCH: u32 = 1;
+
+/// Per-blob OS-CSPRNG HKDF salt length in bytes (`STDPENC2`).
+pub const STDPENC2_SALT_LEN: usize = 32;
+
+/// Per-blob OS-CSPRNG AES-256-GCM nonce length in bytes (`STDPENC2`).
+pub const STDPENC2_NONCE_LEN: usize = 12;
+
+/// AES-256-GCM authentication tag length in bytes (`STDPENC2`).
+pub const STDPENC2_TAG_LEN: usize = 16;
+
+/// Fixed binary header length in bytes for `STDPENC2`:
+/// `magic(8) || version(1) || suite_id(2) || key_epoch(4) || creation_record_index(8) || prev_record_digest(32) || salt(32) || nonce(12) = 99`.
+pub const STDPENC2_HEADER_LEN: usize =
+    8 + 1 + 2 + 4 + 8 + 32 + STDPENC2_SALT_LEN + STDPENC2_NONCE_LEN;
+
+/// Domain separation label for `STDPENC2` RFC 5869 `HKDF-SHA-384` `info`.
+const STDPENC2_HKDF_INFO_DOMAIN_V1: &[u8] = b"swarmtorch.dp_authority.stdpenc2.hkdf_sha384.v1\0";
+
+/// Domain separation label for `STDPENC2` AES-256-GCM AAD.
+const STDPENC2_AEAD_AAD_DOMAIN_V1: &[u8] = b"swarmtorch.dp_authority.stdpenc2.aad.v1\0";
+
+/// Honest dependency-internal zeroization disclosure for the qualified `A1` stack (`AF-1`).
+pub const STDPENC2_A1_DEPENDENCY_ZEROIZE_NOTE: &str = "Dependency-internal secret-state remanence remains in the qualified A1 stack, including retained GHASH/POLYVAL state (polyval 0.6.2 ManuallyDrop) and HKDF/HMAC 0.12 state and output temporaries (and release panic = \"abort\" skipping destructors). Application-owned cleanup and AES round-key cleanup (aes/zeroize) are separately verified.";
 
 /// Maximum bounded size of a single encrypted private authority blob (`64 MiB`).
 pub const MAX_PRIVATE_AUTHORITY_BLOB_BYTES: u64 = MAX_SINGLE_ARTIFACT_BYTES;
@@ -153,6 +193,33 @@ impl DpCollectionCutoffV1 {
         }
         Ok(now_unix_secs >= self.deadline_unix_secs)
     }
+}
+
+/// Authenticated clock reading supplied at the effectful evaluation/debit boundary (`T1-C02`).
+///
+/// Separates the coordinator's declared collection-cutoff clock authority (`clock_epoch_id`,
+/// `now_unix_secs`) from log/event timestamps (`ts_unix_ns`) so effectful evaluation claims
+/// enforce persisted cutoffs directly rather than relying on caller-invoked `has_quorum_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DpCollectionClockReadingV1 {
+    /// Declared clock epoch authority identifier (must match the attempt's persisted cutoff).
+    pub clock_epoch_id: u64,
+    /// Current authenticated time in Unix seconds (or epoch ticks) under `clock_epoch_id`.
+    pub now_unix_secs: u64,
+}
+
+/// Authority-frozen minimum collection cutoff policy for a round (`T1-C02`).
+///
+/// A coordinator starting an attempt for `round_id` MUST match `clock_epoch_id` and may only
+/// lengthen `deadline_unix_secs >= min_deadline_unix_secs` — never shorten it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DpAuthorizedCutoffPolicyV1 {
+    /// Required clock epoch authority identifier.
+    pub clock_epoch_id: u64,
+    /// Minimum permitted public collection cutoff deadline under `clock_epoch_id`.
+    pub min_deadline_unix_secs: u64,
 }
 
 /// Multi-host fencing token separating coordinator ownership generation from model generation
@@ -261,6 +328,18 @@ pub enum DpAuthorityError {
         expected: u64,
         got: u64,
     },
+    /// Effectful evaluation/debit attempted before the persisted public collection cutoff (`T1-C02`).
+    CollectionCutoffNotReached {
+        clock_epoch_id: u64,
+        now_unix_secs: u64,
+        deadline_unix_secs: u64,
+    },
+    /// Requested attempt cutoff was earlier than the authority-frozen minimum round cutoff (`T1-C02`).
+    CollectionCutoffBeforeAuthorizedMinimum {
+        clock_epoch_id: u64,
+        min_deadline_unix_secs: u64,
+        requested_deadline_unix_secs: u64,
+    },
     PrivacyBudgetExhausted,
     Crypto(CryptoError),
     Io(io::Error),
@@ -300,6 +379,22 @@ impl core::fmt::Display for DpAuthorityError {
                 f,
                 "DP collection cutoff clock_epoch_id mismatch: expected {expected}, got {got}"
             ),
+            Self::CollectionCutoffNotReached {
+                clock_epoch_id,
+                now_unix_secs,
+                deadline_unix_secs,
+            } => write!(
+                f,
+                "DP collection cutoff not reached under clock epoch {clock_epoch_id}: now {now_unix_secs} < deadline {deadline_unix_secs}"
+            ),
+            Self::CollectionCutoffBeforeAuthorizedMinimum {
+                clock_epoch_id,
+                min_deadline_unix_secs,
+                requested_deadline_unix_secs,
+            } => write!(
+                f,
+                "DP collection cutoff {requested_deadline_unix_secs} precedes authority-frozen minimum {min_deadline_unix_secs} under clock epoch {clock_epoch_id}"
+            ),
             Self::PrivacyBudgetExhausted => write!(f, "privacy domain DP budget exhausted"),
             Self::Crypto(e) => write!(f, "DP authority cryptographic error: {e}"),
             Self::Io(e) => write!(f, "DP authority I/O error: {e}"),
@@ -325,15 +420,26 @@ impl From<CryptoError> for DpAuthorityError {
     }
 }
 
-/// Private cryptographic credentials for signing journal/anchor records and Encrypt-then-MAC
-/// encrypting private blobs (`Amendment D` §3).
+/// Private cryptographic credentials for signing journal/anchor records and authenticating
+/// private blobs (`Amendment D` §3, `AF-1` / `A1`).
 ///
-/// Secret key material is redacted in `Debug`.
+/// Preserves existing Ed25519 `signing_key`, `enc_key`, and `mac_key` derivations for signing
+/// identity and read-only `STDPENC1` legacy compatibility; `STDPENC2` uses the retained `enc_key`
+/// as RFC 5869 `HKDF-SHA-384` `IKM` under a distinct `STDPENC2` domain-separated `info`.
+///
+/// Secret key material is redacted in `Debug` and zeroized on `Drop` (`DP-CRYPTO-02`).
 #[derive(Clone)]
 pub struct DpAuthorityCredentialsV1 {
     signing_key: KeyPair,
     enc_key: [u8; 32],
     mac_key: [u8; 32],
+}
+
+impl Drop for DpAuthorityCredentialsV1 {
+    fn drop(&mut self) {
+        self.enc_key.zeroize();
+        self.mac_key.zeroize();
+    }
 }
 
 impl core::fmt::Debug for DpAuthorityCredentialsV1 {
@@ -349,13 +455,19 @@ impl core::fmt::Debug for DpAuthorityCredentialsV1 {
 impl DpAuthorityCredentialsV1 {
     /// Derive independent Ed25519 signing, encryption, and MAC keys from a non-zero 256-bit master seed.
     pub fn from_master_seed(master_seed: [u8; 32]) -> Result<Self, CryptoError> {
-        if master_seed == [0u8; 32] {
+        let master_seed = Zeroizing::new(master_seed);
+        if *master_seed == [0u8; 32] {
             return Err(CryptoError::AllZeroSeed);
         }
-        let sign_seed = sha256_slices(&[b"swarmtorch.dp_authority.ed25519.v1", &master_seed]);
-        let enc_key = sha256_slices(&[b"swarmtorch.dp_authority.enc.v1", &master_seed]);
-        let mac_key = sha256_slices(&[b"swarmtorch.dp_authority.mac.v1", &master_seed]);
-        let signing_key = KeyPair::from_seed(sign_seed)?;
+        let sign_seed = Zeroizing::new(sha256_slices(&[
+            b"swarmtorch.dp_authority.ed25519.v1",
+            master_seed.as_slice(),
+        ]));
+        // Validate & construct Ed25519 signing key BEFORE deriving symmetric subkeys so any error
+        // path never creates un-zeroized stack copies of `enc_key` / `mac_key` (`DP-CRYPTO-02`).
+        let signing_key = KeyPair::from_seed(*sign_seed)?;
+        let enc_key = sha256_slices(&[b"swarmtorch.dp_authority.enc.v1", master_seed.as_slice()]);
+        let mac_key = sha256_slices(&[b"swarmtorch.dp_authority.mac.v1", master_seed.as_slice()]);
         Ok(Self {
             signing_key,
             enc_key,
@@ -366,13 +478,14 @@ impl DpAuthorityCredentialsV1 {
     /// Construct credentials from separate signing keypair and 256-bit data-encryption key.
     pub fn from_keypair_and_encryption_key(
         signing_key: KeyPair,
-        encryption_key: [u8; 32],
+        mut encryption_key: [u8; 32],
     ) -> Result<Self, CryptoError> {
         if encryption_key == [0u8; 32] {
             return Err(CryptoError::AllZeroSeed);
         }
         let enc_key = sha256_slices(&[b"swarmtorch.dp_authority.enc.v1", &encryption_key]);
         let mac_key = sha256_slices(&[b"swarmtorch.dp_authority.mac.v1", &encryption_key]);
+        encryption_key.zeroize();
         Ok(Self {
             signing_key,
             enc_key,
@@ -382,8 +495,8 @@ impl DpAuthorityCredentialsV1 {
 
     /// Generate fresh credentials from host OS CSPRNG (`getrandom`).
     pub fn generate_os_csprng() -> Result<Self, CryptoError> {
-        let seed = os_random_32_nonzero()?;
-        Self::from_master_seed(seed)
+        let seed = Zeroizing::new(os_random_32_nonzero()?);
+        Self::from_master_seed(*seed)
     }
 
     /// Ed25519 verifying public key bytes.
@@ -401,57 +514,17 @@ impl DpAuthorityCredentialsV1 {
         *auth.sign_prehashed_domain(domain_tag, digest).as_bytes()
     }
 
-    fn encrypt_blob(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, DpAuthorityError> {
-        let mut nonce = [0u8; 24];
-        fill_os_random_bytes(&mut nonce)?;
-        let aad_hash = sha256_slices(&[b"swarmtorch.dp_authority.aad.v1", aad]);
-
-        let mut ciphertext = vec![0u8; plaintext.len()];
-        let mut counter: u64 = 0;
-        let mut offset = 0usize;
-        while offset < plaintext.len() {
-            let ks = sha256_slices(&[
-                b"swarmtorch.dp_authority.ctr.v1",
-                &self.enc_key,
-                &nonce,
-                &aad_hash,
-                &counter.to_le_bytes(),
-            ]);
-            counter = counter.checked_add(1).ok_or(DpAuthorityError::Crypto(
-                CryptoError::InvalidPrivacyParameter,
-            ))?;
-            let chunk = (plaintext.len() - offset).min(32);
-            for i in 0..chunk {
-                ciphertext[offset + i] = plaintext[offset + i] ^ ks[i];
-            }
-            offset += chunk;
-        }
-
-        let tag = hmac_sha256(
-            &self.mac_key,
-            &[
-                b"swarmtorch.dp_authority.mac.v1",
-                PRIVATE_BLOB_MAGIC_V1,
-                &nonce,
-                &aad_hash,
-                &(ciphertext.len() as u64).to_le_bytes(),
-                &ciphertext,
-            ],
-        );
-
-        let mut out = Vec::with_capacity(8 + 24 + 32 + ciphertext.len());
-        out.extend_from_slice(PRIVATE_BLOB_MAGIC_V1);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&tag);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
-    }
-
-    fn decrypt_blob(&self, aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>, DpAuthorityError> {
+    /// Read-only legacy `STDPENC1` authenticated decryption (never invoked for new writes and
+    /// never reached via fallback after a `STDPENC2` authentication failure).
+    fn open_stdpenc1_legacy(
+        &self,
+        aad: &[u8],
+        envelope: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, DpAuthorityError> {
         if envelope.len() < 8 + 24 + 32 || &envelope[..8] != PRIVATE_BLOB_MAGIC_V1 {
             return Err(DpAuthorityError::Halted(
                 DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
-                    detail: "invalid encrypted private blob header".to_string(),
+                    detail: "invalid legacy STDPENC1 encrypted private blob header".to_string(),
                 },
             ));
         }
@@ -459,7 +532,7 @@ impl DpAuthorityCredentialsV1 {
         let expected_tag = &envelope[32..64];
         let ciphertext = &envelope[64..];
         let aad_hash = sha256_slices(&[b"swarmtorch.dp_authority.aad.v1", aad]);
-        let computed_tag = hmac_sha256(
+        let computed_tag = Zeroizing::new(hmac_sha256_legacy(
             &self.mac_key,
             &[
                 b"swarmtorch.dp_authority.mac.v1",
@@ -469,26 +542,27 @@ impl DpAuthorityCredentialsV1 {
                 &(ciphertext.len() as u64).to_le_bytes(),
                 ciphertext,
             ],
-        );
+        ));
         if !ct_eq_32(expected_tag, &computed_tag) {
             return Err(DpAuthorityError::Halted(
                 DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
-                    detail: "encrypted private blob MAC authentication failed".to_string(),
+                    detail: "legacy STDPENC1 encrypted private blob MAC authentication failed"
+                        .to_string(),
                 },
             ));
         }
 
-        let mut plaintext = vec![0u8; ciphertext.len()];
+        let mut plaintext = Zeroizing::new(vec![0u8; ciphertext.len()]);
         let mut counter: u64 = 0;
         let mut offset = 0usize;
         while offset < ciphertext.len() {
-            let ks = sha256_slices(&[
+            let ks = Zeroizing::new(sha256_slices(&[
                 b"swarmtorch.dp_authority.ctr.v1",
                 &self.enc_key,
                 nonce,
                 &aad_hash,
                 &counter.to_le_bytes(),
-            ]);
+            ]));
             counter = counter.checked_add(1).ok_or(DpAuthorityError::Crypto(
                 CryptoError::InvalidPrivacyParameter,
             ))?;
@@ -502,23 +576,403 @@ impl DpAuthorityCredentialsV1 {
     }
 }
 
-fn hmac_sha256(key: &[u8; 32], slices: &[&[u8]]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
+/// Immutable blob-creation context bound into every `STDPENC2` envelope and verified against the
+/// signed journal chain during recovery (`AF-1`).
+///
+/// Captures the preceding authenticated signed record digest and the intended creation record index
+/// rather than the resulting journal digest, avoiding circular digest dependencies while keeping
+/// AAD stable across subsequent journal transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateBlobCreationContextV1 {
+    /// Preceding authenticated signed journal record digest (`tip.record_digest_hex`), or
+    /// 64 lowercase `'0'` hex chars if created for genesis record index 0.
+    pub prev_record_digest_hex: String,
+    /// Intended monotonic journal `record_index` that first references this blob.
+    pub creation_record_index: u64,
+    /// Encryption key epoch (`STDPENC2_DEFAULT_KEY_EPOCH` = 1).
+    pub key_epoch: u32,
+}
+
+/// Complete logical context bound into private DP authority blob encryption and verification (`AF-1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateBlobEnvelopeContextV1 {
+    pub privacy_domain_id_hex: String,
+    pub run_id: RunId,
+    pub round_id: u64,
+    pub attempt_id: String,
+    pub blob_kind: String,
+    pub sender_hex: Option<String>,
+    /// Required (`Some`) for all `STDPENC2` seal/open operations; `None` strictly for read-only
+    /// legacy `STDPENC1` blob references.
+    pub creation: Option<PrivateBlobCreationContextV1>,
+}
+
+impl PrivateBlobEnvelopeContextV1 {
+    /// Canonical legacy `STDPENC1` AAD encoding (used strictly for read-only legacy reads).
+    pub fn legacy_v1_aad(&self) -> Vec<u8> {
+        let kind_label = match self.sender_hex.as_deref() {
+            Some(sender) if self.blob_kind == "update" => format!("update:{sender}"),
+            _ => self.blob_kind.clone(),
+        };
+        let mut aad = Vec::with_capacity(160);
+        aad.extend_from_slice(b"swarmtorch.dp_authority.blob.aad.v1\0");
+        aad.extend_from_slice(self.privacy_domain_id_hex.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(self.run_id.as_bytes());
+        aad.extend_from_slice(&self.round_id.to_le_bytes());
+        aad.extend_from_slice(self.attempt_id.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(kind_label.as_bytes());
+        aad
+    }
+
+    fn append_canonical_v2_context(&self, out: &mut Vec<u8>) -> Result<(), DpAuthorityError> {
+        fn push_len_prefixed(dst: &mut Vec<u8>, bytes: &[u8]) -> Result<(), DpAuthorityError> {
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| DpAuthorityError::Crypto(CryptoError::InvalidPrivacyParameter))?;
+            dst.extend_from_slice(&len.to_le_bytes());
+            dst.extend_from_slice(bytes);
+            Ok(())
+        }
+        push_len_prefixed(out, self.privacy_domain_id_hex.as_bytes())?;
+        out.extend_from_slice(self.run_id.as_bytes());
+        out.extend_from_slice(&self.round_id.to_le_bytes());
+        push_len_prefixed(out, self.attempt_id.as_bytes())?;
+        push_len_prefixed(out, self.blob_kind.as_bytes())?;
+        match self.sender_hex.as_deref() {
+            Some(sender) => {
+                out.push(1u8);
+                push_len_prefixed(out, sender.as_bytes())?;
+            }
+            None => out.push(0u8),
+        }
+        Ok(())
+    }
+}
+
+/// Capabilities advertised by an [`AuthorityCipherProviderV1`] implementation (`AF-1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityCipherCapabilitiesV1 {
+    pub provider_id: &'static str,
+    pub write_format_magic: [u8; 8],
+    pub format_version: u8,
+    pub suite_id: u16,
+    pub aead_algorithm: &'static str,
+    pub kdf_algorithm: &'static str,
+    pub supports_legacy_v1_read: bool,
+    pub max_plaintext_bytes: u64,
+    pub dependency_zeroization_note: &'static str,
+}
+
+/// Narrow host-owned cipher provider boundary for private DP authority blobs (`AF-1`).
+///
+/// Implementations never expose raw derived keys across this boundary; journal signing, cutoff
+/// enforcement, spend anchoring, storage bounds, and durability ordering remain owned by
+/// [`DpAttemptControllerV1`] and [`DpAttemptAuthorityStoreV1`].
+pub trait AuthorityCipherProviderV1 {
+    /// Seal `plaintext` into an authenticated `STDPENC2` envelope bound to `context`.
+    fn seal(
+        &self,
+        creds: &DpAuthorityCredentialsV1,
+        context: &PrivateBlobEnvelopeContextV1,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, DpAuthorityError>;
+
+    /// Authenticate and open a `STDPENC2` (or read-only legacy `STDPENC1`) envelope bound to `context`.
+    ///
+    /// A malformed or authentication-failed `STDPENC2` envelope MUST halt immediately and NEVER
+    /// fall back to the legacy `STDPENC1` parser.
+    fn open(
+        &self,
+        creds: &DpAuthorityCredentialsV1,
+        context: &PrivateBlobEnvelopeContextV1,
+        envelope: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, DpAuthorityError>;
+
+    /// Report advertised algorithms, limits, and honest dependency zeroization scope.
+    fn capabilities(&self) -> AuthorityCipherCapabilitiesV1;
+}
+
+/// Default qualified `A1` host cipher provider (`AF-1`):
+/// `AES-256-GCM` (`aes-gcm 0.10.3`) + RFC 5869 `HKDF-SHA-384` (`hkdf 0.12.4`), fresh 32-byte
+/// OS-CSPRNG salt, fresh 12-byte OS-CSPRNG nonce, context-bound key derivation and authenticated
+/// envelope binding, V2-only writes, and explicit read-only `STDPENC1` legacy compatibility.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultAuthorityCipherProviderV1;
+
+impl DefaultAuthorityCipherProviderV1 {
+    fn build_stdpenc2_header_prefix(
+        creation: &PrivateBlobCreationContextV1,
+    ) -> Result<[u8; 55], DpAuthorityError> {
+        if creation.key_epoch == 0 {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: "invalid zero key_epoch in STDPENC2 creation context".to_string(),
+                },
+            ));
+        }
+        let prev_digest =
+            decode_hex_exact::<32>(&creation.prev_record_digest_hex).map_err(|_| {
+                DpAuthorityError::Halted(DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: "invalid prev_record_digest_hex in STDPENC2 creation context"
+                        .to_string(),
+                })
+            })?;
+        let mut prefix = [0u8; 55];
+        prefix[0..8].copy_from_slice(PRIVATE_BLOB_MAGIC_V2);
+        prefix[8] = STDPENC2_FORMAT_VERSION;
+        prefix[9..11].copy_from_slice(&STDPENC2_SUITE_AES256GCM_HKDF_SHA384.to_le_bytes());
+        prefix[11..15].copy_from_slice(&creation.key_epoch.to_le_bytes());
+        prefix[15..23].copy_from_slice(&creation.creation_record_index.to_le_bytes());
+        prefix[23..55].copy_from_slice(&prev_digest);
+        Ok(prefix)
+    }
+
+    fn build_stdpenc2_kdf_info(
+        header_prefix_55: &[u8; 55],
+        context: &PrivateBlobEnvelopeContextV1,
+    ) -> Result<Vec<u8>, DpAuthorityError> {
+        let mut info = Vec::with_capacity(256);
+        info.extend_from_slice(STDPENC2_HKDF_INFO_DOMAIN_V1);
+        info.extend_from_slice(header_prefix_55);
+        context.append_canonical_v2_context(&mut info)?;
+        Ok(info)
+    }
+
+    fn build_stdpenc2_aead_aad(
+        full_header_99: &[u8; STDPENC2_HEADER_LEN],
+        context: &PrivateBlobEnvelopeContextV1,
+    ) -> Result<Vec<u8>, DpAuthorityError> {
+        let mut aad = Vec::with_capacity(256);
+        aad.extend_from_slice(STDPENC2_AEAD_AAD_DOMAIN_V1);
+        aad.extend_from_slice(full_header_99);
+        context.append_canonical_v2_context(&mut aad)?;
+        Ok(aad)
+    }
+
+    fn derive_stdpenc2_key(
+        enc_key_ikm: &[u8; 32],
+        salt: &[u8; STDPENC2_SALT_LEN],
+        kdf_info: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, DpAuthorityError> {
+        // RFC 5869: HKDF-Extract(salt, IKM), then HKDF-Expand(PRK, info, 32).
+        let hk = Hkdf::<Sha384>::new(Some(salt.as_slice()), enc_key_ikm.as_slice());
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hk.expand(kdf_info, okm.as_mut())
+            .map_err(|_| DpAuthorityError::Crypto(CryptoError::InvalidPrivacyParameter))?;
+        Ok(okm)
+    }
+
+    /// Seal using caller-supplied `(salt, nonce)` — used internally by `seal` after OS CSPRNG draw
+    /// and directly by KAT / snapshot-misuse unit tests.
+    fn seal_with_salt_and_nonce(
+        creds: &DpAuthorityCredentialsV1,
+        context: &PrivateBlobEnvelopeContextV1,
+        plaintext: &[u8],
+        salt: [u8; STDPENC2_SALT_LEN],
+        nonce: [u8; STDPENC2_NONCE_LEN],
+    ) -> Result<Vec<u8>, DpAuthorityError> {
+        if (plaintext.len() as u64) > MAX_PRIVATE_AUTHORITY_BLOB_BYTES {
+            return Err(DpAuthorityError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private authority blob exceeds bounded size limit",
+            )));
+        }
+        let creation =
+            context
+                .creation
+                .as_ref()
+                .ok_or_else(|| DpAuthorityError::InvalidStateTransition {
+                    expected: "immutable STDPENC2 creation context".to_string(),
+                    actual: "None".to_string(),
+                })?;
+        let header_prefix = Self::build_stdpenc2_header_prefix(creation)?;
+        let mut full_header = [0u8; STDPENC2_HEADER_LEN];
+        full_header[0..55].copy_from_slice(&header_prefix);
+        full_header[55..87].copy_from_slice(&salt);
+        full_header[87..99].copy_from_slice(&nonce);
+
+        let kdf_info = Self::build_stdpenc2_kdf_info(&header_prefix, context)?;
+        let aad = Self::build_stdpenc2_aead_aad(&full_header, context)?;
+        let okm = Self::derive_stdpenc2_key(&creds.enc_key, &salt, &kdf_info)?;
+
+        let cipher = Aes256Gcm::new_from_slice(okm.as_ref())
+            .map_err(|_| DpAuthorityError::Crypto(CryptoError::InvalidPrivacyParameter))?;
+        let ciphertext_and_tag = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| DpAuthorityError::Crypto(CryptoError::InvalidPrivacyParameter))?;
+
+        let mut out = Vec::with_capacity(STDPENC2_HEADER_LEN + ciphertext_and_tag.len());
+        out.extend_from_slice(&full_header);
+        out.extend_from_slice(&ciphertext_and_tag);
+        Ok(out)
+    }
+
+    fn open_stdpenc2(
+        creds: &DpAuthorityCredentialsV1,
+        context: &PrivateBlobEnvelopeContextV1,
+        envelope: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, DpAuthorityError> {
+        if envelope.len() < STDPENC2_HEADER_LEN + STDPENC2_TAG_LEN {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: "truncated STDPENC2 private blob envelope".to_string(),
+                },
+            ));
+        }
+        let creation = context.creation.as_ref().ok_or_else(|| {
+            DpAuthorityError::Halted(DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                detail: "STDPENC2 blob missing expected immutable creation context".to_string(),
+            })
+        })?;
+        let expected_prefix = Self::build_stdpenc2_header_prefix(creation)?;
+        let mut full_header = [0u8; STDPENC2_HEADER_LEN];
+        full_header.copy_from_slice(&envelope[..STDPENC2_HEADER_LEN]);
+
+        if full_header[8] != STDPENC2_FORMAT_VERSION {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: format!("unsupported STDPENC2 format_version {}", full_header[8]),
+                },
+            ));
+        }
+        let suite_id = u16::from_le_bytes([full_header[9], full_header[10]]);
+        if suite_id != STDPENC2_SUITE_AES256GCM_HKDF_SHA384 {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: format!("unsupported STDPENC2 suite_id 0x{suite_id:04x}"),
+                },
+            ));
+        }
+        if full_header[0..55] != expected_prefix {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: "STDPENC2 header key_epoch or immutable creation context mismatch"
+                        .to_string(),
+                },
+            ));
+        }
+        let mut salt = [0u8; STDPENC2_SALT_LEN];
+        salt.copy_from_slice(&full_header[55..87]);
+        let mut nonce = [0u8; STDPENC2_NONCE_LEN];
+        nonce.copy_from_slice(&full_header[87..99]);
+
+        let kdf_info = Self::build_stdpenc2_kdf_info(&expected_prefix, context)?;
+        let aad = Self::build_stdpenc2_aead_aad(&full_header, context)?;
+        let okm = Self::derive_stdpenc2_key(&creds.enc_key, &salt, &kdf_info)?;
+
+        let cipher = Aes256Gcm::new_from_slice(okm.as_ref())
+            .map_err(|_| DpAuthorityError::Crypto(CryptoError::InvalidPrivacyParameter))?;
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &envelope[STDPENC2_HEADER_LEN..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                DpAuthorityError::Halted(DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: "STDPENC2 AES-256-GCM authentication failed".to_string(),
+                })
+            })?;
+        Ok(Zeroizing::new(plaintext))
+    }
+}
+
+impl AuthorityCipherProviderV1 for DefaultAuthorityCipherProviderV1 {
+    fn seal(
+        &self,
+        creds: &DpAuthorityCredentialsV1,
+        context: &PrivateBlobEnvelopeContextV1,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, DpAuthorityError> {
+        let mut salt = [0u8; STDPENC2_SALT_LEN];
+        fill_os_random_bytes(&mut salt)?;
+        if salt == [0u8; STDPENC2_SALT_LEN] {
+            return Err(DpAuthorityError::Crypto(CryptoError::AllZeroSeed));
+        }
+        let mut nonce = [0u8; STDPENC2_NONCE_LEN];
+        fill_os_random_bytes(&mut nonce)?;
+        if nonce == [0u8; STDPENC2_NONCE_LEN] {
+            return Err(DpAuthorityError::Crypto(CryptoError::AllZeroSeed));
+        }
+        Self::seal_with_salt_and_nonce(creds, context, plaintext, salt, nonce)
+    }
+
+    fn open(
+        &self,
+        creds: &DpAuthorityCredentialsV1,
+        context: &PrivateBlobEnvelopeContextV1,
+        envelope: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, DpAuthorityError> {
+        match envelope.get(..8) {
+            Some(magic) if magic == PRIVATE_BLOB_MAGIC_V2 => {
+                // Explicit V2 dispatch: ANY failure halts immediately; NEVER falls back to V1!
+                Self::open_stdpenc2(creds, context, envelope)
+            }
+            Some(magic) if magic == PRIVATE_BLOB_MAGIC_V1 => {
+                // Explicit read-only V1 legacy dispatch: disallowed whenever a V2 creation context
+                // was bound in the signed journal reference (blocks V2 -> V1 downgrade).
+                if context.creation.is_some() {
+                    return Err(DpAuthorityError::Halted(
+                        DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                            detail:
+                                "unexpected legacy STDPENC1 envelope for STDPENC2 blob reference"
+                                    .to_string(),
+                        },
+                    ));
+                }
+                let legacy_aad = context.legacy_v1_aad();
+                creds.open_stdpenc1_legacy(&legacy_aad, envelope)
+            }
+            _ => Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: "unknown or truncated encrypted private blob magic".to_string(),
+                },
+            )),
+        }
+    }
+
+    fn capabilities(&self) -> AuthorityCipherCapabilitiesV1 {
+        AuthorityCipherCapabilitiesV1 {
+            provider_id: "swarmtorch.authority_cipher.a1.rustcrypto_aes256gcm_hkdf_sha384.v1",
+            write_format_magic: *PRIVATE_BLOB_MAGIC_V2,
+            format_version: STDPENC2_FORMAT_VERSION,
+            suite_id: STDPENC2_SUITE_AES256GCM_HKDF_SHA384,
+            aead_algorithm: "AES-256-GCM (aes-gcm 0.10.3)",
+            kdf_algorithm: "RFC 5869 HKDF-SHA-384 (hkdf 0.12.4)",
+            supports_legacy_v1_read: true,
+            max_plaintext_bytes: MAX_PRIVATE_AUTHORITY_BLOB_BYTES,
+            dependency_zeroization_note: STDPENC2_A1_DEPENDENCY_ZEROIZE_NOTE,
+        }
+    }
+}
+
+fn hmac_sha256_legacy(key: &[u8; 32], slices: &[&[u8]]) -> [u8; 32] {
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
     for i in 0..32 {
         ipad[i] ^= key[i];
         opad[i] ^= key[i];
     }
     let mut inner = Sha256::new();
-    inner.update(ipad);
+    inner.update(ipad.as_slice());
     for s in slices {
         inner.update(s);
     }
-    let inner_digest = inner.finalize();
+    let inner_digest = Zeroizing::new(<[u8; 32]>::from(inner.finalize()));
 
     let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
+    outer.update(opad.as_slice());
+    outer.update(inner_digest.as_slice());
     outer.finalize().into()
 }
 
@@ -527,11 +981,7 @@ fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     if a.len() != 32 {
         return false;
     }
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    bool::from(a.ct_eq(b.as_slice()))
 }
 
 /// Normalize a path for containment checks without requiring every leaf component to exist yet.
@@ -647,7 +1097,7 @@ fn enforce_private_file_mode(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Reference to a verified, Encrypt-then-MAC encrypted blob stored in the private authority.
+/// Reference to a verified, authenticated encrypted blob stored in the private authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptedBlobRefV1 {
@@ -663,6 +1113,10 @@ pub struct EncryptedBlobRefV1 {
     pub plaintext_bytes: u64,
     /// Exact on-disk ciphertext byte length.
     pub ciphertext_bytes: u64,
+    /// Immutable creation context bound into `STDPENC2` envelopes (`AF-1`).
+    /// `None` strictly for read-only legacy `STDPENC1` blob references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_context: Option<PrivateBlobCreationContextV1>,
 }
 
 /// Receipt recorded privately before acknowledging an accepted client update (`Amendment D` Case 3).
@@ -695,6 +1149,25 @@ struct PrivateCohortBlobPayloadV1 {
     authorized_peers_hex: Vec<String>,
 }
 
+impl Drop for PrivateCohortBlobPayloadV1 {
+    fn drop(&mut self) {
+        self.cohort_record.run_id_bytes.zeroize();
+        self.cohort_record.authorized_cohort_digest_sha256.zeroize();
+        self.cohort_record.subsampling_rate_q_hex.zeroize();
+        for peer in &mut self.cohort_record.sampled_peers {
+            peer.0.zeroize();
+        }
+        self.cohort_record.sampled_peers.clear();
+        self.cohort_record.sampled_cohort_digest_sha256.zeroize();
+        self.cohort_record.sampling_seed_commitment_sha256.zeroize();
+        self.cohort_signature_hex.zeroize();
+        for peer in &mut self.authorized_peers_hex {
+            peer.zeroize();
+        }
+        self.authorized_peers_hex.clear();
+    }
+}
+
 /// Encrypted private client update blob payload (`AttemptSampled`), storing IEEE-754 `f32` bits
 /// losslessly as `u32` so JSON serialization never drifts without `serde_json/float_roundtrip`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -706,11 +1179,19 @@ struct PrivateUpdateBlobPayloadV1 {
     gradients_bits: Vec<u32>,
 }
 
+impl Drop for PrivateUpdateBlobPayloadV1 {
+    fn drop(&mut self) {
+        self.sender.zeroize();
+        self.gradients_bits.zeroize();
+    }
+}
+
 impl PrivateUpdateBlobPayloadV1 {
     fn from_update(update: &GradientUpdate) -> Result<Self, DpAuthorityError> {
         let mut gradients_bits = Vec::with_capacity(update.gradients.len());
         for &g in &update.gradients {
             if !g.is_finite() {
+                gradients_bits.zeroize();
                 return Err(DpAuthorityError::Crypto(
                     CryptoError::InvalidPrivacyParameter,
                 ));
@@ -725,11 +1206,13 @@ impl PrivateUpdateBlobPayloadV1 {
         })
     }
 
-    fn into_update(self) -> Result<GradientUpdate, DpAuthorityError> {
+    fn to_update(&self) -> Result<GradientUpdate, DpAuthorityError> {
         let mut gradients = Vec::with_capacity(self.gradients_bits.len());
-        for bits in self.gradients_bits {
+        for &bits in &self.gradients_bits {
             let v = f32::from_bits(bits);
             if !v.is_finite() {
+                // Volatile zeroization of partial sensitive gradient conversions (`DP-CRYPTO-02`).
+                gradients.zeroize();
                 return Err(DpAuthorityError::Halted(
                     DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
                         detail: "private update blob contained non-finite gradient bits"
@@ -764,6 +1247,32 @@ pub struct PrivateSanitizedBlobPayloadV1 {
     pub proof_signature_hex: String,
 }
 
+impl Drop for PrivateSanitizedBlobPayloadV1 {
+    fn drop(&mut self) {
+        self.attempt_id.zeroize();
+        self.parent_model_digest_hex.zeroize();
+        if let Some(ref mut opt) = self.parent_optimizer_digest_hex {
+            opt.zeroize();
+        }
+        self.noisy_mean_update_bits.zeroize();
+        self.proof_record.run_id_bytes.zeroize();
+        self.proof_record.parent_digest_bytes.zeroize();
+        self.proof_record.clipping_radius_tau_hex.zeroize();
+        self.proof_record.noise_multiplier_hex.zeroize();
+        self.proof_record.target_delta_hex.zeroize();
+        self.proof_record.max_epsilon_hex.zeroize();
+        self.proof_record.subsampling_rate_q_hex.zeroize();
+        self.proof_record
+            .fixed_sensitivity_denominator_hex
+            .zeroize();
+        self.proof_record.per_coordinate_noise_stddev_hex.zeroize();
+        self.proof_record.sampled_cohort_digest_sha256.zeroize();
+        self.proof_record.sanitized_output_digest_sha256.zeroize();
+        self.proof_record.noise_seed_commitment_sha256.zeroize();
+        self.proof_signature_hex.zeroize();
+    }
+}
+
 impl PrivateSanitizedBlobPayloadV1 {
     /// Decode bit-exact `noisy_mean_update` coordinates, rejecting non-finite or `-0.0` bit patterns.
     pub fn decode_noisy_mean_update(&self) -> Result<Vec<f32>, DpAuthorityError> {
@@ -771,6 +1280,7 @@ impl PrivateSanitizedBlobPayloadV1 {
         for &bits in &self.noisy_mean_update_bits {
             let v = f32::from_bits(bits);
             if !v.is_finite() || (v == 0.0 && v.is_sign_negative()) {
+                out.zeroize();
                 return Err(DpAuthorityError::Halted(
                     DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
                         detail:
@@ -805,6 +1315,25 @@ pub struct PrivatePublicationPackageV1 {
     pub ts_unix_ns: u64,
 }
 
+impl Drop for PrivatePublicationPackageV1 {
+    fn drop(&mut self) {
+        self.attempt_id.zeroize();
+        self.parent_model_digest_hex.zeroize();
+        if let Some(ref mut opt) = self.parent_optimizer_digest_hex {
+            opt.zeroize();
+        }
+        self.candidate_model_parameter_bits.zeroize();
+        if let Some(ref mut opt_json) = self.candidate_optimizer_snapshot_json {
+            opt_json.zeroize();
+        }
+        if let Some(ref mut fit) = self.fitness_score_bits {
+            fit.zeroize();
+        }
+        self.checkpoint_digest_hex.zeroize();
+        self.package_digest_hex.zeroize();
+    }
+}
+
 impl PrivatePublicationPackageV1 {
     /// Decode bit-exact `candidate_model` parameters, rejecting any non-finite IEEE-754 bit pattern.
     pub fn decode_candidate_model_parameters(&self) -> Result<Vec<f32>, DpAuthorityError> {
@@ -812,6 +1341,7 @@ impl PrivatePublicationPackageV1 {
         for &bits in &self.candidate_model_parameter_bits {
             let v = f32::from_bits(bits);
             if !v.is_finite() {
+                out.zeroize();
                 return Err(DpAuthorityError::Halted(
                     DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
                         detail: "PublicationReady blob contained non-finite model parameter bits"
@@ -877,6 +1407,9 @@ pub struct DpAuthorityJournalRecordV1 {
     /// Binding 6: private sample blob ref, persisted cutoff, admission receipts, & private equivocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_cutoff: Option<DpCollectionCutoffV1>,
+    /// Optional authority-frozen minimum cutoff policy enforced for this round (`T1-C02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_min_cutoff: Option<DpAuthorizedCutoffPolicyV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cohort_blob_ref: Option<EncryptedBlobRefV1>,
     #[serde(default)]
@@ -1234,6 +1767,12 @@ pub enum DpAuthorityFaultHookV1 {
     /// before transitioning the private authority journal from `PublicationReady` to `Committed`
     /// (`Plan Addendum #2` crash position 4).
     FailAfterPublicCommitBeforeJournalCommitted,
+    /// Fail during legacy `STDPENC1 -> STDPENC2` blob migration AFTER writing new V2 blobs on disk
+    /// and BEFORE committing the replacement journal transition (`AF-1`).
+    FailBeforeMigrationJournalCommit,
+    /// Fail during legacy `STDPENC1 -> STDPENC2` blob migration AFTER committing the replacement
+    /// journal transition and BEFORE unlinking old `STDPENC1` blobs (`AF-1`).
+    FailAfterMigrationJournalBeforeV1Unlink,
     /// Simulate disk full (`ENOSPC` / `WriteZero`) before committing a critical record.
     SimulateDiskFull,
 }
@@ -1250,22 +1789,23 @@ pub trait DpAttemptAuthorityStoreV1 {
         record: &DpAuthorityJournalRecordV1,
     ) -> Result<(), DpAuthorityError>;
 
-    /// Encrypt, write, sync, re-read, and SHA-256-verify a private blob BEFORE referencing it in the journal.
+    /// Encrypt, write, sync, re-read, and verify a private blob BEFORE referencing it in the journal.
     fn put_verified_private_blob(
         &mut self,
-        kind: &str,
-        aad: &[u8],
+        context: &PrivateBlobEnvelopeContextV1,
         plaintext: &[u8],
         creds: &DpAuthorityCredentialsV1,
+        cipher: &dyn AuthorityCipherProviderV1,
     ) -> Result<EncryptedBlobRefV1, DpAuthorityError>;
 
-    /// Load, MAC-authenticate, decrypt, and SHA-256-verify a referenced private blob.
+    /// Load, authenticate, decrypt, and SHA-256-verify a referenced private blob.
     fn get_verified_private_blob(
         &self,
         blob_ref: &EncryptedBlobRefV1,
-        aad: &[u8],
+        context: &PrivateBlobEnvelopeContextV1,
         creds: &DpAuthorityCredentialsV1,
-    ) -> Result<Vec<u8>, DpAuthorityError>;
+        cipher: &dyn AuthorityCipherProviderV1,
+    ) -> Result<Zeroizing<Vec<u8>>, DpAuthorityError>;
 
     /// Remove a transient private blob (e.g. raw client updates after `Committed`).
     fn remove_private_blob(
@@ -1501,19 +2041,37 @@ impl DpAttemptAuthorityStoreV1 for FileDpAuthorityStoreV1 {
 
     fn put_verified_private_blob(
         &mut self,
-        kind: &str,
-        aad: &[u8],
+        context: &PrivateBlobEnvelopeContextV1,
         plaintext: &[u8],
         creds: &DpAuthorityCredentialsV1,
+        cipher: &dyn AuthorityCipherProviderV1,
     ) -> Result<EncryptedBlobRefV1, DpAuthorityError> {
-        if (plaintext.len() as u64) > MAX_PRIVATE_AUTHORITY_BLOB_BYTES {
+        let caps = cipher.capabilities();
+        let max_len = MAX_PRIVATE_AUTHORITY_BLOB_BYTES.min(caps.max_plaintext_bytes);
+        if (plaintext.len() as u64) > max_len {
             return Err(DpAuthorityError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "private authority blob exceeds bounded size limit",
             )));
         }
+        let creation =
+            context
+                .creation
+                .clone()
+                .ok_or_else(|| DpAuthorityError::InvalidStateTransition {
+                    expected: "immutable STDPENC2 creation context".to_string(),
+                    actual: "None".to_string(),
+                })?;
         let plaintext_sha = sha256_slices(&[plaintext]);
-        let encrypted = creds.encrypt_blob(aad, plaintext)?;
+        let encrypted = cipher.seal(creds, context, plaintext)?;
+        if !encrypted.starts_with(PRIVATE_BLOB_MAGIC_V2) {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: "cipher provider refused to emit STDPENC2 format for new private blob"
+                        .to_string(),
+                },
+            ));
+        }
         let ciphertext_sha = sha256_slices(&[&encrypted]);
         let blob_id_hex = hex_lower(&ciphertext_sha);
         let blob_path = self.blobs_dir.join(format!("{blob_id_hex}.enc"));
@@ -1522,6 +2080,8 @@ impl DpAttemptAuthorityStoreV1 for FileDpAuthorityStoreV1 {
         enforce_private_file_mode(&blob_path)?;
 
         // Mandatory write-then-verify before any journal commit references this blob (Amendment D §3).
+        // `decrypted` is wrapped in `Zeroizing<Vec<u8>>` so the post-write verification copy is
+        // zeroized on both success and error paths (`DP-CRYPTO-02`).
         let read_back = read_bytes_bounded(&blob_path, MAX_PRIVATE_AUTHORITY_BLOB_BYTES + 1024)?;
         let read_back_cipher_sha = sha256_slices(&[&read_back]);
         if read_back_cipher_sha != ciphertext_sha {
@@ -1533,8 +2093,8 @@ impl DpAttemptAuthorityStoreV1 for FileDpAuthorityStoreV1 {
                 },
             ));
         }
-        let decrypted = creds.decrypt_blob(aad, &read_back)?;
-        if sha256_slices(&[&decrypted]) != plaintext_sha {
+        let decrypted = cipher.open(creds, context, &read_back)?;
+        if sha256_slices(&[decrypted.as_slice()]) != plaintext_sha {
             return Err(DpAuthorityError::Halted(
                 DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
                     detail: format!(
@@ -1545,21 +2105,43 @@ impl DpAttemptAuthorityStoreV1 for FileDpAuthorityStoreV1 {
         }
 
         Ok(EncryptedBlobRefV1 {
-            kind: kind.to_string(),
+            kind: context.blob_kind.clone(),
             blob_id_hex,
             plaintext_sha256_hex: hex_lower(&plaintext_sha),
             ciphertext_sha256_hex: hex_lower(&ciphertext_sha),
             plaintext_bytes: plaintext.len() as u64,
             ciphertext_bytes: encrypted.len() as u64,
+            creation_context: Some(creation),
         })
     }
 
     fn get_verified_private_blob(
         &self,
         blob_ref: &EncryptedBlobRefV1,
-        aad: &[u8],
+        context: &PrivateBlobEnvelopeContextV1,
         creds: &DpAuthorityCredentialsV1,
-    ) -> Result<Vec<u8>, DpAuthorityError> {
+        cipher: &dyn AuthorityCipherProviderV1,
+    ) -> Result<Zeroizing<Vec<u8>>, DpAuthorityError> {
+        if blob_ref.kind != context.blob_kind {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: format!(
+                        "blob {} kind '{}' disagrees with expected slot kind '{}'",
+                        blob_ref.blob_id_hex, blob_ref.kind, context.blob_kind
+                    ),
+                },
+            ));
+        }
+        if blob_ref.creation_context != context.creation {
+            return Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                    detail: format!(
+                        "blob {} creation_context disagrees with expected envelope context",
+                        blob_ref.blob_id_hex
+                    ),
+                },
+            ));
+        }
         let expected_cipher_sha =
             decode_hex_exact::<32>(&blob_ref.ciphertext_sha256_hex).map_err(|_| {
                 DpAuthorityError::Halted(DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
@@ -1593,9 +2175,9 @@ impl DpAttemptAuthorityStoreV1 for FileDpAuthorityStoreV1 {
                 },
             ));
         }
-        let plaintext = creds.decrypt_blob(aad, &encrypted)?;
+        let plaintext = cipher.open(creds, context, &encrypted)?;
         if (plaintext.len() as u64) != blob_ref.plaintext_bytes
-            || sha256_slices(&[&plaintext]) != expected_plain_sha
+            || sha256_slices(&[plaintext.as_slice()]) != expected_plain_sha
         {
             return Err(DpAuthorityError::Halted(
                 DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
@@ -2305,6 +2887,25 @@ pub struct ResumedAttemptV1 {
     pub debit_authorization: Option<DpDebitAuthorizationV1>,
 }
 
+impl Drop for ResumedAttemptV1 {
+    fn drop(&mut self) {
+        self.attempt_id.zeroize();
+        self.parent_model_digest_hex.zeroize();
+        if let Some(ref mut opt) = self.parent_optimizer_digest_hex {
+            opt.zeroize();
+        }
+        for upd in self.admitted_updates.values_mut() {
+            upd.sender.zeroize();
+            upd.gradients.zeroize();
+        }
+        self.admitted_updates.clear();
+        for digest in self.admitted_payload_digests.values_mut() {
+            digest.zeroize();
+        }
+        self.admitted_payload_digests.clear();
+    }
+}
+
 /// Recovered abandoned attempt requiring a fresh attempt draw & fresh charge (`SpentAbandoned`).
 #[derive(Debug, Clone)]
 pub struct AbandonedAttemptRecoveryV1 {
@@ -2386,27 +2987,76 @@ pub struct DpAttemptControllerV1<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorS
     authority_store: A,
     spend_anchor: S,
     creds: DpAuthorityCredentialsV1,
+    cipher_provider: Box<dyn AuthorityCipherProviderV1 + Send + Sync>,
     ownership: CoordinatorOwnershipGenerationV1,
     tip: Option<DpAuthorityJournalRecordV1>,
+    authorized_round_cutoff_policies: BTreeMap<u64, DpAuthorizedCutoffPolicyV1>,
     fault_hook: Option<DpAuthorityFaultHookV1>,
 }
 
 impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV1<A, S> {
-    /// Construct a controller bound to `authority_store`, `spend_anchor`, `creds`, and `ownership`.
+    /// Construct a controller bound to `authority_store`, `spend_anchor`, `creds`, and `ownership`,
+    /// using the default qualified `A1` [`DefaultAuthorityCipherProviderV1`] (`STDPENC2`).
     pub fn new(
         authority_store: A,
         spend_anchor: S,
         creds: DpAuthorityCredentialsV1,
         ownership: CoordinatorOwnershipGenerationV1,
     ) -> Self {
-        Self {
+        Self::new_with_cipher_provider(
             authority_store,
             spend_anchor,
             creds,
             ownership,
+            Box::new(DefaultAuthorityCipherProviderV1),
+        )
+    }
+
+    /// Construct a controller with an explicit host-owned [`AuthorityCipherProviderV1`] (`AF-1`).
+    pub fn new_with_cipher_provider(
+        authority_store: A,
+        spend_anchor: S,
+        creds: DpAuthorityCredentialsV1,
+        ownership: CoordinatorOwnershipGenerationV1,
+        cipher_provider: Box<dyn AuthorityCipherProviderV1 + Send + Sync>,
+    ) -> Self {
+        Self {
+            authority_store,
+            spend_anchor,
+            creds,
+            cipher_provider,
+            ownership,
             tip: None,
+            authorized_round_cutoff_policies: BTreeMap::new(),
             fault_hook: None,
         }
+    }
+
+    /// Advertised cipher capabilities of the active [`AuthorityCipherProviderV1`].
+    pub fn cipher_capabilities(&self) -> AuthorityCipherCapabilitiesV1 {
+        self.cipher_provider.capabilities()
+    }
+
+    /// Freeze an authority-origin minimum collection cutoff policy for `round_id` (`T1-C02`).
+    ///
+    /// Once authorized for `round_id`, any subsequent [`Self::begin_attempt`] for `round_id` MUST
+    /// match `policy.clock_epoch_id` and satisfy `collection_cutoff.deadline_unix_secs >= policy.min_deadline_unix_secs`.
+    pub fn authorize_round_cutoff_policy(
+        &mut self,
+        round_id: u64,
+        policy: DpAuthorizedCutoffPolicyV1,
+    ) -> Result<(), DpAuthorityError> {
+        if let Some(&existing) = self.authorized_round_cutoff_policies.get(&round_id) {
+            if existing != policy {
+                return Err(DpAuthorityError::InvalidStateTransition {
+                    expected: format!("immutable round {round_id} cutoff policy {existing:?}"),
+                    actual: format!("{policy:?}"),
+                });
+            }
+        }
+        self.authorized_round_cutoff_policies
+            .insert(round_id, policy);
+        Ok(())
     }
 
     /// Install a one-shot deterministic fault hook for crash-recovery testing.
@@ -2446,23 +3096,144 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         Ok(())
     }
 
-    fn blob_aad(
+    fn blob_context(
         privacy_domain_id_hex: &str,
         run_id: RunId,
         round_id: u64,
         attempt_id: &str,
-        kind: &str,
-    ) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(160);
-        aad.extend_from_slice(b"swarmtorch.dp_authority.blob.aad.v1\0");
-        aad.extend_from_slice(privacy_domain_id_hex.as_bytes());
-        aad.push(0);
-        aad.extend_from_slice(run_id.as_bytes());
-        aad.extend_from_slice(&round_id.to_le_bytes());
-        aad.extend_from_slice(attempt_id.as_bytes());
-        aad.push(0);
-        aad.extend_from_slice(kind.as_bytes());
-        aad
+        blob_kind: &str,
+        sender_hex: Option<String>,
+        creation: Option<PrivateBlobCreationContextV1>,
+    ) -> PrivateBlobEnvelopeContextV1 {
+        PrivateBlobEnvelopeContextV1 {
+            privacy_domain_id_hex: privacy_domain_id_hex.to_string(),
+            run_id,
+            round_id,
+            attempt_id: attempt_id.to_string(),
+            blob_kind: blob_kind.to_string(),
+            sender_hex,
+            creation,
+        }
+    }
+
+    fn verify_blob_creation_context_in_journal(
+        records: &[DpAuthorityJournalRecordV1],
+        tip: &DpAuthorityJournalRecordV1,
+        attempt_id: &str,
+        expected_kind: &str,
+        blob_ref: &EncryptedBlobRefV1,
+        sender_hex: Option<&str>,
+    ) -> Result<(), DpAuthorityHaltReasonV1> {
+        if blob_ref.kind != expected_kind {
+            return Err(DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                detail: format!(
+                    "blob {} kind '{}' disagrees with expected journal slot '{}'",
+                    blob_ref.blob_id_hex, blob_ref.kind, expected_kind
+                ),
+            });
+        }
+        let Some(ref creation) = blob_ref.creation_context else {
+            // Read-only legacy STDPENC1 reference has no creation_context.
+            return Ok(());
+        };
+        let idx = usize::try_from(creation.creation_record_index).map_err(|_| {
+            DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                detail: "STDPENC2 creation_record_index exceeds addressable journal length"
+                    .to_string(),
+            }
+        })?;
+        let Some(created_rec) = records.get(idx) else {
+            return Err(DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                detail: format!(
+                    "STDPENC2 creation_record_index {} out of verified journal bounds (len={})",
+                    creation.creation_record_index,
+                    records.len()
+                ),
+            });
+        };
+        if created_rec.record_index != creation.creation_record_index
+            || created_rec.prev_record_digest_hex != creation.prev_record_digest_hex
+            || created_rec.run_id != tip.run_id
+            || created_rec.round_id != tip.round_id
+            || created_rec.attempt_id.as_deref() != Some(attempt_id)
+        {
+            return Err(DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                detail: format!(
+                    "STDPENC2 creation context for {} disagrees with verified journal record {}",
+                    blob_ref.blob_id_hex, creation.creation_record_index
+                ),
+            });
+        }
+        let ref_present_in_created_rec = match expected_kind {
+            "cohort" => created_rec.cohort_blob_ref.as_ref() == Some(blob_ref),
+            "update" => sender_hex
+                .and_then(|s| created_rec.admitted_update_refs.get(s))
+                .is_some_and(|r| &r.blob_ref == blob_ref),
+            "sanitized" => created_rec.sanitized_blob_ref.as_ref() == Some(blob_ref),
+            "publication" => created_rec.publication_blob_ref.as_ref() == Some(blob_ref),
+            _ => false,
+        };
+        if !ref_present_in_created_rec {
+            return Err(DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                detail: format!(
+                    "STDPENC2 blob {} not anchored at declared creation_record_index {}",
+                    blob_ref.blob_id_hex, creation.creation_record_index
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Remove any superseded legacy `STDPENC1` blob files referenced in earlier journal records
+    /// that are no longer referenced by `active_tip` (`AF-1`, closes post-migration crash orphans).
+    fn cleanup_superseded_legacy_v1_blobs(
+        &mut self,
+        records: &[DpAuthorityJournalRecordV1],
+        active_tip: &DpAuthorityJournalRecordV1,
+    ) {
+        let mut active_ids: BTreeSet<&str> = BTreeSet::new();
+        let retain_active_refs = !matches!(
+            active_tip.state,
+            DpAttemptStateV1::Committed | DpAttemptStateV1::SpentAbandoned
+        );
+        if retain_active_refs {
+            if let Some(ref r) = active_tip.cohort_blob_ref {
+                active_ids.insert(r.blob_id_hex.as_str());
+            }
+            for rec in active_tip.admitted_update_refs.values() {
+                active_ids.insert(rec.blob_ref.blob_id_hex.as_str());
+            }
+            if let Some(ref r) = active_tip.sanitized_blob_ref {
+                active_ids.insert(r.blob_id_hex.as_str());
+            }
+            if let Some(ref r) = active_tip.publication_blob_ref {
+                active_ids.insert(r.blob_id_hex.as_str());
+            }
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for rec in records {
+            let mut candidates: Vec<&EncryptedBlobRefV1> = Vec::new();
+            if let Some(ref r) = rec.cohort_blob_ref {
+                candidates.push(r);
+            }
+            for u in rec.admitted_update_refs.values() {
+                candidates.push(&u.blob_ref);
+            }
+            if let Some(ref r) = rec.sanitized_blob_ref {
+                candidates.push(r);
+            }
+            if let Some(ref r) = rec.publication_blob_ref {
+                candidates.push(r);
+            }
+            for r in candidates {
+                if r.creation_context.is_none()
+                    && !active_ids.contains(r.blob_id_hex.as_str())
+                    && seen.insert(r.blob_id_hex.clone())
+                {
+                    let _ = self.authority_store.remove_private_blob(r);
+                }
+            }
+        }
     }
 
     /// Decode the privately persisted equivocation set from the current journal tip (`[M1]`).
@@ -2606,6 +3377,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             parent_model_digest_hex: genesis_model_digest_hex.to_string(),
             parent_optimizer_digest_hex: genesis_optimizer_digest_hex,
             collection_cutoff: None,
+            authorized_min_cutoff: None,
             cohort_blob_ref: None,
             admitted_update_refs: BTreeMap::new(),
             equivocated_peers_hex: Vec::new(),
@@ -2729,7 +3501,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         trust_policy: &TrustPolicy,
         ts_unix_ns: u64,
     ) -> Result<DpRecoveryOutcomeV1, DpAuthorityError> {
-        let records = match self.authority_store.load_journal_records() {
+        let mut records = match self.authority_store.load_journal_records() {
             Ok(r) => r,
             Err(DpAuthorityError::Halted(reason)) => {
                 return Ok(DpRecoveryOutcomeV1::Halted(reason))
@@ -2803,10 +3575,54 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             expected_prev = rec.record_digest_hex.clone();
         }
 
+        // Rehydrate authority-frozen per-round minimum cutoff policies from the verified journal
+        // chain (`T1-C02`), rejecting any conflicting policies for the same round so post-crash
+        // retries can NEVER shorten an already-authorized round cutoff.
+        let mut recovered_cutoff_policies: BTreeMap<u64, DpAuthorizedCutoffPolicyV1> =
+            BTreeMap::new();
+        for rec in &records {
+            if let Some(policy) = rec.authorized_min_cutoff {
+                if let Some(&existing) = recovered_cutoff_policies.get(&rec.round_id) {
+                    if existing != policy {
+                        return Ok(DpRecoveryOutcomeV1::Halted(
+                            DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                                detail: format!(
+                                    "conflicting authorized_min_cutoff policies in journal for round {}",
+                                    rec.round_id
+                                ),
+                            },
+                        ));
+                    }
+                } else {
+                    recovered_cutoff_policies.insert(rec.round_id, policy);
+                }
+            }
+        }
+        for (round_id, policy) in recovered_cutoff_policies {
+            if let Some(&existing) = self.authorized_round_cutoff_policies.get(&round_id) {
+                if existing != policy {
+                    return Ok(DpRecoveryOutcomeV1::Halted(
+                        DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                            detail: format!(
+                                "caller cutoff policy for round {round_id} conflicts with verified journal policy"
+                            ),
+                        },
+                    ));
+                }
+            } else {
+                self.authorized_round_cutoff_policies
+                    .insert(round_id, policy);
+            }
+        }
+
         let mut tip = records.last().expect("checked non-empty").clone();
 
         // Check multi-host ownership generation & split-brain fencing (`Amendment D` Case 11, `[M3]`).
         check_ownership_fencing(tip.ownership, self.ownership)?;
+
+        // Sweep any superseded legacy STDPENC1 blobs left orphaned if a previous migration crashed
+        // after durable journal commit and before post-commit V1 unlink (`AF-1`).
+        self.cleanup_superseded_legacy_v1_blobs(&records, &tip);
 
         if let DpAttemptStateV1::Halted { ref reason } = tip.state {
             self.tip = Some(tip.clone());
@@ -2927,6 +3743,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     reconciled.sign_in_place(&self.creds)?;
                     self.authority_store
                         .append_journal_record(&tip.record_digest_hex, &reconciled)?;
+                    records.push(reconciled.clone());
                     tip = reconciled;
                 } else {
                     let reason = self.record_halt(
@@ -2976,6 +3793,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         reconciled.sign_in_place(&self.creds)?;
                         self.authority_store
                             .append_journal_record(&tip.record_digest_hex, &reconciled)?;
+                        records.push(reconciled.clone());
                         tip = reconciled;
                     } else if wm_rank > tip_rank {
                         let reason = self.record_halt(
@@ -3242,17 +4060,46 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     )?;
                     return Ok(DpRecoveryOutcomeV1::Halted(reason));
                 };
-                let cohort_aad = Self::blob_aad(
+                if let Some(min_policy) = tip.authorized_min_cutoff {
+                    if cutoff.clock_epoch_id != min_policy.clock_epoch_id
+                        || cutoff.deadline_unix_secs < min_policy.min_deadline_unix_secs
+                    {
+                        let reason = self.record_halt(
+                            &tip,
+                            DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                                detail: "AttemptSampled collection_cutoff violates authorized_min_cutoff"
+                                    .to_string(),
+                            },
+                            ts_unix_ns,
+                        )?;
+                        return Ok(DpRecoveryOutcomeV1::Halted(reason));
+                    }
+                }
+                if let Err(reason) = Self::verify_blob_creation_context_in_journal(
+                    &records,
+                    &tip,
+                    &attempt_id,
+                    "cohort",
+                    cohort_ref,
+                    None,
+                ) {
+                    let r = self.record_halt(&tip, reason, ts_unix_ns)?;
+                    return Ok(DpRecoveryOutcomeV1::Halted(r));
+                }
+                let cohort_ctx = Self::blob_context(
                     &frozen_domain_hex,
                     frozen_run_id,
                     tip.round_id,
                     &attempt_id,
                     "cohort",
+                    None,
+                    cohort_ref.creation_context.clone(),
                 );
                 let cohort_bytes = match self.authority_store.get_verified_private_blob(
                     cohort_ref,
-                    &cohort_aad,
+                    &cohort_ctx,
                     &self.creds,
+                    self.cipher_provider.as_ref(),
                 ) {
                     Ok(b) => b,
                     Err(DpAuthorityError::Halted(reason)) => {
@@ -3262,7 +4109,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     Err(e) => return Err(e),
                 };
                 let cohort_payload: PrivateCohortBlobPayloadV1 =
-                    match parse_json_slice(&cohort_bytes) {
+                    match parse_json_slice(cohort_bytes.as_slice()) {
                         Ok(p) => p,
                         Err(e) => {
                             let r = self.record_halt(
@@ -3308,7 +4155,16 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     }
                 };
 
-                let mut admitted_updates = BTreeMap::new();
+                struct ZeroizeAdmittedUpdatesGuard(BTreeMap<PeerId, GradientUpdate>);
+                impl Drop for ZeroizeAdmittedUpdatesGuard {
+                    fn drop(&mut self) {
+                        for upd in self.0.values_mut() {
+                            upd.sender.zeroize();
+                            upd.gradients.zeroize();
+                        }
+                    }
+                }
+                let mut admitted_updates_guard = ZeroizeAdmittedUpdatesGuard(BTreeMap::new());
                 let mut admitted_payload_digests = BTreeMap::new();
                 for (peer_hex, receipt) in &tip.admitted_update_refs {
                     let peer_bytes = decode_hex_exact::<32>(peer_hex).map_err(|_| {
@@ -3345,17 +4201,31 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                             }
                         };
                     let peer = PeerId::new(peer_bytes);
-                    let upd_aad = Self::blob_aad(
+                    if let Err(reason) = Self::verify_blob_creation_context_in_journal(
+                        &records,
+                        &tip,
+                        &attempt_id,
+                        "update",
+                        &receipt.blob_ref,
+                        Some(peer_hex.as_str()),
+                    ) {
+                        let r = self.record_halt(&tip, reason, ts_unix_ns)?;
+                        return Ok(DpRecoveryOutcomeV1::Halted(r));
+                    }
+                    let upd_ctx = Self::blob_context(
                         &frozen_domain_hex,
                         frozen_run_id,
                         tip.round_id,
                         &attempt_id,
-                        &format!("update:{peer_hex}"),
+                        "update",
+                        Some(peer_hex.clone()),
+                        receipt.blob_ref.creation_context.clone(),
                     );
                     let upd_bytes = match self.authority_store.get_verified_private_blob(
                         &receipt.blob_ref,
-                        &upd_aad,
+                        &upd_ctx,
                         &self.creds,
+                        self.cipher_provider.as_ref(),
                     ) {
                         Ok(b) => b,
                         Err(DpAuthorityError::Halted(reason)) => {
@@ -3364,21 +4234,21 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         }
                         Err(e) => return Err(e),
                     };
-                    let upd_payload: PrivateUpdateBlobPayloadV1 = match parse_json_slice(&upd_bytes)
-                    {
-                        Ok(u) => u,
-                        Err(e) => {
-                            let r = self.record_halt(
-                                &tip,
-                                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
-                                    detail: format!("corrupt private update blob: {e}"),
-                                },
-                                ts_unix_ns,
-                            )?;
-                            return Ok(DpRecoveryOutcomeV1::Halted(r));
-                        }
-                    };
-                    let grad_update = match upd_payload.into_update() {
+                    let upd_payload: PrivateUpdateBlobPayloadV1 =
+                        match parse_json_slice(upd_bytes.as_slice()) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                let r = self.record_halt(
+                                    &tip,
+                                    DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                                        detail: format!("corrupt private update blob: {e}"),
+                                    },
+                                    ts_unix_ns,
+                                )?;
+                                return Ok(DpRecoveryOutcomeV1::Halted(r));
+                            }
+                        };
+                    let mut grad_update = match upd_payload.to_update() {
                         Ok(u) => u,
                         Err(DpAuthorityError::Halted(reason)) => {
                             let r = self.record_halt(&tip, reason, ts_unix_ns)?;
@@ -3387,6 +4257,8 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         Err(e) => return Err(e),
                     };
                     if grad_update.sender != peer_bytes || grad_update.round_id != tip.round_id {
+                        grad_update.sender.zeroize();
+                        grad_update.gradients.zeroize();
                         let r = self.record_halt(
                             &tip,
                             DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
@@ -3397,9 +4269,10 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         )?;
                         return Ok(DpRecoveryOutcomeV1::Halted(r));
                     }
-                    admitted_updates.insert(peer, grad_update);
+                    admitted_updates_guard.0.insert(peer, grad_update);
                     admitted_payload_digests.insert(peer, canonical_digest);
                 }
+                let admitted_updates = core::mem::take(&mut admitted_updates_guard.0);
 
                 Ok(DpRecoveryOutcomeV1::ResumeCollection(ResumedAttemptV1 {
                     attempt_id,
@@ -3480,38 +4353,53 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     )?;
                     return Ok(DpRecoveryOutcomeV1::Halted(r));
                 }
-                let aad = Self::blob_aad(
+                if let Err(reason) = Self::verify_blob_creation_context_in_journal(
+                    &records,
+                    &tip,
+                    &attempt_id,
+                    "sanitized",
+                    san_ref,
+                    None,
+                ) {
+                    let r = self.record_halt(&tip, reason, ts_unix_ns)?;
+                    return Ok(DpRecoveryOutcomeV1::Halted(r));
+                }
+                let san_ctx = Self::blob_context(
                     &frozen_domain_hex,
                     frozen_run_id,
                     tip.round_id,
                     &attempt_id,
                     "sanitized",
+                    None,
+                    san_ref.creation_context.clone(),
                 );
-                let bytes =
-                    match self
-                        .authority_store
-                        .get_verified_private_blob(san_ref, &aad, &self.creds)
-                    {
-                        Ok(b) => b,
-                        Err(DpAuthorityError::Halted(reason)) => {
-                            let r = self.record_halt(&tip, reason, ts_unix_ns)?;
-                            return Ok(DpRecoveryOutcomeV1::Halted(r));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                let payload: PrivateSanitizedBlobPayloadV1 = match parse_json_slice(&bytes) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let r = self.record_halt(
-                            &tip,
-                            DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
-                                detail: format!("corrupt SanitizedDurable blob JSON: {e}"),
-                            },
-                            ts_unix_ns,
-                        )?;
+                let bytes = match self.authority_store.get_verified_private_blob(
+                    san_ref,
+                    &san_ctx,
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                ) {
+                    Ok(b) => b,
+                    Err(DpAuthorityError::Halted(reason)) => {
+                        let r = self.record_halt(&tip, reason, ts_unix_ns)?;
                         return Ok(DpRecoveryOutcomeV1::Halted(r));
                     }
+                    Err(e) => return Err(e),
                 };
+                let payload: PrivateSanitizedBlobPayloadV1 =
+                    match parse_json_slice(bytes.as_slice()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let r = self.record_halt(
+                                &tip,
+                                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob {
+                                    detail: format!("corrupt SanitizedDurable blob JSON: {e}"),
+                                },
+                                ts_unix_ns,
+                            )?;
+                            return Ok(DpRecoveryOutcomeV1::Halted(r));
+                        }
+                    };
                 let noisy_mean_update = match payload.decode_noisy_mean_update() {
                     Ok(v) => v,
                     Err(DpAuthorityError::Halted(reason)) => {
@@ -3586,8 +4474,8 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     SanitizedAttemptRecoveryV1 {
                         attempt_id,
                         round_id: tip.round_id,
-                        parent_model_digest_hex: payload.parent_model_digest_hex,
-                        parent_optimizer_digest_hex: payload.parent_optimizer_digest_hex,
+                        parent_model_digest_hex: payload.parent_model_digest_hex.clone(),
+                        parent_optimizer_digest_hex: payload.parent_optimizer_digest_hex.clone(),
                         noisy_mean_update,
                         verified_proof: proof,
                         debit_authorization: auth.clone(),
@@ -3617,26 +4505,41 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     )?;
                     return Ok(DpRecoveryOutcomeV1::Halted(r));
                 };
-                let aad = Self::blob_aad(
+                if let Err(reason) = Self::verify_blob_creation_context_in_journal(
+                    &records,
+                    &tip,
+                    &attempt_id,
+                    "publication",
+                    pub_ref,
+                    None,
+                ) {
+                    let r = self.record_halt(&tip, reason, ts_unix_ns)?;
+                    return Ok(DpRecoveryOutcomeV1::Halted(r));
+                }
+                let pub_ctx = Self::blob_context(
                     &frozen_domain_hex,
                     frozen_run_id,
                     tip.round_id,
                     &attempt_id,
                     "publication",
+                    None,
+                    pub_ref.creation_context.clone(),
                 );
-                let bytes =
-                    match self
-                        .authority_store
-                        .get_verified_private_blob(pub_ref, &aad, &self.creds)
-                    {
-                        Ok(b) => b,
-                        Err(DpAuthorityError::Halted(reason)) => {
-                            let r = self.record_halt(&tip, reason, ts_unix_ns)?;
-                            return Ok(DpRecoveryOutcomeV1::Halted(r));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                let package: PrivatePublicationPackageV1 = match parse_json_slice(&bytes) {
+                let bytes = match self.authority_store.get_verified_private_blob(
+                    pub_ref,
+                    &pub_ctx,
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                ) {
+                    Ok(b) => b,
+                    Err(DpAuthorityError::Halted(reason)) => {
+                        let r = self.record_halt(&tip, reason, ts_unix_ns)?;
+                        return Ok(DpRecoveryOutcomeV1::Halted(r));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let package: PrivatePublicationPackageV1 = match parse_json_slice(bytes.as_slice())
+                {
                     Ok(p) => p,
                     Err(e) => {
                         let r = self.record_halt(
@@ -3906,12 +4809,15 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         if let Some(run_dir) = public_run_dir {
             self.project_domain_ledger_v2_durable(run_dir, &abandoned_auth, Some(true), false)?;
         }
-        // Clean up transient private cohort/update blobs for abandoned attempt.
+        // Clean up transient private cohort/update blobs for abandoned attempt + any orphaned V1 blobs.
         if let Some(ref c_ref) = tip.cohort_blob_ref {
             let _ = self.authority_store.remove_private_blob(c_ref);
         }
         for rec in tip.admitted_update_refs.values() {
             let _ = self.authority_store.remove_private_blob(&rec.blob_ref);
+        }
+        if let Ok(all_records) = self.authority_store.load_journal_records() {
+            self.cleanup_superseded_legacy_v1_blobs(&all_records, &next);
         }
         Ok(next)
     }
@@ -3935,6 +4841,12 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         public_run_dir: Option<&Path>,
         ts_unix_ns: u64,
     ) -> Result<(String, SampledDpCohortV1, Option<DpDebitAuthorizationV1>), DpAuthorityError> {
+        if round_id == 0 {
+            return Err(DpAuthorityError::InvalidStateTransition {
+                expected: "round_id >= 1".to_string(),
+                actual: "0".to_string(),
+            });
+        }
         let tip = self
             .tip
             .clone()
@@ -3983,6 +4895,25 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             return Err(DpAuthorityError::Crypto(
                 CryptoError::InvalidPrivacyParameter,
             ));
+        }
+        let authorized_min_cutoff = self
+            .authorized_round_cutoff_policies
+            .get(&round_id)
+            .copied();
+        if let Some(min_policy) = authorized_min_cutoff {
+            if collection_cutoff.clock_epoch_id != min_policy.clock_epoch_id {
+                return Err(DpAuthorityError::ClockEpochMismatch {
+                    expected: min_policy.clock_epoch_id,
+                    got: collection_cutoff.clock_epoch_id,
+                });
+            }
+            if collection_cutoff.deadline_unix_secs < min_policy.min_deadline_unix_secs {
+                return Err(DpAuthorityError::CollectionCutoffBeforeAuthorizedMinimum {
+                    clock_epoch_id: min_policy.clock_epoch_id,
+                    min_deadline_unix_secs: min_policy.min_deadline_unix_secs,
+                    requested_deadline_unix_secs: collection_cutoff.deadline_unix_secs,
+                });
+            }
         }
         let attempt_id = hex_lower(&os_random_32_nonzero()?);
 
@@ -4051,6 +4982,9 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     round_id,
                 )?;
 
+                let next_record_index = tip.record_index.checked_add(1).ok_or(
+                    DpAuthorityError::Io(io::Error::other("journal index overflow")),
+                )?;
                 let cohort_blob_ref = if tip.recovery_profile.retains_private_collection_state() {
                     let cohort_rec = sampled_cohort.to_recovery_record()?;
                     let cohort_digest = cohort_rec.canonical_recovery_signing_bytes()?;
@@ -4065,28 +4999,34 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                             .map(|p| hex_lower(p.as_bytes()))
                             .collect(),
                     };
-                    let plain = serde_json::to_vec(&blob_payload).map_err(io::Error::other)?;
-                    let aad = Self::blob_aad(
+                    let plain = Zeroizing::new(
+                        serde_json::to_vec(&blob_payload).map_err(io::Error::other)?,
+                    );
+                    let ctx = Self::blob_context(
                         &tip.privacy_domain_id_hex,
                         tip.run_id,
                         round_id,
                         &attempt_id,
                         "cohort",
+                        None,
+                        Some(PrivateBlobCreationContextV1 {
+                            prev_record_digest_hex: tip.record_digest_hex.clone(),
+                            creation_record_index: next_record_index,
+                            key_epoch: STDPENC2_DEFAULT_KEY_EPOCH,
+                        }),
                     );
                     Some(self.authority_store.put_verified_private_blob(
-                        "cohort",
-                        &aad,
-                        &plain,
+                        &ctx,
+                        plain.as_slice(),
                         &self.creds,
+                        self.cipher_provider.as_ref(),
                     )?)
                 } else {
                     None
                 };
 
                 let mut next = tip.clone();
-                next.record_index = tip.record_index.checked_add(1).ok_or(DpAuthorityError::Io(
-                    io::Error::other("journal index overflow"),
-                ))?;
+                next.record_index = next_record_index;
                 next.prev_record_digest_hex = tip.record_digest_hex.clone();
                 next.round_id = round_id;
                 next.attempt_id = Some(attempt_id.clone());
@@ -4098,6 +5038,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                 next.parent_model_digest_hex = parent_model_digest_hex.to_string();
                 next.parent_optimizer_digest_hex = parent_optimizer_digest_hex;
                 next.collection_cutoff = Some(collection_cutoff);
+                next.authorized_min_cutoff = authorized_min_cutoff;
                 next.cohort_blob_ref = cohort_blob_ref;
                 next.admitted_update_refs = BTreeMap::new();
                 next.debit_authorization = debit_auth.clone();
@@ -4227,25 +5168,35 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             return Ok(true);
         }
 
-        let payload = PrivateUpdateBlobPayloadV1::from_update(update)?;
-        let plain = serde_json::to_vec(&payload).map_err(io::Error::other)?;
-        let aad = Self::blob_aad(
-            &tip.privacy_domain_id_hex,
-            tip.run_id,
-            tip.round_id,
-            attempt_id,
-            &format!("update:{sender_hex}"),
-        );
-        let blob_ref =
-            self.authority_store
-                .put_verified_private_blob("update", &aad, &plain, &self.creds)?;
-        let mut next = tip.clone();
-        next.record_index =
+        let next_record_index =
             tip.record_index
                 .checked_add(1)
                 .ok_or(DpAuthorityError::Io(io::Error::other(
                     "journal index overflow",
                 )))?;
+        let payload = PrivateUpdateBlobPayloadV1::from_update(update)?;
+        let plain = Zeroizing::new(serde_json::to_vec(&payload).map_err(io::Error::other)?);
+        let ctx = Self::blob_context(
+            &tip.privacy_domain_id_hex,
+            tip.run_id,
+            tip.round_id,
+            attempt_id,
+            "update",
+            Some(sender_hex.clone()),
+            Some(PrivateBlobCreationContextV1 {
+                prev_record_digest_hex: tip.record_digest_hex.clone(),
+                creation_record_index: next_record_index,
+                key_epoch: STDPENC2_DEFAULT_KEY_EPOCH,
+            }),
+        );
+        let blob_ref = self.authority_store.put_verified_private_blob(
+            &ctx,
+            plain.as_slice(),
+            &self.creds,
+            self.cipher_provider.as_ref(),
+        )?;
+        let mut next = tip.clone();
+        next.record_index = next_record_index;
         next.prev_record_digest_hex = tip.record_digest_hex.clone();
         next.ownership = self.ownership;
         next.admitted_update_refs.insert(
@@ -4325,12 +5276,14 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         Ok(())
     }
 
-    /// Freeze collected inputs and transition `AttemptSampled -> DebitDurable`, committing permanent
-    /// spend in the independent spend anchor (or verifying existing spend for `ChargeAtSampling*`,
-    /// NEVER double-charging!).
+    /// Freeze collected inputs and transition `AttemptSampled -> DebitDurable`, enforcing the
+    /// persisted public collection cutoff (`T1-C02`) and committing permanent spend in the
+    /// independent spend anchor (or verifying existing spend for `ChargeAtSampling*`, NEVER
+    /// double-charging!).
     pub fn claim_evaluation_debit(
         &mut self,
         attempt_id: &str,
+        clock: DpCollectionClockReadingV1,
         public_run_dir: Option<&Path>,
         ts_unix_ns: u64,
     ) -> Result<DpDebitAuthorizationV1, DpAuthorityError> {
@@ -4351,6 +5304,48 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             return Err(DpAuthorityError::AttemptMismatch {
                 expected: tip.attempt_id.unwrap_or_default(),
                 got: attempt_id.to_string(),
+            });
+        }
+
+        // Enforce persisted public collection cutoff & authority-frozen minimum STRICTLY BEFORE
+        // committing any permanent privacy spend or executing the DP mechanism (`T1-C02`).
+        let cutoff = tip.collection_cutoff.ok_or_else(|| {
+            DpAuthorityError::Halted(DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                detail: "AttemptSampled missing persisted collection_cutoff".to_string(),
+            })
+        })?;
+        if let Some(min_policy) = tip.authorized_min_cutoff {
+            if cutoff.clock_epoch_id != min_policy.clock_epoch_id
+                || cutoff.deadline_unix_secs < min_policy.min_deadline_unix_secs
+            {
+                return Err(DpAuthorityError::Halted(
+                    DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                        detail: "AttemptSampled collection_cutoff violates authorized_min_cutoff"
+                            .to_string(),
+                    },
+                ));
+            }
+        }
+        if let Some(&policy) = self.authorized_round_cutoff_policies.get(&tip.round_id) {
+            if cutoff.clock_epoch_id != policy.clock_epoch_id {
+                return Err(DpAuthorityError::ClockEpochMismatch {
+                    expected: policy.clock_epoch_id,
+                    got: cutoff.clock_epoch_id,
+                });
+            }
+            if cutoff.deadline_unix_secs < policy.min_deadline_unix_secs {
+                return Err(DpAuthorityError::CollectionCutoffBeforeAuthorizedMinimum {
+                    clock_epoch_id: policy.clock_epoch_id,
+                    min_deadline_unix_secs: policy.min_deadline_unix_secs,
+                    requested_deadline_unix_secs: cutoff.deadline_unix_secs,
+                });
+            }
+        }
+        if !cutoff.is_reached(clock.clock_epoch_id, clock.now_unix_secs)? {
+            return Err(DpAuthorityError::CollectionCutoffNotReached {
+                clock_epoch_id: clock.clock_epoch_id,
+                now_unix_secs: clock.now_unix_secs,
+                deadline_unix_secs: cutoff.deadline_unix_secs,
             });
         }
 
@@ -4493,28 +5488,35 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             proof_record,
             proof_signature_hex: hex_lower(&proof_sig),
         };
-        let plain = serde_json::to_vec(&blob_payload).map_err(io::Error::other)?;
-        let aad = Self::blob_aad(
-            &tip.privacy_domain_id_hex,
-            tip.run_id,
-            tip.round_id,
-            attempt_id,
-            "sanitized",
-        );
-        let sanitized_blob_ref = self.authority_store.put_verified_private_blob(
-            "sanitized",
-            &aad,
-            &plain,
-            &self.creds,
-        )?;
-
-        let mut next = tip.clone();
-        next.record_index =
+        let next_record_index =
             tip.record_index
                 .checked_add(1)
                 .ok_or(DpAuthorityError::Io(io::Error::other(
                     "journal index overflow",
                 )))?;
+        let plain = Zeroizing::new(serde_json::to_vec(&blob_payload).map_err(io::Error::other)?);
+        let ctx = Self::blob_context(
+            &tip.privacy_domain_id_hex,
+            tip.run_id,
+            tip.round_id,
+            attempt_id,
+            "sanitized",
+            None,
+            Some(PrivateBlobCreationContextV1 {
+                prev_record_digest_hex: tip.record_digest_hex.clone(),
+                creation_record_index: next_record_index,
+                key_epoch: STDPENC2_DEFAULT_KEY_EPOCH,
+            }),
+        );
+        let sanitized_blob_ref = self.authority_store.put_verified_private_blob(
+            &ctx,
+            plain.as_slice(),
+            &self.creds,
+            self.cipher_provider.as_ref(),
+        )?;
+
+        let mut next = tip.clone();
+        next.record_index = next_record_index;
         next.prev_record_digest_hex = tip.record_digest_hex.clone();
         next.ownership = self.ownership;
         next.sanitized_blob_ref = Some(sanitized_blob_ref);
@@ -4606,19 +5608,31 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                 CryptoError::InvalidPrivacyParameter,
             ));
         }
-        let plain = serde_json::to_vec(package).map_err(io::Error::other)?;
-        let aad = Self::blob_aad(
+        let next_record_index =
+            tip.record_index
+                .checked_add(1)
+                .ok_or(DpAuthorityError::Io(io::Error::other(
+                    "journal index overflow",
+                )))?;
+        let plain = Zeroizing::new(serde_json::to_vec(package).map_err(io::Error::other)?);
+        let ctx = Self::blob_context(
             &tip.privacy_domain_id_hex,
             tip.run_id,
             tip.round_id,
             &package.attempt_id,
             "publication",
+            None,
+            Some(PrivateBlobCreationContextV1 {
+                prev_record_digest_hex: tip.record_digest_hex.clone(),
+                creation_record_index: next_record_index,
+                key_epoch: STDPENC2_DEFAULT_KEY_EPOCH,
+            }),
         );
         let pub_blob_ref = self.authority_store.put_verified_private_blob(
-            "publication",
-            &aad,
-            &plain,
+            &ctx,
+            plain.as_slice(),
             &self.creds,
+            self.cipher_provider.as_ref(),
         )?;
         let pub_id = DpPublicationIdentityV1 {
             model_generation: package.next_model_generation,
@@ -4629,12 +5643,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         };
 
         let mut next = tip.clone();
-        next.record_index =
-            tip.record_index
-                .checked_add(1)
-                .ok_or(DpAuthorityError::Io(io::Error::other(
-                    "journal index overflow",
-                )))?;
+        next.record_index = next_record_index;
         next.prev_record_digest_hex = tip.record_digest_hex.clone();
         next.ownership = self.ownership;
         next.publication_blob_ref = Some(pub_blob_ref);
@@ -4699,12 +5708,15 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             &self.creds,
             ts_unix_ns,
         )?;
-        // Bounded retention: purge transient raw client update blobs & cohort once Committed.
+        // Bounded retention: purge transient raw client update blobs & cohort + any orphaned V1 blobs once Committed.
         if let Some(ref c_ref) = tip.cohort_blob_ref {
             let _ = self.authority_store.remove_private_blob(c_ref);
         }
         for rec in tip.admitted_update_refs.values() {
             let _ = self.authority_store.remove_private_blob(&rec.blob_ref);
+        }
+        if let Ok(all_records) = self.authority_store.load_journal_records() {
+            self.cleanup_superseded_legacy_v1_blobs(&all_records, &next);
         }
         self.tip = Some(next.clone());
         Ok(next)
@@ -4768,6 +5780,236 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         }
         pub_id.manifest_sha256 = Some(manifest_sha256);
         self.record_committed_inner(&tip, pub_id, ts_unix_ns)
+    }
+
+    /// Transactionally re-encrypt any reachable legacy `STDPENC1` blobs referenced by the current
+    /// journal tip into `STDPENC2` (`AF-1`), preserving existing spend sequence, debit
+    /// authorizations, signing identity, and old `STDPENC1` files until AFTER the replacement
+    /// signed journal transition is durably committed.
+    ///
+    /// Returns the number of legacy `STDPENC1` blobs migrated (`0` if already `STDPENC2` or no
+    /// private blobs are active at the current tip).
+    pub fn migrate_legacy_v1_blobs_to_v2(
+        &mut self,
+        ts_unix_ns: u64,
+    ) -> Result<usize, DpAuthorityError> {
+        let tip = self
+            .tip
+            .clone()
+            .ok_or_else(|| DpAuthorityError::InvalidStateTransition {
+                expected: "initialized authority".to_string(),
+                actual: "uninitialized".to_string(),
+            })?;
+        if !matches!(
+            tip.state,
+            DpAttemptStateV1::AttemptSampled
+                | DpAttemptStateV1::DebitDurable
+                | DpAttemptStateV1::SanitizedDurable
+                | DpAttemptStateV1::PublicationReady
+        ) {
+            return Ok(0);
+        }
+        let attempt_id = tip.attempt_id.clone().ok_or_else(|| {
+            DpAuthorityError::Halted(DpAuthorityHaltReasonV1::JournalIntegrityViolation {
+                detail: "active DP state missing attempt_id during V1->V2 migration".to_string(),
+            })
+        })?;
+        let next_record_index =
+            tip.record_index
+                .checked_add(1)
+                .ok_or(DpAuthorityError::Io(io::Error::other(
+                    "journal index overflow",
+                )))?;
+        let target_creation = PrivateBlobCreationContextV1 {
+            prev_record_digest_hex: tip.record_digest_hex.clone(),
+            creation_record_index: next_record_index,
+            key_epoch: STDPENC2_DEFAULT_KEY_EPOCH,
+        };
+
+        let mut next = tip.clone();
+        let mut old_v1_refs_to_unlink: Vec<EncryptedBlobRefV1> = Vec::new();
+        let mut migrated = 0usize;
+
+        if let Some(ref cohort_ref) = tip.cohort_blob_ref {
+            if cohort_ref.creation_context.is_none() {
+                let v1_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "cohort",
+                    None,
+                    None,
+                );
+                let plain = self.authority_store.get_verified_private_blob(
+                    cohort_ref,
+                    &v1_ctx,
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                let v2_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "cohort",
+                    None,
+                    Some(target_creation.clone()),
+                );
+                let new_ref = self.authority_store.put_verified_private_blob(
+                    &v2_ctx,
+                    plain.as_slice(),
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                next.cohort_blob_ref = Some(new_ref);
+                old_v1_refs_to_unlink.push(cohort_ref.clone());
+                migrated += 1;
+            }
+        }
+
+        for (peer_hex, receipt) in &tip.admitted_update_refs {
+            if receipt.blob_ref.creation_context.is_none() {
+                let v1_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "update",
+                    Some(peer_hex.clone()),
+                    None,
+                );
+                let plain = self.authority_store.get_verified_private_blob(
+                    &receipt.blob_ref,
+                    &v1_ctx,
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                let v2_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "update",
+                    Some(peer_hex.clone()),
+                    Some(target_creation.clone()),
+                );
+                let new_ref = self.authority_store.put_verified_private_blob(
+                    &v2_ctx,
+                    plain.as_slice(),
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                let mut updated = receipt.clone();
+                updated.blob_ref = new_ref;
+                next.admitted_update_refs.insert(peer_hex.clone(), updated);
+                old_v1_refs_to_unlink.push(receipt.blob_ref.clone());
+                migrated += 1;
+            }
+        }
+
+        if let Some(ref san_ref) = tip.sanitized_blob_ref {
+            if san_ref.creation_context.is_none() {
+                let v1_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "sanitized",
+                    None,
+                    None,
+                );
+                let plain = self.authority_store.get_verified_private_blob(
+                    san_ref,
+                    &v1_ctx,
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                let v2_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "sanitized",
+                    None,
+                    Some(target_creation.clone()),
+                );
+                let new_ref = self.authority_store.put_verified_private_blob(
+                    &v2_ctx,
+                    plain.as_slice(),
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                next.sanitized_blob_ref = Some(new_ref);
+                old_v1_refs_to_unlink.push(san_ref.clone());
+                migrated += 1;
+            }
+        }
+
+        if let Some(ref pub_ref) = tip.publication_blob_ref {
+            if pub_ref.creation_context.is_none() {
+                let v1_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "publication",
+                    None,
+                    None,
+                );
+                let plain = self.authority_store.get_verified_private_blob(
+                    pub_ref,
+                    &v1_ctx,
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                let v2_ctx = Self::blob_context(
+                    &tip.privacy_domain_id_hex,
+                    tip.run_id,
+                    tip.round_id,
+                    &attempt_id,
+                    "publication",
+                    None,
+                    Some(target_creation.clone()),
+                );
+                let new_ref = self.authority_store.put_verified_private_blob(
+                    &v2_ctx,
+                    plain.as_slice(),
+                    &self.creds,
+                    self.cipher_provider.as_ref(),
+                )?;
+                next.publication_blob_ref = Some(new_ref);
+                old_v1_refs_to_unlink.push(pub_ref.clone());
+                migrated += 1;
+            }
+        }
+
+        if migrated == 0 {
+            if let Ok(all_records) = self.authority_store.load_journal_records() {
+                self.cleanup_superseded_legacy_v1_blobs(&all_records, &tip);
+            }
+            return Ok(0);
+        }
+
+        self.take_fault(DpAuthorityFaultHookV1::FailBeforeMigrationJournalCommit)?;
+
+        // Commit replacement V2 references in the private journal WITHOUT altering the spend anchor!
+        next.record_index = next_record_index;
+        next.prev_record_digest_hex = tip.record_digest_hex.clone();
+        next.ownership = self.ownership;
+        next.ts_unix_ns = ts_unix_ns;
+        next.sign_in_place(&self.creds)?;
+        self.authority_store
+            .append_journal_record(&tip.record_digest_hex, &next)?;
+        self.tip = Some(next);
+
+        self.take_fault(DpAuthorityFaultHookV1::FailAfterMigrationJournalBeforeV1Unlink)?;
+
+        // Strictly AFTER durable journal commit, unlink superseded STDPENC1 legacy blobs.
+        for old_ref in &old_v1_refs_to_unlink {
+            let _ = self.authority_store.remove_private_blob(old_ref);
+        }
+        Ok(migrated)
     }
 
     /// Reconstruct a verified [`RdpAccountantV1`] directly from the independent private spend anchor.
@@ -4953,4 +6195,1160 @@ pub(crate) fn project_ordered_domain_authorizations_v2(
         let _ = project_dp_debit_authorization_v2_durable(run_dir, auth, Some(abandoned_flag))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_hex_vec(hex_str: &str) -> Vec<u8> {
+        assert_eq!(hex_str.len() % 2, 0);
+        (0..hex_str.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).expect("valid hex"))
+            .collect()
+    }
+
+    /// Test-only helper producing an authentic legacy `STDPENC1` envelope using the exact
+    /// pre-`AF-1` SHA-256 CTR + HMAC-SHA-256 format so read-only compatibility & no-fallback
+    /// tests exercise real legacy bytes without re-exposing V1 writes in production code.
+    fn build_legacy_stdpenc1_envelope(
+        creds: &DpAuthorityCredentialsV1,
+        aad: &[u8],
+        plaintext: &[u8],
+        nonce: [u8; 24],
+    ) -> Vec<u8> {
+        let aad_hash = sha256_slices(&[b"swarmtorch.dp_authority.aad.v1", aad]);
+        let mut ct = vec![0u8; plaintext.len()];
+        let mut counter: u64 = 0;
+        let mut offset = 0usize;
+        while offset < plaintext.len() {
+            let ks = sha256_slices(&[
+                b"swarmtorch.dp_authority.ctr.v1",
+                &creds.enc_key,
+                &nonce,
+                &aad_hash,
+                &counter.to_le_bytes(),
+            ]);
+            counter += 1;
+            let chunk = (plaintext.len() - offset).min(32);
+            for i in 0..chunk {
+                ct[offset + i] = plaintext[offset + i] ^ ks[i];
+            }
+            offset += chunk;
+        }
+        let ct_len = (ct.len() as u64).to_le_bytes();
+        let tag = hmac_sha256_legacy(
+            &creds.mac_key,
+            &[
+                b"swarmtorch.dp_authority.mac.v1",
+                PRIVATE_BLOB_MAGIC_V1,
+                &nonce,
+                &aad_hash,
+                &ct_len,
+                &ct,
+            ],
+        );
+        let mut out = Vec::with_capacity(8 + 24 + 32 + ct.len());
+        out.extend_from_slice(PRIVATE_BLOB_MAGIC_V1);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    fn sample_v2_context() -> PrivateBlobEnvelopeContextV1 {
+        PrivateBlobEnvelopeContextV1 {
+            privacy_domain_id_hex: hex_lower(&[0x11u8; 32]),
+            run_id: RunId::from_bytes([0x22u8; 16]),
+            round_id: 7,
+            attempt_id: "attempt-0007-alpha".to_string(),
+            blob_kind: "update".to_string(),
+            sender_hex: Some(hex_lower(&[0x33u8; 32])),
+            creation: Some(PrivateBlobCreationContextV1 {
+                prev_record_digest_hex: hex_lower(&[0x44u8; 32]),
+                creation_record_index: 5,
+                key_epoch: STDPENC2_DEFAULT_KEY_EPOCH,
+            }),
+        }
+    }
+
+    #[test]
+    fn kat_rfc5869_hkdf_sha384_matches_reference_and_rejects_salt_ikm_swap() {
+        // RFC 5869 Test Case 1 inputs evaluated with SHA-384 (independently verified against
+        // Python `hmac`/`hashlib.sha384` RFC 5869 reference implementation).
+        let ikm = [0x0bu8; 22];
+        let salt = decode_hex_vec("000102030405060708090a0b0c");
+        let info = decode_hex_vec("f0f1f2f3f4f5f6f7f8f9");
+        let expected_prk = decode_hex_vec(
+            "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8de\
+             c70ee9a7e1f3e293ef68eceb072a5ade",
+        );
+        let expected_okm_42 = decode_hex_vec(
+            "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f7\
+             48b6457763e4f0204fc5",
+        );
+
+        let (prk, hk) = Hkdf::<Sha384>::extract(Some(&salt), &ikm);
+        assert_eq!(prk.as_slice(), expected_prk.as_slice());
+        let mut okm42 = [0u8; 42];
+        hk.expand(&info, &mut okm42).expect("HKDF expand 42 bytes");
+        assert_eq!(okm42.as_slice(), expected_okm_42.as_slice());
+
+        // Verify `(salt, IKM)` argument order inside `DefaultAuthorityCipherProviderV1::derive_stdpenc2_key`
+        // (swapping salt and IKM yields a completely different key).
+        let ikm32 = [0x0bu8; 32];
+        let salt32 = [0x5au8; 32];
+        let derived =
+            DefaultAuthorityCipherProviderV1::derive_stdpenc2_key(&ikm32, &salt32, &info).unwrap();
+        let swapped =
+            DefaultAuthorityCipherProviderV1::derive_stdpenc2_key(&salt32, &ikm32, &info).unwrap();
+        assert_ne!(derived.as_ref(), swapped.as_ref());
+    }
+
+    #[test]
+    fn kat_nist_sp800_38d_aes256_gcm_matches_cavs_vectors() {
+        // Official NIST CAVP `gcmEncryptExtIV256.rsp` vectors (256-bit key, 96-bit IV, 128-bit tag).
+        let vectors = [
+            (
+                "a359b9584beec189527f8842dda6b6d4c6a5db2f889635715fa3bcd7967c0a71",
+                "8616c4cde11b34a944caba32",
+                "33a46b7539d64c6e1bdb91ba221e3007",
+                "e1796fca20cb3d3ab0ade69b2a18891e",
+                "b0d316e95f3f3390ba10d0274965c62b",
+                "aeaedcf8a012cc32ef25a62790e9334c",
+            ),
+            (
+                "83688deb4af8007f9b713b47cfa6c73e35ea7a3aa4ecdb414dded03bf7a0fd3a",
+                "0b459724904e010a46901cf3",
+                "33d893a2114ce06fc15d55e454cf90c3",
+                "794a14ccd178c8ebfd1379dc704c5e208f9d8424",
+                "cc66bee423e3fcd4c0865715e9586696",
+                "0fb291bd3dba94a1dfd8b286cfb97ac5",
+            ),
+        ];
+
+        for (key_hex, nonce_hex, pt_hex, aad_hex, ct_hex, tag_hex) in vectors {
+            let key = decode_hex_vec(key_hex);
+            let nonce = decode_hex_vec(nonce_hex);
+            let pt = decode_hex_vec(pt_hex);
+            let aad = decode_hex_vec(aad_hex);
+            let mut expected = decode_hex_vec(ct_hex);
+            expected.extend_from_slice(&decode_hex_vec(tag_hex));
+
+            let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256-GCM key");
+            let actual = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &pt,
+                        aad: &aad,
+                    },
+                )
+                .expect("AES-256-GCM encrypt");
+            assert_eq!(actual, expected);
+
+            let decrypted = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &actual,
+                        aad: &aad,
+                    },
+                )
+                .expect("AES-256-GCM decrypt");
+            assert_eq!(decrypted, pt);
+        }
+    }
+
+    #[test]
+    fn stdpenc2_direct_cipher_roundtrip_fresh_salt_nonce_and_exhaustive_bitflip_rejection() {
+        let creds = DpAuthorityCredentialsV1::from_master_seed([0x77u8; 32]).unwrap();
+        let provider = DefaultAuthorityCipherProviderV1;
+        let ctx = sample_v2_context();
+        let plaintext = b"{\"sensitive_dp_update\":[1.25,-0.5,3.75]}";
+
+        let env1 = provider.seal(&creds, &ctx, plaintext).unwrap();
+        let env2 = provider.seal(&creds, &ctx, plaintext).unwrap();
+        assert_eq!(&env1[..8], PRIVATE_BLOB_MAGIC_V2);
+        assert_eq!(
+            env1.len(),
+            STDPENC2_HEADER_LEN + plaintext.len() + STDPENC2_TAG_LEN
+        );
+        // Fresh OS-CSPRNG 32-byte salt and 12-byte nonce per blob encryption.
+        assert_ne!(&env1[55..87], &env2[55..87]);
+        assert_ne!(&env1[87..99], &env2[87..99]);
+        assert_ne!(env1, env2);
+
+        let opened = provider.open(&creds, &ctx, &env1).unwrap();
+        assert_eq!(opened.as_slice(), plaintext);
+
+        // Exhaustive 1-bit flip across EVERY field of the STDPENC2 envelope (bypasses outer
+        // ciphertext SHA-256 digest and exercises the direct AEAD + header binding boundary).
+        let probe_offsets = [
+            0usize,                        // magic
+            7,                             // magic tail
+            8,                             // format_version
+            9,                             // suite_id low byte
+            10,                            // suite_id high byte
+            11,                            // key_epoch
+            15,                            // creation_record_index
+            23,                            // prev_record_digest start
+            54,                            // prev_record_digest end
+            55,                            // salt start
+            86,                            // salt end
+            87,                            // nonce start
+            98,                            // nonce end
+            STDPENC2_HEADER_LEN,           // ciphertext start
+            STDPENC2_HEADER_LEN + 10,      // ciphertext middle
+            env1.len() - STDPENC2_TAG_LEN, // GCM tag start
+            env1.len() - 1,                // GCM tag end
+        ];
+        for offset in probe_offsets {
+            let mut tampered = env1.clone();
+            tampered[offset] ^= 0x01;
+            let err = provider.open(&creds, &ctx, &tampered).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DpAuthorityError::Halted(
+                        DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+                    )
+                ),
+                "bit flip at offset {offset} must halt, got {err:?}"
+            );
+        }
+
+        // Truncated envelope must also halt.
+        assert!(matches!(
+            provider.open(
+                &creds,
+                &ctx,
+                &env1[..STDPENC2_HEADER_LEN + STDPENC2_TAG_LEN - 1]
+            ),
+            Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn stdpenc2_direct_cipher_rejects_wrong_key_context_substitution_and_zero_epoch() {
+        let creds = DpAuthorityCredentialsV1::from_master_seed([0x77u8; 32]).unwrap();
+        let wrong_creds = DpAuthorityCredentialsV1::from_master_seed([0x78u8; 32]).unwrap();
+        let provider = DefaultAuthorityCipherProviderV1;
+        let ctx = sample_v2_context();
+        let plaintext = b"exact context-bound payload";
+        let envelope = provider.seal(&creds, &ctx, plaintext).unwrap();
+
+        // Wrong key MUST halt.
+        assert!(matches!(
+            provider.open(&wrong_creds, &ctx, &envelope),
+            Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+            ))
+        ));
+
+        // Zero key_epoch MUST fail closed on both seal and open.
+        let mut zero_epoch_ctx = ctx.clone();
+        zero_epoch_ctx.creation.as_mut().unwrap().key_epoch = 0;
+        assert!(provider.seal(&creds, &zero_epoch_ctx, plaintext).is_err());
+
+        // Every context field substitution MUST fail closed.
+        let mut mutated_contexts = Vec::new();
+        {
+            let mut c = ctx.clone();
+            c.privacy_domain_id_hex = hex_lower(&[0x99u8; 32]);
+            mutated_contexts.push(("privacy_domain_id_hex", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.run_id = RunId::from_bytes([0x23u8; 16]);
+            mutated_contexts.push(("run_id", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.round_id = 8;
+            mutated_contexts.push(("round_id", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.attempt_id = "attempt-0007-beta".to_string();
+            mutated_contexts.push(("attempt_id", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.blob_kind = "cohort".to_string();
+            mutated_contexts.push(("blob_kind", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.sender_hex = Some(hex_lower(&[0x34u8; 32]));
+            mutated_contexts.push(("sender_hex", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.sender_hex = None;
+            mutated_contexts.push(("sender_hex_none", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.creation.as_mut().unwrap().prev_record_digest_hex = hex_lower(&[0x45u8; 32]);
+            mutated_contexts.push(("prev_record_digest_hex", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.creation.as_mut().unwrap().creation_record_index = 6;
+            mutated_contexts.push(("creation_record_index", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.creation.as_mut().unwrap().key_epoch = 2;
+            mutated_contexts.push(("key_epoch", c));
+        }
+        {
+            let mut c = ctx.clone();
+            c.creation = None;
+            mutated_contexts.push(("creation_none", c));
+        }
+
+        for (label, bad_ctx) in mutated_contexts {
+            let err = provider.open(&creds, &bad_ctx, &envelope).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DpAuthorityError::Halted(
+                        DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+                    )
+                ),
+                "context mutation '{label}' must halt, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdpenc2_no_v2_to_v1_fallback_and_v2_downgrade_rejected() {
+        let creds = DpAuthorityCredentialsV1::from_master_seed([0x51u8; 32]).unwrap();
+        let provider = DefaultAuthorityCipherProviderV1;
+        let v2_ctx = sample_v2_context();
+        let mut v1_ctx = v2_ctx.clone();
+        v1_ctx.creation = None;
+        let plaintext = b"legacy payload";
+
+        let valid_v1 = build_legacy_stdpenc1_envelope(
+            &creds,
+            &v1_ctx.legacy_v1_aad(),
+            plaintext,
+            [0xabu8; 24],
+        );
+
+        // 1. Valid STDPENC1 presented where journal expects STDPENC2 (`creation: Some`) MUST halt
+        //    (blocks V2 -> V1 downgrade attack).
+        assert!(matches!(
+            provider.open(&creds, &v2_ctx, &valid_v1),
+            Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+            ))
+        ));
+
+        // 2. Relabeled STDPENC1 envelope with STDPENC2 magic MUST halt in V2 parser and NEVER fall
+        //    back to V1 decryption even if `creation: None`.
+        let mut relabeled = valid_v1.clone();
+        relabeled[..8].copy_from_slice(PRIVATE_BLOB_MAGIC_V2);
+        assert!(matches!(
+            provider.open(&creds, &v1_ctx, &relabeled),
+            Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+            ))
+        ));
+        assert!(matches!(
+            provider.open(&creds, &v2_ctx, &relabeled),
+            Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn stdpenc1_legacy_read_only_compatibility_and_signing_identity_continuity() {
+        let seed = [0x61u8; 32];
+        let creds_master = DpAuthorityCredentialsV1::from_master_seed(seed).unwrap();
+        let signing_kp = KeyPair::from_seed([0x62u8; 32]).unwrap();
+        let creds_split =
+            DpAuthorityCredentialsV1::from_keypair_and_encryption_key(signing_kp, [0x63u8; 32])
+                .unwrap();
+
+        let provider = DefaultAuthorityCipherProviderV1;
+        let mut v1_ctx = sample_v2_context();
+        v1_ctx.creation = None;
+        let plaintext = b"existing pre-AF1 STDPENC1 authority record";
+
+        for creds in [&creds_master, &creds_split] {
+            let legacy_env = build_legacy_stdpenc1_envelope(
+                creds,
+                &v1_ctx.legacy_v1_aad(),
+                plaintext,
+                [0xcd; 24],
+            );
+            let opened = provider.open(creds, &v1_ctx, &legacy_env).unwrap();
+            assert_eq!(opened.as_slice(), plaintext);
+
+            // Flip 1 bit in legacy HMAC tag (`[32..64]`) -> MUST halt via `subtle::ConstantTimeEq`.
+            let mut bad_tag = legacy_env.clone();
+            bad_tag[32] ^= 0x80;
+            assert!(matches!(
+                provider.open(creds, &v1_ctx, &bad_tag),
+                Err(DpAuthorityError::Halted(
+                    DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+                ))
+            ));
+
+            // Flip 1 bit in legacy ciphertext (`[64..]`) -> MUST halt.
+            let mut bad_ct = legacy_env.clone();
+            bad_ct[64] ^= 0x01;
+            assert!(matches!(
+                provider.open(creds, &v1_ctx, &bad_ct),
+                Err(DpAuthorityError::Halted(
+                    DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+                ))
+            ));
+
+            // Mutate AAD (sender_hex) -> MUST halt.
+            let mut bad_aad_ctx = v1_ctx.clone();
+            bad_aad_ctx.sender_hex = Some(hex_lower(&[0xefu8; 32]));
+            assert!(matches!(
+                provider.open(creds, &bad_aad_ctx, &legacy_env),
+                Err(DpAuthorityError::Halted(
+                    DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+                ))
+            ));
+        }
+
+        // Verify signing key derivation in `from_master_seed` remained bit-identical to pre-AF1.
+        let expected_sign_seed = sha256_slices(&[b"swarmtorch.dp_authority.ed25519.v1", &seed]);
+        let expected_kp = KeyPair::from_seed(expected_sign_seed).unwrap();
+        assert_eq!(creds_master.public_key_bytes(), expected_kp.public_key());
+    }
+
+    #[test]
+    fn stdpenc2_snapshot_misuse_boundary_and_capabilities_honesty() {
+        let creds = DpAuthorityCredentialsV1::from_master_seed([0x88u8; 32]).unwrap();
+        let provider = DefaultAuthorityCipherProviderV1;
+        let ctx = sample_v2_context();
+
+        // Deterministic `(salt, nonce)` reuse yields identical header + keystream prefix (proving
+        // why live `seal` draws fresh OS CSPRNG `(salt, nonce)` per blob and why VM-snapshot
+        // rollback reuse is documented as "substantially reduced", not "eliminated").
+        let fixed_salt = [0x12u8; STDPENC2_SALT_LEN];
+        let fixed_nonce = [0x34u8; STDPENC2_NONCE_LEN];
+        let e1 = DefaultAuthorityCipherProviderV1::seal_with_salt_and_nonce(
+            &creds,
+            &ctx,
+            b"AAAA1111",
+            fixed_salt,
+            fixed_nonce,
+        )
+        .unwrap();
+        let e2 = DefaultAuthorityCipherProviderV1::seal_with_salt_and_nonce(
+            &creds,
+            &ctx,
+            b"AAAA2222",
+            fixed_salt,
+            fixed_nonce,
+        )
+        .unwrap();
+        assert_eq!(
+            &e1[..STDPENC2_HEADER_LEN + 4],
+            &e2[..STDPENC2_HEADER_LEN + 4]
+        );
+        assert_ne!(
+            &e1[STDPENC2_HEADER_LEN + 4..],
+            &e2[STDPENC2_HEADER_LEN + 4..]
+        );
+
+        // Live `seal` draws fresh random salt + nonce so identical plaintexts produce distinct bytes.
+        let live1 = provider.seal(&creds, &ctx, b"AAAA1111").unwrap();
+        let live2 = provider.seal(&creds, &ctx, b"AAAA1111").unwrap();
+        assert_ne!(&live1[55..99], &live2[55..99]);
+        assert_ne!(live1, live2);
+
+        // Capabilities report exact qualified A1 suite and honest dependency-remanence scope.
+        let caps = provider.capabilities();
+        assert_eq!(&caps.write_format_magic, PRIVATE_BLOB_MAGIC_V2);
+        assert_eq!(caps.format_version, STDPENC2_FORMAT_VERSION);
+        assert_eq!(caps.suite_id, STDPENC2_SUITE_AES256GCM_HKDF_SHA384);
+        assert!(caps.supports_legacy_v1_read);
+        assert!(caps.dependency_zeroization_note.contains("polyval 0.6.2"));
+        assert!(caps.dependency_zeroization_note.contains("HKDF/HMAC 0.12"));
+
+        // `Debug` output for `DpAuthorityCredentialsV1` redacts private key material.
+        let dbg = format!("{creds:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&hex_lower(&creds.enc_key)));
+    }
+
+    #[test]
+    fn dp_crypto_02_private_update_payload_rejects_non_finite_bits() {
+        let sender = [0x42u8; 32];
+        let bad = PrivateUpdateBlobPayloadV1 {
+            sender,
+            sequence: 1,
+            round_id: 7,
+            gradients_bits: vec![1.0f32.to_bits(), f32::NAN.to_bits(), 2.0f32.to_bits()],
+        };
+        assert!(matches!(
+            bad.to_update(),
+            Err(DpAuthorityError::Halted(
+                DpAuthorityHaltReasonV1::MissingOrCorruptedBlob { .. }
+            ))
+        ));
+        let good = PrivateUpdateBlobPayloadV1 {
+            sender,
+            sequence: 2,
+            round_id: 7,
+            gradients_bits: vec![1.0f32.to_bits(), (-2.5f32).to_bits()],
+        };
+        let upd = good.to_update().unwrap();
+        assert_eq!(upd.sender, sender);
+        assert_eq!(upd.sequence, 2);
+        assert_eq!(upd.round_id, 7);
+        assert_eq!(upd.gradients, vec![1.0f32, -2.5f32]);
+    }
+
+    fn rewrite_authority_store_to_authentic_legacy_stdpenc1(
+        authority_dir: &Path,
+        anchor_dir: &Path,
+        creds: &DpAuthorityCredentialsV1,
+    ) {
+        let journal_path = authority_dir.join("journal.ndjson");
+        let raw = fs::read_to_string(&journal_path).expect("read journal.ndjson");
+        let mut records: Vec<DpAuthorityJournalRecordV1> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse journal record"))
+            .collect();
+        let provider = DefaultAuthorityCipherProviderV1;
+        let mut converted: BTreeMap<String, EncryptedBlobRefV1> = BTreeMap::new();
+        let mut digest_remap: BTreeMap<String, String> = BTreeMap::new();
+        let mut nonce_ctr = 1u8;
+
+        let mut convert_ref = |r: &mut EncryptedBlobRefV1,
+                               domain_hex: &str,
+                               run_id: RunId,
+                               round_id: u64,
+                               attempt_id: &str,
+                               sender_hex: Option<String>| {
+            if let Some(existing) = converted.get(&r.blob_id_hex) {
+                *r = existing.clone();
+                return;
+            }
+            if r.creation_context.is_none() {
+                return;
+            }
+            let blob_path = authority_dir
+                .join("blobs")
+                .join(format!("{}.enc", r.blob_id_hex));
+            let v2_bytes = fs::read(&blob_path).expect("read STDPENC2 blob");
+            assert_eq!(&v2_bytes[..8], PRIVATE_BLOB_MAGIC_V2);
+            let v2_ctx = PrivateBlobEnvelopeContextV1 {
+                privacy_domain_id_hex: domain_hex.to_string(),
+                run_id,
+                round_id,
+                attempt_id: attempt_id.to_string(),
+                blob_kind: r.kind.clone(),
+                sender_hex: sender_hex.clone(),
+                creation: r.creation_context.clone(),
+            };
+            let plain = provider
+                .open(creds, &v2_ctx, &v2_bytes)
+                .expect("open STDPENC2 blob for legacy fixture conversion");
+            let v1_ctx = PrivateBlobEnvelopeContextV1 {
+                creation: None,
+                ..v2_ctx
+            };
+            let v1_bytes = build_legacy_stdpenc1_envelope(
+                creds,
+                &v1_ctx.legacy_v1_aad(),
+                plain.as_slice(),
+                [nonce_ctr; 24],
+            );
+            nonce_ctr = nonce_ctr.wrapping_add(1).max(1);
+            fs::write(&blob_path, &v1_bytes).expect("write legacy STDPENC1 blob");
+            let mut v1_ref = r.clone();
+            v1_ref.ciphertext_sha256_hex = hex_lower(&sha256_slices(&[&v1_bytes]));
+            v1_ref.ciphertext_bytes = v1_bytes.len() as u64;
+            v1_ref.creation_context = None;
+            converted.insert(r.blob_id_hex.clone(), v1_ref.clone());
+            *r = v1_ref;
+        };
+
+        let mut prev_digest =
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        for rec in &mut records {
+            let old_digest = rec.record_digest_hex.clone();
+            let domain_hex = rec.privacy_domain_id_hex.clone();
+            let run_id = rec.run_id;
+            let round_id = rec.round_id;
+            if let Some(attempt_id) = rec.attempt_id.clone() {
+                if let Some(ref mut cohort_ref) = rec.cohort_blob_ref {
+                    convert_ref(cohort_ref, &domain_hex, run_id, round_id, &attempt_id, None);
+                }
+                for (sender_hex, receipt) in &mut rec.admitted_update_refs {
+                    convert_ref(
+                        &mut receipt.blob_ref,
+                        &domain_hex,
+                        run_id,
+                        round_id,
+                        &attempt_id,
+                        Some(sender_hex.clone()),
+                    );
+                }
+                if let Some(ref mut san_ref) = rec.sanitized_blob_ref {
+                    convert_ref(san_ref, &domain_hex, run_id, round_id, &attempt_id, None);
+                }
+                if let Some(ref mut pub_ref) = rec.publication_blob_ref {
+                    convert_ref(pub_ref, &domain_hex, run_id, round_id, &attempt_id, None);
+                }
+            }
+            rec.prev_record_digest_hex = prev_digest.clone();
+            rec.sign_in_place(creds).expect("re-sign legacy record");
+            digest_remap.insert(old_digest, rec.record_digest_hex.clone());
+            prev_digest = rec.record_digest_hex.clone();
+        }
+
+        let mut new_journal = String::new();
+        for rec in &records {
+            new_journal.push_str(&serde_json::to_string(rec).expect("serialize legacy record"));
+            new_journal.push('\n');
+        }
+        fs::write(&journal_path, new_journal).expect("rewrite legacy journal");
+
+        // Re-anchor lineage watermark digest to match the rewritten legacy journal digest.
+        let domain_hex = records[0].privacy_domain_id_hex.clone();
+        let anchor_path = anchor_dir.join(format!("domain_{domain_hex}.anchor.json"));
+        let mut anchor: DpSpendAnchorRecordV1 =
+            serde_json::from_str(&fs::read_to_string(&anchor_path).expect("read anchor"))
+                .expect("parse anchor");
+        if let Some(mapped) = digest_remap.get(&anchor.authority_state_digest_hex) {
+            anchor.authority_state_digest_hex = mapped.clone();
+        }
+        for wm in anchor.lineage_watermarks.values_mut() {
+            if let Some(mapped) = digest_remap.get(&wm.authority_state_digest_hex) {
+                wm.authority_state_digest_hex = mapped.clone();
+            }
+        }
+        anchor.sign_in_place(creds).expect("re-sign anchor");
+        fs::write(
+            &anchor_path,
+            serde_json::to_vec_pretty(&anchor).expect("serialize anchor"),
+        )
+        .expect("write re-signed anchor");
+    }
+
+    #[test]
+    fn stdpenc1_to_stdpenc2_recovery_and_interrupted_migration_preserves_spend_floor() {
+        use swarm_torch_core::dp::{
+            DpAdjacencyV1, DpConversionFormulaV1, DpFedAvgMechanismV1, DpFedAvgRoundInputV1,
+            DpMechanismProfileV1, DpNoiseEntropyV1, DpUnitV1, PrivacyAccountingClassificationV1,
+        };
+
+        let base =
+            std::env::temp_dir().join(format!("swarmtorch_af1_v1_v2_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let creds = DpAuthorityCredentialsV1::from_master_seed([0x91u8; 32]).unwrap();
+        let profile = DpMechanismProfileV1 {
+            unit: DpUnitV1::ClientLevel,
+            adjacency: DpAdjacencyV1::AddRemoveOne,
+            clipping_radius_tau: 1.0,
+            noise_multiplier: 1.5,
+            target_delta: 1e-5,
+            max_epsilon: 20.0,
+            conversion_formula: DpConversionFormulaV1::Balle2020Tight,
+            classification: PrivacyAccountingClassificationV1::VerifiedMechanismProtected,
+        };
+        let peers: Vec<PeerId> = (1u8..=4).map(|b| PeerId::new([b; 32])).collect();
+        let cutoff = DpCollectionCutoffV1 {
+            clock_epoch_id: 1,
+            deadline_unix_secs: 2_000,
+        };
+        let at_cutoff = DpCollectionClockReadingV1 {
+            clock_epoch_id: 1,
+            now_unix_secs: 2_000,
+        };
+        let parent_digest = hex_lower(&[0x10u8; 32]);
+
+        // Test all 3 blob-bearing recovery states: AttemptSampled, SanitizedDurable, PublicationReady.
+        for (stage_idx, target_stage) in
+            ["attempt_sampled", "sanitized_durable", "publication_ready"]
+                .iter()
+                .enumerate()
+        {
+            let stage_dir = base.join(target_stage);
+            let bundle_dir = stage_dir.join("bundle");
+            let auth_dir = stage_dir.join("authority");
+            let anchor_dir = stage_dir.join("anchor");
+            fs::create_dir_all(&bundle_dir).unwrap();
+
+            let run_id = RunId::from_bytes([0x40 + stage_idx as u8; 16]);
+            let domain_bytes = [0x50 + stage_idx as u8; 32];
+            let domain_hex = hex_lower(&domain_bytes);
+            let sampled_for_stage;
+            let aid_for_stage;
+
+            // 1. Build a real authority state and advance to target_stage.
+            {
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                        .unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds.clone(),
+                    CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+                );
+                ctrl.configure_genesis(
+                    domain_bytes,
+                    run_id,
+                    profile,
+                    1.0,
+                    DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+                    &parent_digest,
+                    None,
+                    1_000,
+                )
+                .unwrap();
+                let (aid, sampled, _) = ctrl
+                    .begin_attempt(1, &peers, &parent_digest, None, cutoff, None, 1_100)
+                    .unwrap();
+                let first_peer = *sampled.sampled_peers().iter().next().unwrap();
+                let upd = GradientUpdate {
+                    sender: *first_peer.as_bytes(),
+                    sequence: 1,
+                    round_id: 1,
+                    gradients: vec![0.25, -0.5, 0.75],
+                };
+                ctrl.record_admitted_update(&aid, first_peer, [0xaa; 32], &upd, 1_150)
+                    .unwrap();
+
+                if *target_stage == "sanitized_durable" || *target_stage == "publication_ready" {
+                    ctrl.claim_evaluation_debit(&aid, at_cutoff, None, 1_200)
+                        .unwrap();
+                    let out = DpFedAvgMechanismV1::execute_round_v1(
+                        profile,
+                        DpFedAvgRoundInputV1 {
+                            run_id_bytes: *run_id.as_bytes(),
+                            round_id: 1,
+                            parent_digest_bytes: [0x10u8; 32],
+                            parameter_dim: 3,
+                            sampled_cohort: &sampled,
+                            noise_entropy: DpNoiseEntropyV1::generate_os_csprng().unwrap(),
+                            client_updates: std::slice::from_ref(&upd),
+                        },
+                    )
+                    .unwrap();
+                    ctrl.record_sanitized_result(&aid, &out.noisy_mean_update, &out.proof, 1_250)
+                        .unwrap();
+                    if *target_stage == "publication_ready" {
+                        let ckpt_digest = hex_lower(&[0x77; 32]);
+                        let pkg = PrivatePublicationPackageV1 {
+                            attempt_id: aid.clone(),
+                            round_id: 1,
+                            next_model_generation: 1,
+                            parent_model_digest_hex: parent_digest.clone(),
+                            parent_optimizer_digest_hex: None,
+                            candidate_model_parameter_bits: vec![
+                                1.0f32.to_bits(),
+                                2.0f32.to_bits(),
+                                3.0f32.to_bits(),
+                            ],
+                            candidate_optimizer_snapshot_json: None,
+                            fitness_score_bits: Some(0.5f32.to_bits()),
+                            checkpoint_digest_hex: ckpt_digest.clone(),
+                            package_digest_hex: compute_publication_package_digest_hex(
+                                &aid,
+                                1,
+                                1,
+                                &ckpt_digest,
+                                None,
+                                Some(0.5),
+                            ),
+                            ts_unix_ns: 1_300,
+                        };
+                        ctrl.record_publication_ready(&pkg, 1_300).unwrap();
+                    }
+                }
+                sampled_for_stage = Some(sampled);
+                aid_for_stage = aid;
+            }
+
+            // 2. Convert every on-disk blob and journal reference into an authentic legacy STDPENC1 store.
+            rewrite_authority_store_to_authentic_legacy_stdpenc1(&auth_dir, &anchor_dir, &creds);
+
+            // Capture pre-migration spend anchor snapshot (`spend_sequence` + `committed_attempts`).
+            let anchor_before =
+                FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                    .unwrap()
+                    .load_anchor(&domain_hex, creds.public_key_bytes())
+                    .unwrap()
+                    .unwrap();
+
+            // 3. Re-open with production `DefaultAuthorityCipherProviderV1`:
+            //    - Verify legacy STDPENC1 recovery succeeds!
+            //    - Inject `FailBeforeMigrationJournalCommit` -> V1 blobs intact, spend floor unchanged!
+            {
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                        .unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds.clone(),
+                    CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
+                );
+                let outcome = ctrl
+                    .recover_and_reconcile(&peers, None, &TrustPolicy::LegacyPermissive, 1_400)
+                    .unwrap();
+                match (*target_stage, &outcome) {
+                    ("attempt_sampled", DpRecoveryOutcomeV1::ResumeCollection(r)) => {
+                        assert_eq!(r.attempt_id, aid_for_stage);
+                        assert_eq!(r.admitted_updates.len(), 1);
+                    }
+                    ("sanitized_durable", DpRecoveryOutcomeV1::ResumePostProcessing(r)) => {
+                        assert_eq!(r.attempt_id, aid_for_stage);
+                    }
+                    ("publication_ready", DpRecoveryOutcomeV1::RedeliverPublication(r)) => {
+                        assert_eq!(r.attempt_id, aid_for_stage);
+                    }
+                    (_, other) => {
+                        panic!("unexpected legacy recovery outcome for {target_stage}: {other:?}")
+                    }
+                }
+
+                // Fault 1: crash BEFORE migration journal commit.
+                ctrl.set_fault_hook(Some(
+                    DpAuthorityFaultHookV1::FailBeforeMigrationJournalCommit,
+                ));
+                let err = ctrl.migrate_legacy_v1_blobs_to_v2(1_410).unwrap_err();
+                assert!(matches!(err, DpAuthorityError::Io(_)));
+            }
+
+            // Recovery after pre-journal migration crash MUST still recover from intact V1 blobs!
+            // Then Fault 2: crash AFTER migration journal commit BEFORE unlinking old V1 blobs!
+            let migrated_blob_ids: Vec<String>;
+            {
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                        .unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds.clone(),
+                    CoordinatorOwnershipGenerationV1::new(3, [3u8; 32]).unwrap(),
+                );
+                let outcome = ctrl
+                    .recover_and_reconcile(&peers, None, &TrustPolicy::LegacyPermissive, 1_420)
+                    .unwrap();
+                assert!(!matches!(outcome, DpRecoveryOutcomeV1::Halted(_)));
+
+                ctrl.set_fault_hook(Some(
+                    DpAuthorityFaultHookV1::FailAfterMigrationJournalBeforeV1Unlink,
+                ));
+                let err = ctrl.migrate_legacy_v1_blobs_to_v2(1_430).unwrap_err();
+                assert!(matches!(err, DpAuthorityError::Io(_)));
+
+                // Collect active V2 blob IDs from the committed tip and confirm STDPENC2 magic on disk!
+                let tip = ctrl.tip().unwrap();
+                let mut ids = Vec::new();
+                if let Some(ref r) = tip.cohort_blob_ref {
+                    assert!(r.creation_context.is_some());
+                    ids.push(r.blob_id_hex.clone());
+                }
+                for rec in tip.admitted_update_refs.values() {
+                    assert!(rec.blob_ref.creation_context.is_some());
+                    ids.push(rec.blob_ref.blob_id_hex.clone());
+                }
+                if let Some(ref r) = tip.sanitized_blob_ref {
+                    assert!(r.creation_context.is_some());
+                    ids.push(r.blob_id_hex.clone());
+                }
+                if let Some(ref r) = tip.publication_blob_ref {
+                    assert!(r.creation_context.is_some());
+                    ids.push(r.blob_id_hex.clone());
+                }
+                assert!(!ids.is_empty());
+                for id in &ids {
+                    let bytes = fs::read(auth_dir.join("blobs").join(format!("{id}.enc"))).unwrap();
+                    assert_eq!(&bytes[..8], PRIVATE_BLOB_MAGIC_V2);
+                }
+                migrated_blob_ids = ids;
+            }
+
+            // 4. Restart after post-journal migration crash -> recovery MUST verify V2 blobs
+            //    against signed journal chain, second migration is idempotent (returns 0),
+            //    and spend anchor spend_sequence + committed_attempts are bit-identical!
+            {
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                        .unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds.clone(),
+                    CoordinatorOwnershipGenerationV1::new(4, [4u8; 32]).unwrap(),
+                );
+                let outcome = ctrl
+                    .recover_and_reconcile(&peers, None, &TrustPolicy::LegacyPermissive, 1_440)
+                    .unwrap();
+                assert!(!matches!(outcome, DpRecoveryOutcomeV1::Halted(_)));
+                // `[H-3]` Restart recovery MUST sweep any orphaned superseded STDPENC1 blobs left
+                // behind by a crash at `FailAfterMigrationJournalBeforeV1Unlink`!
+                for entry in fs::read_dir(auth_dir.join("blobs")).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("enc") {
+                        let bytes = fs::read(&path).unwrap();
+                        assert_eq!(
+                            &bytes[..8],
+                            PRIVATE_BLOB_MAGIC_V2,
+                            "orphaned STDPENC1 blob {} should have been swept on recovery",
+                            path.display()
+                        );
+                    }
+                }
+                assert_eq!(ctrl.migrate_legacy_v1_blobs_to_v2(1_450).unwrap(), 0);
+
+                // For AttemptSampled, also verify subsequent journal transitions succeed and
+                // immutable creation_context survives journal advancement!
+                if *target_stage == "attempt_sampled" {
+                    let _ = sampled_for_stage.as_ref().unwrap();
+                    ctrl.claim_evaluation_debit(&aid_for_stage, at_cutoff, None, 1_460)
+                        .unwrap();
+                    assert_eq!(ctrl.tip().unwrap().spend_sequence, 1);
+                }
+            }
+
+            let anchor_after =
+                FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                    .unwrap()
+                    .load_anchor(&domain_hex, creds.public_key_bytes())
+                    .unwrap()
+                    .unwrap();
+            if *target_stage != "attempt_sampled" {
+                assert_eq!(anchor_after.spend_sequence, anchor_before.spend_sequence);
+                assert_eq!(
+                    anchor_after.committed_attempts,
+                    anchor_before.committed_attempts
+                );
+            } else {
+                // AttemptSampled started at spend_sequence 0 and cleanly debited 1 after migration.
+                assert_eq!(anchor_before.spend_sequence, 0);
+                assert_eq!(anchor_after.spend_sequence, 1);
+            }
+            assert!(!migrated_blob_ids.is_empty());
+        }
+
+        // 5. Also verify clean uninterrupted migration unlinks old STDPENC1 files after commit!
+        {
+            let clean_dir = base.join("clean_unlink");
+            let bundle_dir = clean_dir.join("bundle");
+            let auth_dir = clean_dir.join("authority");
+            let anchor_dir = clean_dir.join("anchor");
+            fs::create_dir_all(&bundle_dir).unwrap();
+            let run_id = RunId::from_bytes([0x66u8; 16]);
+            let domain_bytes = [0x67u8; 32];
+            let old_cohort_id: String;
+            {
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                        .unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds.clone(),
+                    CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+                );
+                ctrl.configure_genesis(
+                    domain_bytes,
+                    run_id,
+                    profile,
+                    1.0,
+                    DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+                    &parent_digest,
+                    None,
+                    1_000,
+                )
+                .unwrap();
+                let _ = ctrl
+                    .begin_attempt(1, &peers, &parent_digest, None, cutoff, None, 1_100)
+                    .unwrap();
+                old_cohort_id = ctrl
+                    .tip()
+                    .unwrap()
+                    .cohort_blob_ref
+                    .as_ref()
+                    .unwrap()
+                    .blob_id_hex
+                    .clone();
+            }
+            rewrite_authority_store_to_authentic_legacy_stdpenc1(&auth_dir, &anchor_dir, &creds);
+            let old_path = auth_dir.join("blobs").join(format!("{old_cohort_id}.enc"));
+            assert_eq!(&fs::read(&old_path).unwrap()[..8], PRIVATE_BLOB_MAGIC_V1);
+
+            let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+            let anchor =
+                FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                    .unwrap();
+            let mut ctrl = DpAttemptControllerV1::new(
+                store,
+                anchor,
+                creds.clone(),
+                CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
+            );
+            let _ = ctrl
+                .recover_and_reconcile(&peers, None, &TrustPolicy::LegacyPermissive, 1_200)
+                .unwrap();
+            let migrated = ctrl.migrate_legacy_v1_blobs_to_v2(1_250).unwrap();
+            assert_eq!(migrated, 1);
+            let new_cohort_id = ctrl
+                .tip()
+                .unwrap()
+                .cohort_blob_ref
+                .as_ref()
+                .unwrap()
+                .blob_id_hex
+                .clone();
+            assert_ne!(new_cohort_id, old_cohort_id);
+            assert!(
+                !old_path.exists(),
+                "superseded STDPENC1 blob must be unlinked after commit"
+            );
+            let new_path = auth_dir.join("blobs").join(format!("{new_cohort_id}.enc"));
+            assert_eq!(&fs::read(&new_path).unwrap()[..8], PRIVATE_BLOB_MAGIC_V2);
+        }
+
+        // 6. Verify legacy `STDPENC1` `DebitDurable` crash recovery across BOTH
+        //    `ResumeWithDeferredExpenditure` (`AbandonedNeedsFreshAttempt`) AND
+        //    `HaltAfterMidRoundCrash` (`Halted(FrozenMidRoundHaltPolicy)`), proving spend floor
+        //    (`spend_sequence == 1`) is preserved and legacy `STDPENC1` blobs are purged cleanly!
+        for (idx, recovery_profile) in [
+            DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+            DpRecoveryProfileV1::HaltAfterMidRoundCrash {
+                charge_at_sampling: false,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dd_dir = base.join(format!("debit_durable_legacy_{idx}"));
+            let bundle_dir = dd_dir.join("bundle");
+            let auth_dir = dd_dir.join("authority");
+            let anchor_dir = dd_dir.join("anchor");
+            fs::create_dir_all(&bundle_dir).unwrap();
+            let run_id = RunId::from_bytes([0x70 + idx as u8; 16]);
+            let domain_bytes = [0x74 + idx as u8; 32];
+            let domain_hex = hex_lower(&domain_bytes);
+            let aid_dd: String;
+            {
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                        .unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds.clone(),
+                    CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+                );
+                ctrl.configure_genesis(
+                    domain_bytes,
+                    run_id,
+                    profile,
+                    1.0,
+                    recovery_profile,
+                    &parent_digest,
+                    None,
+                    1_000,
+                )
+                .unwrap();
+                let (aid, sampled, _) = ctrl
+                    .begin_attempt(1, &peers, &parent_digest, None, cutoff, None, 1_100)
+                    .unwrap();
+                let first_peer = *sampled.sampled_peers().iter().next().unwrap();
+                let upd = GradientUpdate {
+                    sender: *first_peer.as_bytes(),
+                    sequence: 1,
+                    round_id: 1,
+                    gradients: vec![0.5, -0.25, 0.125],
+                };
+                ctrl.record_admitted_update(&aid, first_peer, [0xbb; 32], &upd, 1_150)
+                    .unwrap();
+                ctrl.claim_evaluation_debit(&aid, at_cutoff, None, 1_200)
+                    .unwrap();
+                assert_eq!(ctrl.tip().unwrap().state, DpAttemptStateV1::DebitDurable);
+                assert_eq!(ctrl.tip().unwrap().spend_sequence, 1);
+                aid_dd = aid;
+            }
+            rewrite_authority_store_to_authentic_legacy_stdpenc1(&auth_dir, &anchor_dir, &creds);
+            let anchor_before =
+                FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                    .unwrap()
+                    .load_anchor(&domain_hex, creds.public_key_bytes())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(anchor_before.spend_sequence, 1);
+
+            let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+            let anchor =
+                FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                    .unwrap();
+            let mut ctrl = DpAttemptControllerV1::new(
+                store,
+                anchor,
+                creds.clone(),
+                CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
+            );
+            let outcome = ctrl
+                .recover_and_reconcile(&peers, None, &TrustPolicy::LegacyPermissive, 1_300)
+                .unwrap();
+            if idx == 0 {
+                let DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(ab) = outcome else {
+                    panic!("expected AbandonedNeedsFreshAttempt for legacy DebitDurable, got {outcome:?}");
+                };
+                assert_eq!(ab.abandoned_attempt_id, aid_dd);
+                assert_eq!(ab.debit_authorization.spend_sequence, 1);
+                // All transient legacy STDPENC1 cohort & update blobs MUST be purged on abandonment!
+                let remaining_enc: Vec<_> = fs::read_dir(auth_dir.join("blobs"))
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("enc"))
+                    .collect();
+                assert!(
+                    remaining_enc.is_empty(),
+                    "legacy STDPENC1 DebitDurable blobs should be purged after abandonment"
+                );
+            } else {
+                assert!(matches!(
+                    outcome,
+                    DpRecoveryOutcomeV1::Halted(
+                        DpAuthorityHaltReasonV1::FrozenMidRoundHaltPolicy { .. }
+                    )
+                ));
+            }
+            let anchor_after =
+                FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                    .unwrap()
+                    .load_anchor(&domain_hex, creds.public_key_bytes())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(anchor_after.spend_sequence, 1);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

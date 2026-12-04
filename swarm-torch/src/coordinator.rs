@@ -59,14 +59,16 @@ use crate::artifacts::{
     put_historical_anchors_v1, put_optimizer_state_snapshot_v1, read_committed_head_v1,
     reconstruct_dp_accountant_from_committed_head, write_committed_head_v1,
     write_round_resume_state, CheckpointContentDigestV1, CheckpointRecipeKeyV1, CommittedHeadV1,
-    CoordinatorResumeStateV2, CryptoErrorOrIo, DataOpsSession, DpDebitAuthorizationV1, OutputSpec,
-    RestoreModeV1, RoundResumeStateV1, RunArtifactBundle, TrustPolicy, COMMITTED_HEAD_SCHEMA_V1,
-    COORDINATOR_RESUME_STATE_SCHEMA_V2, DP_LEDGER_REL_PATH, ROUND_RESUME_STATE_SCHEMA_V1,
+    CoordinatorResumeStateV2, CryptoErrorOrIo, DataOpsSession, DpAuthorityBindingModeV1,
+    DpDebitAuthorizationV1, OutputSpec, RestoreModeV1, RoundResumeStateV1, RunArtifactBundle,
+    TrustPolicy, COMMITTED_HEAD_SCHEMA_V1, COORDINATOR_RESUME_STATE_SCHEMA_V2, DP_LEDGER_REL_PATH,
+    ROUND_RESUME_STATE_SCHEMA_V1,
 };
 use crate::dp_authority::{
     compute_publication_package_digest_hex, DpAttemptAuthorityStoreV1, DpAttemptControllerV1,
-    DpAuthorityError, DpCollectionCutoffV1, DpSpendAnchorStoreV1, PrivatePublicationPackageV1,
-    PublicationPackageRecoveryV1, ResumedAttemptV1, SanitizedAttemptRecoveryV1,
+    DpAuthorityError, DpCollectionClockReadingV1, DpCollectionCutoffV1, DpSpendAnchorStoreV1,
+    PrivatePublicationPackageV1, PublicationPackageRecoveryV1, ResumedAttemptV1,
+    SanitizedAttemptRecoveryV1,
 };
 
 /// Domain tag for canonical peer round submission digests (`ADR-0023` §1.3).
@@ -147,11 +149,17 @@ pub struct RoundCoordinatorConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoundConfigError {
     EmptyCohort,
+    CohortTooLarge {
+        cohort_len: usize,
+        max_cohort_size: usize,
+    },
     InvalidQuorum {
         min_quorum: usize,
         cohort_len: usize,
     },
     InvalidServerLearningRate(f32),
+    InvalidAggregation(String),
+    InvalidClockSkew(u32),
     IncompatibleWeightingPolicy,
     InvalidMaxWeightShare(f64),
     MissingOrZeroCertifiedWeight(PeerId),
@@ -163,6 +171,13 @@ impl core::fmt::Display for RoundConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::EmptyCohort => write!(f, "authorized_cohort must not be empty"),
+            Self::CohortTooLarge {
+                cohort_len,
+                max_cohort_size,
+            } => write!(
+                f,
+                "authorized_cohort size ({cohort_len}) exceeds MAX_COHORT_SIZE ({max_cohort_size})"
+            ),
             Self::InvalidQuorum {
                 min_quorum,
                 cohort_len,
@@ -172,6 +187,12 @@ impl core::fmt::Display for RoundConfigError {
             ),
             Self::InvalidServerLearningRate(lr) => {
                 write!(f, "server_learning_rate must be finite and > 0.0, got {lr}")
+            }
+            Self::InvalidAggregation(detail) => {
+                write!(f, "invalid aggregation configuration: {detail}")
+            }
+            Self::InvalidClockSkew(skew) => {
+                write!(f, "max_clock_skew_secs must be >= 1, got {skew}")
             }
             Self::IncompatibleWeightingPolicy => write!(
                 f,
@@ -194,10 +215,16 @@ impl core::fmt::Display for RoundConfigError {
 impl std::error::Error for RoundConfigError {}
 
 impl RoundCoordinatorConfig {
-    /// Validate configuration invariants (`ADR-0023` §1.1–1.3).
+    /// Validate configuration invariants (`ADR-0023` §1.1–1.3, `F2-A`, `M-04`).
     pub fn validate(&self) -> Result<(), RoundConfigError> {
         if self.authorized_cohort.is_empty() {
             return Err(RoundConfigError::EmptyCohort);
+        }
+        if self.authorized_cohort.len() > swarm_torch_core::aggregation::MAX_COHORT_SIZE {
+            return Err(RoundConfigError::CohortTooLarge {
+                cohort_len: self.authorized_cohort.len(),
+                max_cohort_size: swarm_torch_core::aggregation::MAX_COHORT_SIZE,
+            });
         }
         if self.min_quorum == 0 || self.min_quorum > self.authorized_cohort.len() {
             return Err(RoundConfigError::InvalidQuorum {
@@ -205,6 +232,12 @@ impl RoundCoordinatorConfig {
                 cohort_len: self.authorized_cohort.len(),
             });
         }
+        if self.max_clock_skew_secs == 0 {
+            return Err(RoundConfigError::InvalidClockSkew(self.max_clock_skew_secs));
+        }
+        self.aggregation
+            .validate()
+            .map_err(|e| RoundConfigError::InvalidAggregation(format!("{e:?}")))?;
         if let UpdateKindV1::ModelDeltaV1 {
             server_learning_rate,
         } = self.update_kind
@@ -449,12 +482,10 @@ pub struct SparseBeaconRevealV1 {
     pub signature: Option<[u8; 64]>,
 }
 
+#[inline]
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    bool::from(a.ct_eq(b))
 }
 
 impl SparseBeaconRevealV1 {
@@ -938,6 +969,13 @@ impl ExpectedRoundContextV1 {
             }
         }
 
+        if prepared.round_id == 0 {
+            return Err(RoundError::StaleRoundRejected {
+                submission_round: 0,
+                current_round: self.active_round_id,
+                max_staleness: self.max_staleness,
+            });
+        }
         if prepared.round_id > self.active_round_id {
             return Err(RoundError::FutureRoundRejected {
                 submission_round: prepared.round_id,
@@ -1123,6 +1161,13 @@ impl ExpectedRoundContextV1 {
             ));
         }
 
+        if prepared.round_id == 0 {
+            return Err(RoundError::StaleRoundRejected {
+                submission_round: 0,
+                current_round: self.active_round_id,
+                max_staleness: 0,
+            });
+        }
         if prepared.round_id > self.active_round_id {
             return Err(RoundError::FutureRoundRejected {
                 submission_round: prepared.round_id,
@@ -1185,6 +1230,13 @@ impl ExpectedRoundContextV1 {
         }
         self.validate_common_context(prepared)?;
 
+        if prepared.round_id == 0 {
+            return Err(RoundError::StaleRoundRejected {
+                submission_round: 0,
+                current_round: self.active_round_id,
+                max_staleness: 0,
+            });
+        }
         if prepared.round_id > self.active_round_id {
             return Err(RoundError::FutureRoundRejected {
                 submission_round: prepared.round_id,
@@ -1586,6 +1638,7 @@ pub struct VerifiedLoraSubmissionV1 {
     coordinator_generation: u64,
     round_id: u64,
     sender: PeerId,
+    canonical_payload_digest: [u8; 32],
     pair: LoraAdapterPairV1,
 }
 
@@ -1702,10 +1755,25 @@ pub enum RoundError {
     },
     /// Private DP authority or independent spend anchor rejected or halted the operation (`Amendment D`).
     DpAuthority(String),
+    /// Coordinator is permanently bound to a private DP authority (`DpAuthorityBindingModeV1::PrivateAuthorityBound`);
+    /// legacy non-authority finalizers and standalone sampling methods fail closed (`T1-C01`).
+    DpAuthorityRequired,
     /// Persisted DP collection cutoff clock epoch disagreed with supplied clock epoch (`Plan Addendum #2`).
     DpCollectionClockEpochMismatch {
         expected: u64,
         got: u64,
+    },
+    /// Effectful certified DP evaluation/finalization attempted before persisted collection cutoff (`T1-C02`).
+    DpCollectionCutoffNotReached {
+        clock_epoch_id: u64,
+        now_unix_secs: u64,
+        deadline_unix_secs: u64,
+    },
+    /// Requested attempt cutoff was earlier than the authority-frozen minimum cutoff (`T1-C02`).
+    DpCollectionCutoffBeforeAuthorizedMinimum {
+        clock_epoch_id: u64,
+        min_deadline_unix_secs: u64,
+        requested_deadline_unix_secs: u64,
     },
     /// Wire payload compression/schema/LoRA decoding failed (`ST-01`).
     InvalidWirePayload(String),
@@ -1828,9 +1896,29 @@ impl core::fmt::Display for RoundError {
                 expected.run_id, got.run_id
             ),
             Self::DpAuthority(msg) => write!(f, "private DP authority error: {msg}"),
+            Self::DpAuthorityRequired => write!(
+                f,
+                "certified DP lineage is bound to a private authority; use authority-backed DP methods instead of legacy finalize_round"
+            ),
             Self::DpCollectionClockEpochMismatch { expected, got } => write!(
                 f,
                 "DP collection cutoff clock epoch mismatch: expected {expected}, got {got}"
+            ),
+            Self::DpCollectionCutoffNotReached {
+                clock_epoch_id,
+                now_unix_secs,
+                deadline_unix_secs,
+            } => write!(
+                f,
+                "DP collection cutoff not reached under clock epoch {clock_epoch_id}: now {now_unix_secs} < deadline {deadline_unix_secs}"
+            ),
+            Self::DpCollectionCutoffBeforeAuthorizedMinimum {
+                clock_epoch_id,
+                min_deadline_unix_secs,
+                requested_deadline_unix_secs,
+            } => write!(
+                f,
+                "DP collection cutoff {requested_deadline_unix_secs} precedes authority-frozen minimum {min_deadline_unix_secs} under clock epoch {clock_epoch_id}"
             ),
             Self::InvalidWirePayload(msg) => write!(f, "invalid wire payload: {msg}"),
             Self::RoundIdOverflow { round_id } => {
@@ -1897,6 +1985,24 @@ impl From<DpAuthorityError> for RoundError {
             DpAuthorityError::ClockEpochMismatch { expected, got } => {
                 Self::DpCollectionClockEpochMismatch { expected, got }
             }
+            DpAuthorityError::CollectionCutoffNotReached {
+                clock_epoch_id,
+                now_unix_secs,
+                deadline_unix_secs,
+            } => Self::DpCollectionCutoffNotReached {
+                clock_epoch_id,
+                now_unix_secs,
+                deadline_unix_secs,
+            },
+            DpAuthorityError::CollectionCutoffBeforeAuthorizedMinimum {
+                clock_epoch_id,
+                min_deadline_unix_secs,
+                requested_deadline_unix_secs,
+            } => Self::DpCollectionCutoffBeforeAuthorizedMinimum {
+                clock_epoch_id,
+                min_deadline_unix_secs,
+                requested_deadline_unix_secs,
+            },
             DpAuthorityError::Io(io_err) => Self::Io(io_err),
             other => Self::DpAuthority(other.to_string()),
         }
@@ -2000,6 +2106,8 @@ pub struct SwarmRoundCoordinator<M: SwarmModel> {
     dp_active_sampled_cohort: Option<swarm_torch_core::dp::SampledDpCohortV1>,
     /// Persisted explicit public collection cutoff for the active certified DP attempt (`Plan Addendum #2`).
     dp_collection_cutoff: Option<DpCollectionCutoffV1>,
+    /// Persisted irreversible DP authority binding mode (`T1-C01`, `Wave 17B-3b`).
+    dp_authority_binding_mode: DpAuthorityBindingModeV1,
     /// Optional bounded-staleness asynchronous policy (`ADR-0023` §4.1, `W12-03`).
     fedasync_policy: Option<swarm_torch_core::aggregation::FedAsyncStalenessDescriptorV1>,
     /// Optional hinge threshold (in rounds) before staleness decay begins.
@@ -2044,6 +2152,8 @@ struct StagedRoundCommit<M> {
     dp_explicit_tau: Option<f32>,
     dp_verified_proof: Option<swarm_torch_core::dp::VerifiedDpMechanismRoundV1>,
     dp_pre_debited_domain_auths: Option<Vec<DpDebitAuthorizationV1>>,
+    /// Whether this staged commit originated from an authority-backed certified DP path (`T1-C01`).
+    dp_authority_bound: bool,
     clear_dp_sampled_cohort: bool,
     emit_standard_telemetry: bool,
     clear_round_admitted: bool,
@@ -2316,6 +2426,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             bucketing: None,
             dp_profile: None,
             dp_certified_subsampling_q: None,
+            dp_authority_binding_mode: DpAuthorityBindingModeV1::StandaloneLegacy,
             equivocated_peers: Vec::new(),
             committed_unix_nanos: ts_unix_nanos,
         };
@@ -2380,6 +2491,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_certified_subsampling_q: None,
             dp_active_sampled_cohort: None,
             dp_collection_cutoff: None,
+            dp_authority_binding_mode: DpAuthorityBindingModeV1::StandaloneLegacy,
             fedasync_policy: None,
             fedasync_hinge_threshold: 0,
             fedasync_clip_norm: None,
@@ -2402,6 +2514,19 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         session: &DataOpsSession,
         trust_policy: &TrustPolicy,
     ) -> Result<Self, RoundError> {
+        Self::restore_weights_only_with_signer(config, model_template, session, trust_policy, None)
+    }
+
+    /// Perform weights-only recovery (`RestoreModeV1::WeightsOnlyRecovery`) and immediately attach
+    /// `manifest_signer` so strict signed bundles never silently downgrade to unsigned manifests
+    /// on the next committed round (`M-04`).
+    pub fn restore_weights_only_with_signer(
+        config: RoundCoordinatorConfig,
+        model_template: M,
+        session: &DataOpsSession,
+        trust_policy: &TrustPolicy,
+        manifest_signer: Option<KeyPair>,
+    ) -> Result<Self, RoundError> {
         config.validate()?;
         let run_dir = session.sink().bundle().run_dir();
         let (_head, manifest, _status, resume_v2) = session
@@ -2420,6 +2545,8 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .any(|e| e.path == DP_LEDGER_REL_PATH);
         if resume_v2.dp_profile.is_some()
             || resume_v2.dp_certified_subsampling_q.is_some()
+            || resume_v2.dp_authority_binding_mode
+                == DpAuthorityBindingModeV1::PrivateAuthorityBound
             || dp_ledger_in_manifest
             || path_is_present_no_symlink(&run_dir.join(DP_LEDGER_REL_PATH))?
         {
@@ -2470,11 +2597,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_certified_subsampling_q: None,
             dp_active_sampled_cohort: None,
             dp_collection_cutoff: None,
+            dp_authority_binding_mode: DpAuthorityBindingModeV1::StandaloneLegacy,
             fedasync_policy: None,
             fedasync_hinge_threshold: 0,
             fedasync_clip_norm: None,
             historical_anchors,
-            manifest_signer: None,
+            manifest_signer,
             fail_post_head_legacy_resume_once: false,
             #[cfg(test)]
             fail_point: None,
@@ -2504,13 +2632,35 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         session: &DataOpsSession,
         trust_policy: &TrustPolicy,
     ) -> Result<Self, RoundError> {
-        Self::resume_exact_training_state_with_dp_profile(
+        Self::resume_exact_training_state_with_dp_profile_and_signer(
             config,
             model_template,
             optimizer,
             session,
             trust_policy,
             None,
+            None,
+        )
+    }
+
+    /// Reconstruct exact training state (`ExactTrainingResume`) and immediately attach
+    /// `manifest_signer` so strict signed bundles preserve signing across restart (`M-04`).
+    pub fn resume_exact_training_state_with_signer<O: SwarmOptimizer<Model = M>>(
+        config: RoundCoordinatorConfig,
+        model_template: M,
+        optimizer: Option<&mut O>,
+        session: &DataOpsSession,
+        trust_policy: &TrustPolicy,
+        manifest_signer: Option<KeyPair>,
+    ) -> Result<Self, RoundError> {
+        Self::resume_exact_training_state_with_dp_profile_and_signer(
+            config,
+            model_template,
+            optimizer,
+            session,
+            trust_policy,
+            None,
+            manifest_signer,
         )
     }
 
@@ -2525,6 +2675,28 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         session: &DataOpsSession,
         trust_policy: &TrustPolicy,
         expected_dp_profile: Option<(swarm_torch_core::dp::DpMechanismProfileV1, Option<f64>)>,
+    ) -> Result<Self, RoundError> {
+        Self::resume_exact_training_state_with_dp_profile_and_signer(
+            config,
+            model_template,
+            optimizer,
+            session,
+            trust_policy,
+            expected_dp_profile,
+            None,
+        )
+    }
+
+    /// Reconstruct exact training state (`ExactTrainingResume`) with optional explicit DP profile
+    /// reconciliation (`C-04`) and immediate `manifest_signer` attachment (`M-04`).
+    pub fn resume_exact_training_state_with_dp_profile_and_signer<O: SwarmOptimizer<Model = M>>(
+        config: RoundCoordinatorConfig,
+        model_template: M,
+        optimizer: Option<&mut O>,
+        session: &DataOpsSession,
+        trust_policy: &TrustPolicy,
+        expected_dp_profile: Option<(swarm_torch_core::dp::DpMechanismProfileV1, Option<f64>)>,
+        manifest_signer: Option<KeyPair>,
     ) -> Result<Self, RoundError> {
         config.validate()?;
         let run_dir = session.sink().bundle().run_dir();
@@ -2741,6 +2913,29 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             }
         };
 
+        let restored_dp_binding_mode = resume_v2.dp_authority_binding_mode;
+        if restored_dp_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            let committed_rounds = restored_dp_accountant
+                .as_ref()
+                .map(|acc| acc.committed_rounds())
+                .unwrap_or(0);
+            if resume_v2.dp_profile.is_none()
+                || resume_v2.dp_certified_subsampling_q.is_none()
+                || resume_v2.round_id == 0
+                || !dp_ledger_in_manifest
+                || restored_dp_certified_q.is_none()
+                || !restored_dp_accountant
+                    .as_ref()
+                    .is_some_and(|acc| acc.guarantees_differential_privacy())
+                || committed_rounds == 0
+            {
+                return Err(RoundError::ResumeStateMismatch(
+                    "dp_authority_binding_mode is PrivateAuthorityBound without committed certified DP profile and manifest-verified dp/ledger.ndjson spend"
+                        .to_string(),
+                ));
+            }
+        }
+
         // Apply optimizer restore ONLY after all other CAS/manifest/config checks succeed.
         if let (Some(opt), Some(ref snapshot)) = (optimizer, loaded_opt_snapshot) {
             opt.restore_state(snapshot)
@@ -2779,11 +2974,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_certified_subsampling_q: restored_dp_certified_q,
             dp_active_sampled_cohort: None,
             dp_collection_cutoff: None,
+            dp_authority_binding_mode: restored_dp_binding_mode,
             fedasync_policy: resume_v2.fedasync_policy,
             fedasync_hinge_threshold: resume_v2.fedasync_hinge_threshold,
             fedasync_clip_norm: resume_v2.fedasync_clip_norm,
             historical_anchors: restored_anchors,
-            manifest_signer: None,
+            manifest_signer,
             fail_post_head_legacy_resume_once: false,
             #[cfg(test)]
             fail_point: None,
@@ -3131,6 +3327,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 got: challenge.policy_digest,
             });
         }
+        if self.equivocated.contains(&challenge.sender_peer) {
+            return Err(RoundError::EquivocationRejected {
+                sender: challenge.sender_peer,
+                round_id: self.current_round,
+            });
+        }
         self.replay
             .register_recovery_challenge_v2(challenge)
             .map_err(RoundError::ReplayRejected)
@@ -3318,7 +3520,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             &self.replay,
             now_u32,
         )?;
-        let payload = decode_prepared_payload_v2(&delivery.inner, originator, wire_bytes)?;
+        let max_elements = self
+            .model
+            .num_parameters()
+            .min(swarm_torch_core::compression::DEFAULT_MAX_COMPRESSION_ELEMENTS);
+        let payload =
+            decode_prepared_payload_v2(&delivery.inner, originator, wire_bytes, max_elements)?;
         Ok(PreparedSubmissionV1 {
             sender: originator,
             swarm_instance_id: delivery.inner.swarm_instance_id,
@@ -3341,7 +3548,20 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
 
     /// Stage C (synchronous round): verify `coordinator_generation` still matches, commit the
     /// prepared replay sequence atomically, and emit a sealed [`VerifiedRoundSubmissionV1`] (`ST-01`).
+    ///
+    /// Fails closed with [`RoundError::DpAuthorityRequired`] BEFORE mutating replay state when
+    /// bound to a private DP authority (`T1-C01`); use [`Self::submit_verified_delivery_with_authority`].
     pub fn commit_prepared_submission(
+        &mut self,
+        validated: ValidatedRoundSubmissionV1,
+    ) -> Result<VerifiedRoundSubmissionV1, RoundError> {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
+        self.commit_prepared_submission_inner(validated)
+    }
+
+    fn commit_prepared_submission_inner(
         &mut self,
         validated: ValidatedRoundSubmissionV1,
     ) -> Result<VerifiedRoundSubmissionV1, RoundError> {
@@ -3387,6 +3607,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         verified: VerifiedRoundSubmissionV1,
     ) -> Result<SubmissionDecision, RoundError> {
         self.verify_origin_context(&verified.origin_context)?;
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if self.sparse_round.is_some() {
             return Err(RoundError::InvalidWirePayload(
                 "dense update submission is disallowed while a two-phase SharedSeedSparse round is active"
@@ -3413,6 +3636,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             });
         }
         self.check_dp_sampled_cohort_membership(verified.sender)?;
+        if !self.lora_admitted_digests.is_empty() {
+            return Err(RoundError::InvalidWirePayload(
+                "dense update submission is disallowed while LoRA submissions are active in the same round"
+                    .to_string(),
+            ));
+        }
 
         if let Some(existing) = self.admitted.get(&verified.sender) {
             if existing.payload_digest == verified.canonical_payload_digest {
@@ -3817,6 +4046,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         O: SwarmOptimizer<Model = M> + Clone,
         F: FitnessFunction<Model = M>,
     {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -3879,6 +4111,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             );
 
             admitted_peers.push(peer_id);
+            if expected_indices.len() != opening_entry.msg.payload.values.len() {
+                return Err(RoundError::DimensionMismatch {
+                    expected: expected_indices.len(),
+                    got: opening_entry.msg.payload.values.len(),
+                });
+            }
             let mut scattered_raw = vec![0.0f32; d];
             for (&coord_idx, &val) in expected_indices
                 .iter()
@@ -3914,6 +4152,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             projected_cclip_center.as_deref(),
         )?;
 
+        if expected_indices.len() != aggregated_k.len() {
+            return Err(RoundError::DimensionMismatch {
+                expected: expected_indices.len(),
+                got: aggregated_k.len(),
+            });
+        }
         let mut aggregated_vec = vec![0.0f32; d];
         for (&coord_idx, &val) in expected_indices.iter().zip(aggregated_k.iter()) {
             aggregated_vec[coord_idx as usize] = val;
@@ -3921,6 +4165,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         // Preserve unsampled coordinates from any prior cclip_center instead of zeroing untouched entries.
         let mut next_cclip_center_vec =
             self.cclip_center.clone().unwrap_or_else(|| vec![0.0f32; d]);
+        if next_cclip_center_vec.len() != d {
+            return Err(RoundError::DimensionMismatch {
+                expected: d,
+                got: next_cclip_center_vec.len(),
+            });
+        }
         for (&coord_idx, &val) in expected_indices.iter().zip(aggregated_k.iter()) {
             next_cclip_center_vec[coord_idx as usize] = val;
         }
@@ -3973,6 +4223,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_explicit_tau: None,
             dp_verified_proof: None,
             dp_pre_debited_domain_auths: None,
+            dp_authority_bound: false,
             clear_dp_sampled_cohort: false,
             emit_standard_telemetry: true,
             clear_round_admitted: true,
@@ -4024,11 +4275,14 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         max_delivery_bytes: usize,
         now_secs: u64,
     ) -> Result<SubmissionDecision, RoundError> {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         let prepared =
             self.prepare_verified_delivery(delivery_bytes, max_delivery_bytes, now_secs)?;
         let ctx = self.expected_round_context();
         let validated = ctx.validate_sync_submission(prepared)?;
-        let verified = self.commit_prepared_submission(validated)?;
+        let verified = self.commit_prepared_submission_inner(validated)?;
         self.submit_verified_update(verified)
     }
 
@@ -4057,6 +4311,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         O: SwarmOptimizer<Model = M> + Clone,
         F: FitnessFunction<Model = M>,
     {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if self.sparse_round.is_some() {
             return Err(RoundError::InvalidWirePayload(
                 "finalize_round is disallowed while a two-phase SharedSeedSparse round is active"
@@ -4161,6 +4418,16 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                         false
                     }
                 };
+                if let Some(cutoff) = self.dp_collection_cutoff {
+                    let now_secs = ts_unix_nanos / 1_000_000_000;
+                    if now_secs < cutoff.deadline_unix_secs {
+                        return Err(RoundError::DpCollectionCutoffNotReached {
+                            clock_epoch_id: cutoff.clock_epoch_id,
+                            now_unix_secs: now_secs,
+                            deadline_unix_secs: cutoff.deadline_unix_secs,
+                        });
+                    }
+                }
                 // C-03: Durably debit `dp/ledger.ndjson` AND advance the in-memory accountant
                 // STRICTLY BEFORE drawing CSPRNG noise, executing `DpFedAvgMechanismV1`, or
                 // invoking fallible optimizer / `FitnessFunction::evaluate` post-processing so a
@@ -4331,6 +4598,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_explicit_tau: None,
             dp_verified_proof,
             dp_pre_debited_domain_auths,
+            dp_authority_bound: false,
             clear_dp_sampled_cohort: certified_dp_active,
             emit_standard_telemetry: true,
             clear_round_admitted: true,
@@ -4370,6 +4638,16 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         on_memory_commit: impl FnOnce(),
         on_post_head_authority_commit: impl FnOnce(&str, &str) -> Result<(), RoundError>,
     ) -> Result<(RoundCommitSummaryV1, String), RoundError> {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound
+            && !plan.dp_authority_bound
+        {
+            return Err(RoundError::DpAuthorityRequired);
+        }
+        let committed_dp_binding_mode = if plan.dp_authority_bound {
+            DpAuthorityBindingModeV1::PrivateAuthorityBound
+        } else {
+            self.dp_authority_binding_mode
+        };
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
 
         // Step 2a: Pre-release DP debit if enabled (permanently recorded once debited).
@@ -4514,6 +4792,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             bucketing: self.bucketing,
             dp_profile: self.dp_accountant.as_ref().map(|acc| *acc.profile()),
             dp_certified_subsampling_q: self.dp_certified_subsampling_q,
+            dp_authority_binding_mode: committed_dp_binding_mode,
             equivocated_peers: public_equivocated_peers,
             committed_unix_nanos: plan.ts_unix_nanos,
         };
@@ -4568,7 +4847,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             let mut attrs = AttrMap::new();
             attrs.insert(
                 "swarmtorch.round_id".to_string(),
-                AttrValue::I64(plan.committed_round as i64),
+                AttrValue::U64(plan.committed_round),
             );
             if certified_dp_release {
                 // Redact realized `admitted_peers` AND `equivocated_peers` counts from external
@@ -4687,6 +4966,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             self.dp_active_sampled_cohort = None;
             self.dp_collection_cutoff = None;
         }
+        self.dp_authority_binding_mode = committed_dp_binding_mode;
         if plan.clear_round_admitted {
             self.admitted.clear();
             self.lora_admitted_digests.clear();
@@ -5006,6 +5286,64 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         self.dp_collection_cutoff
     }
 
+    /// Current certified-DP authority binding mode (`T1-C01`, `Wave 17B-3b`).
+    pub const fn dp_authority_binding_mode(&self) -> DpAuthorityBindingModeV1 {
+        self.dp_authority_binding_mode
+    }
+
+    /// Irreversibly bind this certified-DP coordinator to a private DP authority (`T1-C01`).
+    ///
+    /// Once bound, legacy [`Self::finalize_round`] and standalone sampling methods fail closed
+    /// with [`RoundError::DpAuthorityRequired`], and the binding persists in
+    /// [`CoordinatorResumeStateV2`] across restarts.
+    pub fn bind_certified_dp_authority(&mut self) -> Result<(), RoundError> {
+        if !self.is_certified_dp_active() {
+            return Err(RoundError::Config(
+                RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
+            ));
+        }
+        if self.dp_active_sampled_cohort.is_some()
+            || !self.admitted.is_empty()
+            || !self.lora_admitted_digests.is_empty()
+            || self.sparse_round.is_some()
+        {
+            return Err(RoundError::DpAuthority(
+                "cannot bind certified DP authority while a non-authority round or cohort is active"
+                    .to_string(),
+            ));
+        }
+        self.dp_authority_binding_mode = DpAuthorityBindingModeV1::PrivateAuthorityBound;
+        Ok(())
+    }
+
+    /// Configure certified Discrete-Gaussian `DpFedAvgV1` and immediately bind this lineage to
+    /// private DP authority enforcement (`T1-C01`).
+    pub fn configure_certified_dp_fedavg_bound_to_authority(
+        &mut self,
+        run_dir: &std::path::Path,
+        profile: swarm_torch_core::dp::DpMechanismProfileV1,
+        subsampling_rate_q: f64,
+        trust_policy: &TrustPolicy,
+    ) -> Result<(), RoundError> {
+        if self.dp_active_sampled_cohort.is_some()
+            || !self.admitted.is_empty()
+            || !self.lora_admitted_digests.is_empty()
+            || self.sparse_round.is_some()
+        {
+            return Err(RoundError::DpAuthority(
+                "cannot bind certified DP authority while a non-authority round or cohort is active"
+                    .to_string(),
+            ));
+        }
+        self.configure_certified_dp_fedavg_with_policy(
+            run_dir,
+            profile,
+            subsampling_rate_q,
+            trust_policy,
+        )?;
+        self.bind_certified_dp_authority()
+    }
+
     /// Evaluate whether the persisted public DP collection cutoff has been reached under
     /// `(clock_epoch_id, now_unix_secs)` (`Plan Addendum #2`).
     pub fn dp_collection_deadline_reached(
@@ -5201,6 +5539,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
     pub fn begin_dp_poisson_round_os_rng_v1(
         &mut self,
     ) -> Result<&swarm_torch_core::dp::SampledDpCohortV1, RoundError> {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if !self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -5362,6 +5703,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         self.coordinator_generation = next_generation;
         self.dp_active_sampled_cohort = Some(cohort);
         self.dp_collection_cutoff = Some(cutoff);
+        self.dp_authority_binding_mode = DpAuthorityBindingModeV1::PrivateAuthorityBound;
         Ok(attempt_id)
     }
 
@@ -5466,6 +5808,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         }
         self.dp_active_sampled_cohort = Some(resumed.sampled_cohort.clone());
         self.dp_collection_cutoff = Some(resumed.collection_cutoff);
+        self.dp_authority_binding_mode = DpAuthorityBindingModeV1::PrivateAuthorityBound;
         self.coordinator_generation = next_generation;
         Ok(())
     }
@@ -5513,7 +5856,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             self.prepare_verified_delivery(delivery_bytes, max_delivery_bytes, now_secs)?;
         let ctx = self.expected_round_context();
         let validated = ctx.validate_sync_submission(prepared)?;
-        let verified = self.commit_prepared_submission(validated)?;
+        let verified = self.commit_prepared_submission_inner(validated)?;
         if self.equivocated.contains(&verified.sender) {
             return Err(RoundError::EquivocationRejected {
                 sender: verified.sender,
@@ -5590,6 +5933,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         &mut self,
         controller: &mut DpAttemptControllerV1<A, S>,
         attempt_id: &str,
+        clock: DpCollectionClockReadingV1,
         server_optimizer: Option<&mut O>,
         fitness: Option<&F>,
         session: &mut DataOpsSession,
@@ -5681,6 +6025,26 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             ));
         }
 
+        // Enforce persisted public collection cutoff internally at the effectful boundary (`T1-C02`).
+        let tip_cutoff = tip.collection_cutoff.ok_or_else(|| {
+            RoundError::ResumeStateMismatch(
+                "DP authority AttemptSampled tip missing persisted collection_cutoff".to_string(),
+            )
+        })?;
+        if self.dp_collection_cutoff != Some(tip_cutoff) {
+            return Err(RoundError::ResumeStateMismatch(
+                "coordinator dp_collection_cutoff disagrees with private DP authority tip cutoff"
+                    .to_string(),
+            ));
+        }
+        if !tip_cutoff.is_reached(clock.clock_epoch_id, clock.now_unix_secs)? {
+            return Err(RoundError::DpCollectionCutoffNotReached {
+                clock_epoch_id: clock.clock_epoch_id,
+                now_unix_secs: clock.now_unix_secs,
+                deadline_unix_secs: tip_cutoff.deadline_unix_secs,
+            });
+        }
+
         let mut working_updates = Vec::with_capacity(self.admitted.len());
         let mut admitted_peers = Vec::with_capacity(self.admitted.len());
         let mut frozen_raw_inputs = BTreeMap::new();
@@ -5695,7 +6059,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         // running the mechanism.
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
         let debit_auth =
-            controller.claim_evaluation_debit(attempt_id, Some(&run_dir), ts_unix_nanos)?;
+            controller.claim_evaluation_debit(attempt_id, clock, Some(&run_dir), ts_unix_nanos)?;
 
         // Step 2: Execute exact Discrete-Gaussian `DpFedAvgV1` mechanism.
         let noise_entropy = swarm_torch_core::dp::DpNoiseEntropyV1::generate_os_csprng()
@@ -5929,6 +6293,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_explicit_tau: None,
             dp_verified_proof: None,
             dp_pre_debited_domain_auths: Some(ordered_domain_auths),
+            dp_authority_bound: true,
             clear_dp_sampled_cohort: true,
             emit_standard_telemetry: true,
             clear_round_admitted: true,
@@ -6085,6 +6450,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_explicit_tau: None,
             dp_verified_proof: Some(verified_proof),
             dp_pre_debited_domain_auths: Some(ordered_domain_auths),
+            dp_authority_bound: true,
             clear_dp_sampled_cohort: true,
             emit_standard_telemetry: true,
             clear_round_admitted: true,
@@ -6298,6 +6664,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         ),
         RoundError,
     > {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         let prepared =
             self.prepare_verified_delivery(delivery_bytes, max_delivery_bytes, now_secs)?;
         let ctx = self.expected_round_context();
@@ -6313,6 +6682,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         validated: ValidatedFedAsyncSubmissionV1,
     ) -> Result<VerifiedFedAsyncSubmissionV1, RoundError> {
         self.verify_origin_context(&validated.origin_context)?;
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -6364,6 +6736,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         RoundError,
     > {
         self.verify_origin_context(&verified.origin_context)?;
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -6375,9 +6750,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 got: verified.coordinator_generation,
             });
         }
-        if self.sparse_round.is_some() {
+        if self.sparse_round.is_some()
+            || !self.admitted.is_empty()
+            || !self.lora_admitted_digests.is_empty()
+        {
             return Err(RoundError::InvalidWirePayload(
-                "FedAsync step is disallowed while a two-phase SharedSeedSparse round is active"
+                "FedAsync step is disallowed while dense, LoRA, or SharedSeedSparse round submissions are active"
                     .to_string(),
             ));
         }
@@ -6498,6 +6876,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_explicit_tau: self.fedasync_clip_norm,
             dp_verified_proof: None,
             dp_pre_debited_domain_auths: None,
+            dp_authority_bound: false,
             clear_dp_sampled_cohort: false,
             emit_standard_telemetry: false,
             clear_round_admitted: true,
@@ -6539,6 +6918,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         validated: ValidatedLoraSubmissionV1,
     ) -> Result<VerifiedLoraSubmissionV1, RoundError> {
         self.verify_origin_context(&validated.origin_context)?;
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
@@ -6550,9 +6932,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 got: validated.coordinator_generation,
             });
         }
-        if self.sparse_round.is_some() {
+        if self.sparse_round.is_some()
+            || !self.admitted.is_empty()
+            || self.fedasync_policy.is_some()
+        {
             return Err(RoundError::InvalidWirePayload(
-                "LoRA submission is disallowed while a two-phase SharedSeedSparse round is active"
+                "LoRA submission is disallowed while dense, FedAsync, or SharedSeedSparse mode is active"
                     .to_string(),
             ));
         }
@@ -6586,6 +6971,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             coordinator_generation: validated.coordinator_generation,
             round_id: validated.round_id,
             sender: validated.sender,
+            canonical_payload_digest: validated.canonical_payload_digest,
             pair: validated.pair,
         })
     }
@@ -6604,18 +6990,24 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         session: &mut DataOpsSession,
         ts_unix_nanos: u64,
     ) -> Result<swarm_torch_models::lora::LoraAggregationOutcomeV1, RoundError> {
+        if self.dp_authority_binding_mode == DpAuthorityBindingModeV1::PrivateAuthorityBound {
+            return Err(RoundError::DpAuthorityRequired);
+        }
         if self.is_certified_dp_active() {
             return Err(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
             ));
         }
-        if self.sparse_round.is_some() {
+        if self.sparse_round.is_some()
+            || !self.admitted.is_empty()
+            || self.fedasync_policy.is_some()
+        {
             return Err(RoundError::InvalidWirePayload(
-                "LoRA cohort aggregation is disallowed while a two-phase SharedSeedSparse round is active"
+                "LoRA cohort aggregation is disallowed while dense, FedAsync, or SharedSeedSparse mode is active"
                     .to_string(),
             ));
         }
-        let mut seen_peers = BTreeSet::new();
+        let mut seen_peers: BTreeMap<PeerId, [u8; 32]> = BTreeMap::new();
         let mut pairs: Vec<(PeerId, LoraAdapterPairV1)> = Vec::with_capacity(submissions.len());
         for sub in submissions {
             self.verify_origin_context(&sub.origin_context)?;
@@ -6643,9 +7035,17 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                     round_id: self.current_round,
                 });
             }
-            if !seen_peers.insert(sub.sender) {
-                return Err(RoundError::Aggregation(CoreError::InvalidGradient));
+            if let Some(&prev_digest) = seen_peers.get(&sub.sender) {
+                if prev_digest == sub.canonical_payload_digest {
+                    // Idempotent duplicate resend of the exact same verified LoRA submission (`M-04`).
+                    continue;
+                }
+                return Err(RoundError::EquivocationRejected {
+                    sender: sub.sender,
+                    round_id: self.current_round,
+                });
             }
+            seen_peers.insert(sub.sender, sub.canonical_payload_digest);
             pairs.push((sub.sender, sub.pair.clone()));
         }
         if pairs.len() < self.config.min_quorum {
@@ -6661,8 +7061,16 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
 
         // Prepare & validate the candidate base-weight merge in a staging copy BEFORE attempting
         // transactional commit (DP debit + CAS + `committed_head.json`).
+        // Fail closed if `base_weights_to_merge` does not match `self.model.num_parameters()` so
+        // merged LoRA weights can NEVER be silently dropped from the persisted CAS checkpoint (`H-05`).
         let staged_base_weights = match base_weights_to_merge.as_deref() {
             Some(base_w) => {
+                if base_w.len() != self.model.num_parameters() {
+                    return Err(RoundError::DimensionMismatch {
+                        expected: self.model.num_parameters(),
+                        got: base_w.len(),
+                    });
+                }
                 if base_w.iter().any(|v| v.is_nan()) {
                     return Err(RoundError::Aggregation(CoreError::NanDetected));
                 }
@@ -6706,11 +7114,15 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         )?;
         let mut candidate_model = self.model.clone();
         if let Some(ref staged) = staged_base_weights {
-            if staged.len() == candidate_model.num_parameters() {
-                candidate_model
-                    .load_parameters(staged)
-                    .map_err(RoundError::Aggregation)?;
+            if staged.len() != candidate_model.num_parameters() {
+                return Err(RoundError::DimensionMismatch {
+                    expected: candidate_model.num_parameters(),
+                    got: staged.len(),
+                });
             }
+            candidate_model
+                .load_parameters(staged)
+                .map_err(RoundError::Aggregation)?;
         }
         let next_historical_anchors = self.compute_next_historical_anchors(
             committed_round,
@@ -6749,6 +7161,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             dp_explicit_tau: None,
             dp_verified_proof: None,
             dp_pre_debited_domain_auths: None,
+            dp_authority_bound: false,
             clear_dp_sampled_cohort: false,
             emit_standard_telemetry: false,
             clear_round_admitted: true,
@@ -6910,6 +7323,12 @@ where
         } => {
             let lr_f64 = server_learning_rate as f64;
             let parent_params = model.parameters();
+            if parent_params.len() != aggregated_vec.len() {
+                return Err(RoundError::DimensionMismatch {
+                    expected: parent_params.len(),
+                    got: aggregated_vec.len(),
+                });
+            }
             let mut new_params = Vec::with_capacity(parent_params.len());
             for (&w_parent, &delta) in parent_params.iter().zip(aggregated_vec.iter()) {
                 let updated = (w_parent as f64) + lr_f64 * (delta as f64);
@@ -6977,11 +7396,18 @@ fn decode_prepared_payload_v2(
     inner: &InnerUpdateV2,
     originator: PeerId,
     wire_bytes: usize,
+    max_elements: usize,
 ) -> Result<PreparedPayloadV2, RoundError> {
     let expected_run = RunId::from_bytes(inner.run_id);
     let expected_base = CheckpointContentDigestV1(inner.base_checkpoint_digest);
     match inner.compression_schema_version {
         COMPRESSION_SCHEMA_DENSE_F32_LE_V1 => {
+            if (inner.num_elements as usize) > max_elements {
+                return Err(RoundError::DimensionMismatch {
+                    expected: max_elements,
+                    got: inner.num_elements as usize,
+                });
+            }
             let expected_bytes = (inner.num_elements as usize)
                 .checked_mul(4)
                 .ok_or_else(|| {
@@ -7022,12 +7448,20 @@ fn decode_prepared_payload_v2(
             })
         }
         COMPRESSION_SCHEMA_COMPRESSED_GRADIENT_V1 => {
+            // Stage-A OOM defense (`C-01`): enforce coordinator-owned `max_elements` strictly
+            // BEFORE deserializing or decompressing untrusted `inner.encoded_payload`!
+            if (inner.num_elements as usize) > max_elements {
+                return Err(RoundError::DimensionMismatch {
+                    expected: max_elements,
+                    got: inner.num_elements as usize,
+                });
+            }
             let compressed: CompressedGradient = serde_json::from_slice(&inner.encoded_payload)
                 .map_err(|e| {
                     RoundError::InvalidWirePayload(format!("invalid compressed gradient JSON: {e}"))
                 })?;
             compressed
-                .validate_shape_and_bounds(inner.num_elements as usize)
+                .validate_shape_and_bounds(max_elements)
                 .map_err(|e| {
                     RoundError::InvalidWirePayload(format!(
                         "compressed gradient bounds check failed: {e:?}"
@@ -7040,7 +7474,7 @@ fn decode_prepared_payload_v2(
                 });
             }
             let values = compressed
-                .decompress_with_limit(inner.num_elements as usize)
+                .decompress_with_limit(max_elements)
                 .map_err(|e| {
                     RoundError::InvalidWirePayload(format!(
                         "compressed gradient decompression failed: {e:?}"
@@ -7076,6 +7510,14 @@ fn decode_prepared_payload_v2(
             })
         }
         COMPRESSION_SCHEMA_LORA_PAIR_V1 => {
+            if (inner.num_elements as usize)
+                > swarm_torch_core::compression::DEFAULT_MAX_COMPRESSION_ELEMENTS
+            {
+                return Err(RoundError::DimensionMismatch {
+                    expected: swarm_torch_core::compression::DEFAULT_MAX_COMPRESSION_ELEMENTS,
+                    got: inner.num_elements as usize,
+                });
+            }
             let decoded: LoraAdapterPairV1 = serde_json::from_slice(&inner.encoded_payload)
                 .map_err(|e| {
                     RoundError::InvalidWirePayload(format!("invalid LoRA adapter JSON: {e}"))
@@ -7112,6 +7554,12 @@ fn decode_prepared_payload_v2(
             })
         }
         COMPRESSION_SCHEMA_SHARED_SEED_COMMITMENT_V1 => {
+            if (inner.num_elements as usize) > max_elements {
+                return Err(RoundError::DimensionMismatch {
+                    expected: max_elements,
+                    got: inner.num_elements as usize,
+                });
+            }
             if inner.payload_kind != PayloadKindV1::SharedSeedCommitmentV1 {
                 return Err(RoundError::InvalidWirePayload(
                     "compression_schema_version=3 requires PayloadKindV1::SharedSeedCommitmentV1"
@@ -7147,6 +7595,12 @@ fn decode_prepared_payload_v2(
             })
         }
         COMPRESSION_SCHEMA_SHARED_SEED_OPENING_V1 => {
+            if (inner.num_elements as usize) > max_elements {
+                return Err(RoundError::DimensionMismatch {
+                    expected: max_elements,
+                    got: inner.num_elements as usize,
+                });
+            }
             if inner.payload_kind != PayloadKindV1::SharedSeedOpeningV1 {
                 return Err(RoundError::InvalidWirePayload(
                     "compression_schema_version=4 requires PayloadKindV1::SharedSeedOpeningV1"
@@ -7276,6 +7730,12 @@ mod tests {
 
     fn linear_model_2_1(params: &[f32]) -> LinearModel {
         let mut m = LinearModel::new(2, 1).unwrap();
+        m.load_parameters(params).unwrap();
+        m
+    }
+
+    fn linear_model_3_1(params: &[f32]) -> LinearModel {
+        let mut m = LinearModel::new(3, 1).unwrap();
         m.load_parameters(params).unwrap();
         m
     }
@@ -8405,7 +8865,7 @@ mod tests {
         let mut coord = SwarmRoundCoordinator::initialize(
             run_id,
             config,
-            linear_model_2_1(&[0.0, 1.0, 1.0]),
+            linear_model_3_1(&[0.0, 1.0, 1.0, 0.0]),
             &mut session,
             1_000,
         )
@@ -8469,7 +8929,7 @@ mod tests {
         ));
         assert_eq!(coord.dp_accountant().unwrap().committed_rounds(), 0);
 
-        // Authorized heterogeneous-rank FLoRA aggregation merges exact base weight and debits DP ledger
+        // Authorized heterogeneous-rank FLoRA aggregation merges exact base weight into RAM & CAS!
         let v1 = verify_lora_delivery(&mut coord, &p1, s1, 1, 1, 100, &pair1).unwrap();
         let v2 = verify_lora_delivery(&mut coord, &p2, s2, 1, 1, 100, &pair2).unwrap();
         let mut base_w = vec![0.0f32; 4];
@@ -8492,6 +8952,11 @@ mod tests {
         ));
         assert_eq!(coord.dp_accountant().unwrap().committed_rounds(), 1);
         assert!(base_w.iter().any(|&v| v != 0.0));
+        assert_eq!(
+            coord.model().parameters(),
+            base_w.as_slice(),
+            "H-05: merged LoRA weights must persist into coordinator model & CAS bit-for-bit"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -8534,7 +8999,7 @@ mod tests {
         let mut coord = SwarmRoundCoordinator::initialize(
             run_id,
             config,
-            linear_model_2_1(&[0.0, 1.0, 1.0]),
+            linear_model_3_1(&[0.0, 1.0, 1.0, 0.5]),
             &mut session,
             1_000,
         )
@@ -10552,24 +11017,23 @@ mod tests {
             1,
             "Decision A9: equivocated_peers must persist across round commit and restart"
         );
-        // After restart on the same run_id, the Round-1 equivocator (p3) remains barred in Round 2.
+        // After restart on the same run_id, the Round-1 equivocator (p3) remains barred immediately
+        // at session handshake registration in Round 2 (17B-3b hardened handshake gate).
         let mut restored = restored;
-        let s3_r2 = p3.establish_session(&mut restored, 2, 0x99, 120);
-        let r2_from_p3 = p3.build_dense_delivery(
-            &restored,
-            s3_r2,
-            2,
-            1,
-            120,
-            2,
-            restored.parent_digest(),
-            swarm_torch_net::gossip::PayloadKindV1::ModelDeltaV1,
-            &[0.1, 0.1, 0.1],
-            0,
-        );
+        let p3_challenge = SessionHandshakeChallengeV2 {
+            swarm_instance_id: restored.swarm_instance_id(),
+            run_id: *restored.run_id().as_bytes(),
+            policy_digest: restored.context_policy_digest(),
+            receiver_peer: restored.coordinator_peer_id(),
+            sender_peer: p3.peer_id,
+            requested_epoch: 2,
+            initial_sequence: 0,
+            receiver_nonce: [0x99; 32],
+            issued_at_secs: 120,
+        };
         assert!(matches!(
             restored
-                .submit_verified_delivery(&r2_from_p3, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 120)
+                .register_session_challenge_v2(p3_challenge)
                 .unwrap_err(),
             RoundError::EquivocationRejected { sender, round_id: 2 } if sender == p3.peer_id
         ));
@@ -10913,7 +11377,7 @@ mod tests {
         let mut lora_coord = SwarmRoundCoordinator::initialize(
             lora_run_id,
             lora_cfg.clone(),
-            linear_model_2_1(&[1.0, 2.0, 0.5]),
+            linear_model_3_1(&[1.0, 2.0, 0.5, 0.25]),
             &mut lora_sess,
             1_000,
         )
@@ -10985,27 +11449,56 @@ mod tests {
             LockAcquisitionPolicy::FailFast,
         )
         .unwrap();
-        let mut resumed_lora =
-            SwarmRoundCoordinator::resume_exact_training_state::<SgdOptimizer<LinearModel, 16>>(
-                lora_cfg,
-                LinearModel::new(2, 1).unwrap(),
-                None,
-                &lora_sess2,
-                &strict_policy,
-            )
-            .unwrap();
+        let mut resumed_lora = SwarmRoundCoordinator::resume_exact_training_state_with_signer::<
+            SgdOptimizer<LinearModel, 16>,
+        >(
+            lora_cfg,
+            LinearModel::new(3, 1).unwrap(),
+            None,
+            &lora_sess2,
+            &strict_policy,
+            Some(signer.clone()),
+        )
+        .unwrap();
         assert_eq!(resumed_lora.current_round(), 2);
         assert_eq!(resumed_lora.equivocated_count(), 1);
+        assert_eq!(
+            resumed_lora.model().parameters(),
+            base_w.as_slice(),
+            "H-05: resumed CAS checkpoint must contain exact merged LoRA weights"
+        );
 
-        // Resumed coordinator blocks `p_bad` in BOTH LoRA Stage B and FedAsync!
-        let s_bad_r2 = p_bad.establish_session(&mut resumed_lora, 2, 0xB4, 120);
+        // Resumed coordinator blocks already-equivocated `p_bad` immediately at `register_session_challenge_v2` (`M-04`)!
+        let bad_challenge = SessionHandshakeChallengeV2 {
+            swarm_instance_id: resumed_lora.swarm_instance_id(),
+            run_id: *resumed_lora.run_id().as_bytes(),
+            policy_digest: resumed_lora.context_policy_digest(),
+            receiver_peer: resumed_lora.coordinator_peer_id(),
+            sender_peer: p_bad.peer_id,
+            requested_epoch: 2,
+            initial_sequence: 0,
+            receiver_nonce: [0xB4; 32],
+            issued_at_secs: 120,
+        };
+        assert!(matches!(
+            resumed_lora.register_session_challenge_v2(bad_challenge),
+            Err(RoundError::EquivocationRejected { sender, round_id: 2 }) if sender == p_bad.peer_id
+        ));
+
+        // Verify a pre-onboarded peer that equivocates in Round 2 is ALSO blocked in BOTH LoRA Stage B and FedAsync:
+        let s1_r2 = p1.establish_session(&mut resumed_lora, 2, 0xB5, 120);
+        verify_lora_delivery(&mut resumed_lora, &p1, s1_r2, 2, 1, 120, &pair1).unwrap();
+        assert!(matches!(
+            verify_lora_delivery(&mut resumed_lora, &p1, s1_r2, 2, 2, 120, &pair2).unwrap_err(),
+            RoundError::EquivocationRejected { sender, round_id: 2 } if sender == p1.peer_id
+        ));
         let prepared_bad_lora = resumed_lora
             .prepare_verified_delivery(
-                &p_bad.build_lora_delivery(
+                &p1.build_lora_delivery(
                     &resumed_lora,
-                    s_bad_r2,
+                    s1_r2,
                     2,
-                    1,
+                    3,
                     120,
                     2,
                     resumed_lora.parent_digest(),
@@ -11020,7 +11513,7 @@ mod tests {
                 .expected_round_context()
                 .validate_lora_submission(prepared_bad_lora)
                 .unwrap_err(),
-            RoundError::EquivocationRejected { sender, round_id: 2 } if sender == p_bad.peer_id
+            RoundError::EquivocationRejected { sender, round_id: 2 } if sender == p1.peer_id
         ));
 
         resumed_lora
@@ -11035,16 +11528,16 @@ mod tests {
             )
             .unwrap();
         let stale_anchor = *resumed_lora.historical_digests.get(&1).unwrap();
-        let bad_fedasync = p_bad.build_dense_delivery(
+        let bad_fedasync = p1.build_dense_delivery(
             &resumed_lora,
-            s_bad_r2,
+            s1_r2,
             2,
-            2,
+            4,
             120,
             1,
             stale_anchor,
             PayloadKindV1::ModelDeltaV1,
-            &[0.1, 0.1, 0.1],
+            &[0.1, 0.1, 0.1, 0.1],
             0,
         );
         assert!(matches!(
@@ -11058,7 +11551,7 @@ mod tests {
                     3_000,
                 )
                 .unwrap_err(),
-            RoundError::EquivocationRejected { sender, .. } if sender == p_bad.peer_id
+            RoundError::EquivocationRejected { sender, .. } if sender == p1.peer_id
         ));
 
         let _ = fs::remove_dir_all(&base);
@@ -11317,7 +11810,7 @@ mod tests {
         let mut coord = SwarmRoundCoordinator::initialize(
             run_id,
             cfg.clone(),
-            linear_model_2_1(&[1.0, 2.0, 0.5]),
+            linear_model_3_1(&[1.0, 2.0, 0.5, 0.25]),
             &mut session,
             1_000,
         )
@@ -11658,14 +12151,51 @@ mod tests {
             Err(RoundError::EquivocationRejected { sender, round_id: 1 }) if sender == p2.peer_id
         ));
 
-        // 3. Execute FedAsync step on anchor round 0 from honest p1 -> advances to Round 2,
-        //    reports p2 in `summary.equivocated_peers`, AND clears `admitted` so p1 can submit cleanly in Round 2!
+        // 3. While dense round-1 submission from p1 is still uncommitted in `admitted`, FedAsync
+        //    step MUST fail closed (`17B-3b` dense/LoRA/Sparse vs FedAsync mutual exclusion).
         let r0_anchor = *coord.historical_digests.get(&0).unwrap();
-        let fa_bytes = p1.build_dense_delivery(
+        let fa_blocked = p1.build_dense_delivery(
             &coord,
             s1,
             1,
             3,
+            100,
+            0,
+            r0_anchor,
+            PayloadKindV1::ModelDeltaV1,
+            &[0.2, 0.2, 0.2],
+            0,
+        );
+        assert!(matches!(
+            coord.step_fedasync_verified_delivery(
+                &fa_blocked,
+                DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+                100,
+                1.0,
+                &mut sess,
+                1_900,
+            ),
+            Err(RoundError::InvalidWirePayload(_))
+        ));
+
+        // Finalize Round 1 cleanly so `admitted` is drained, then execute FedAsync step on anchor
+        // round 0 from honest p1 -> advances to Round 3 and preserves p2 in `equivocated_peers`!
+        coord
+            .finalize_round::<SgdOptimizer<LinearModel, 16>, DummyEvaluator>(
+                &[],
+                None,
+                None,
+                &mut sess,
+                1_950,
+            )
+            .unwrap();
+        assert_eq!(coord.current_round(), 2);
+
+        let fa_bytes = p1.build_dense_delivery(
+            &coord,
+            s1,
+            1,
+            4,
             100,
             0,
             r0_anchor,
@@ -11684,22 +12214,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fa_summary.equivocated_peers, vec![p2.peer_id]);
-        assert_eq!(coord.current_round(), 2);
+        assert_eq!(coord.current_round(), 3);
 
-        let p1_r2 = p1.build_dense_delivery(
+        let p1_r3 = p1.build_dense_delivery(
             &coord,
             s1,
             1,
-            4,
+            5,
             101,
-            2,
+            3,
             coord.parent_digest(),
             PayloadKindV1::ModelDeltaV1,
             &[-0.1, 0.3, 0.2],
             0,
         );
         coord
-            .submit_verified_delivery(&p1_r2, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 101)
+            .submit_verified_delivery(&p1_r3, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 101)
             .unwrap();
         coord
             .finalize_round::<SgdOptimizer<LinearModel, 16>, DummyEvaluator>(
@@ -13211,6 +13741,494 @@ mod tests {
             test_tampered_resume(m5);
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `[C-01]` Adversarial Regression: A `<200`-byte signed `TopK` compressed delivery claiming
+    /// `inner.num_elements = u32::MAX` (16 GiB OOM bomb) or `expected_param_count + 1` MUST be
+    /// rejected immediately in Stage A (`RoundError::DimensionMismatch`) BEFORE allocation or
+    /// decompression AND with `replay_guard` completely unmutated!
+    #[test]
+    fn t_stage_a_compressed_gradient_u32_max_oom_rejected() {
+        let base = temp_dir("c01_stage_a_oom");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let run_id = RunId::from_bytes([0xC1; 16]);
+        let mut session = DataOpsSession::create(
+            &base,
+            run_id,
+            ArtifactWriteProfile::default(),
+            LockAcquisitionPolicy::FailFast,
+        )
+        .unwrap();
+        let p1 = TestPeer::new(1);
+        let cfg = RoundCoordinatorConfig {
+            update_kind: UpdateKindV1::default(),
+            aggregation: RobustAggregation::FedAvg,
+            weighting_policy: WeightingPolicyV1::EqualPeerVote,
+            authorized_cohort: [p1.peer_id].into_iter().collect(),
+            min_quorum: 1,
+            max_staleness: 0,
+            max_clock_skew_secs: 60,
+        };
+        let mut coord = SwarmRoundCoordinator::initialize(
+            run_id,
+            cfg,
+            linear_model_2_1(&[1.0, 2.0, 0.5]),
+            &mut session,
+            1_000,
+        )
+        .unwrap();
+        let sid = p1.establish_session(&mut coord, 1, 0xC1, 100);
+
+        for claimed_elems in [u32::MAX, 4u32] {
+            let bomb_json = format!(
+                r#"{{"method":{{"TopK":{{"k_ratio":0.1}}}},"shape":[{claimed_elems}],"num_elements":{claimed_elems},"data":[]}}"#
+            );
+            assert!(bomb_json.len() < 200);
+            let inner = InnerUpdateV2 {
+                originator_public_key: *p1.auth.key_pair().public_key(),
+                swarm_instance_id: coord.swarm_instance_id(),
+                run_id: *coord.run_id().as_bytes(),
+                round_id: 1,
+                contribution_id: 1,
+                base_checkpoint_digest: *coord.parent_digest().as_bytes(),
+                context_policy_digest: coord.context_policy_digest(),
+                payload_kind: PayloadKindV1::ModelDeltaV1,
+                compression_schema_version: COMPRESSION_SCHEMA_COMPRESSED_GRADIENT_V1,
+                num_elements: claimed_elems,
+                reported_examples: 0,
+                encoded_payload: bomb_json.into_bytes(),
+                originator_signature: Vec::new(),
+            };
+            let wire = BundledGossipDeliveryV2::new_signed(
+                &p1.auth,
+                inner,
+                coord.coordinator_peer_id(),
+                sid,
+                1,
+                1,
+                100,
+            )
+            .to_bytes()
+            .unwrap();
+            let err = coord
+                .prepare_verified_delivery(&wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                RoundError::DimensionMismatch {
+                    expected: 3,
+                    got
+                } if got == claimed_elems as usize
+            ));
+        }
+
+        // Replay sequence `1` MUST remain unconsumed after Stage-A rejection so an honest frame passes!
+        let honest = p1.build_dense_delivery(
+            &coord,
+            sid,
+            1,
+            1,
+            100,
+            1,
+            coord.parent_digest(),
+            PayloadKindV1::ModelDeltaV1,
+            &[0.1, 0.2, 0.3],
+            0,
+        );
+        assert!(matches!(
+            coord
+                .submit_verified_delivery(&honest, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100)
+                .unwrap(),
+            SubmissionDecision::Admitted {
+                admitted_count: 1,
+                min_quorum: 1
+            }
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `[H-04]` Adversarial Regression: With `max_staleness >= active_round_id`, a delivery signed
+    /// over `round_id = 0` and genesis digest MUST fail closed with `StaleRoundRejected`!
+    #[test]
+    fn t_sync_submission_round_zero_rejected_when_staleness_ge_active() {
+        let base = temp_dir("h04_round_zero");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let run_id = RunId::from_bytes([0xC2; 16]);
+        let mut session = DataOpsSession::create(
+            &base,
+            run_id,
+            ArtifactWriteProfile::default(),
+            LockAcquisitionPolicy::FailFast,
+        )
+        .unwrap();
+        let p1 = TestPeer::new(1);
+        let cfg = RoundCoordinatorConfig {
+            update_kind: UpdateKindV1::default(),
+            aggregation: RobustAggregation::FedAvg,
+            weighting_policy: WeightingPolicyV1::EqualPeerVote,
+            authorized_cohort: [p1.peer_id].into_iter().collect(),
+            min_quorum: 1,
+            max_staleness: 2,
+            max_clock_skew_secs: 60,
+        };
+        let mut coord = SwarmRoundCoordinator::initialize(
+            run_id,
+            cfg,
+            linear_model_2_1(&[1.0, 2.0, 0.5]),
+            &mut session,
+            1_000,
+        )
+        .unwrap();
+        let sid = p1.establish_session(&mut coord, 1, 0xC2, 100);
+        let wire = p1.build_dense_delivery(
+            &coord,
+            sid,
+            1,
+            1,
+            100,
+            0, // bogus round_id = 0 genesis alias!
+            coord.parent_digest(),
+            PayloadKindV1::ModelDeltaV1,
+            &[0.1, 0.2, 0.3],
+            0,
+        );
+        let err = coord
+            .submit_verified_delivery(&wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RoundError::StaleRoundRejected {
+                submission_round: 0,
+                current_round: 1,
+                max_staleness: 2,
+            }
+        ));
+        assert_eq!(coord.admitted_count(), 0);
+
+        // `[L-2]` LoRA and Sparse `round_id == 0` siblings report `max_staleness: 0` consistently
+        // (matching their exact-round `prepared.round_id < self.active_round_id` branches).
+        let lora_pair = swarm_torch_models::lora::LoraAdapterPairV1::try_new(
+            swarm_torch_models::safetensors_v1::LoRaAdapterDescriptorV1 {
+                target_module: "fc1".to_string(),
+                rank: 1,
+                alpha: 1.0,
+                tensor_a_name: "fc1.lora_A".to_string(),
+                tensor_b_name: "fc1.lora_B".to_string(),
+            },
+            2,
+            1,
+            vec![0.1, 0.2],
+            vec![0.3],
+        )
+        .unwrap();
+        let lora_wire =
+            p1.build_lora_delivery(&coord, sid, 1, 2, 100, 0, coord.parent_digest(), &lora_pair);
+        let prepared_lora = coord
+            .prepare_verified_delivery(&lora_wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100)
+            .unwrap();
+        let lora_err = coord
+            .expected_round_context()
+            .validate_lora_submission(prepared_lora)
+            .unwrap_err();
+        assert!(matches!(
+            lora_err,
+            RoundError::StaleRoundRejected {
+                submission_round: 0,
+                current_round: 1,
+                max_staleness: 0,
+            }
+        ));
+
+        let beacon_digest = SparseBeaconPolicyV1::precommit_digest(
+            &coord.swarm_instance_id(),
+            run_id,
+            1,
+            &[0xAAu8; 32],
+        );
+        let sparse_ctx = coord
+            .begin_sparse_round_v1(
+                2,
+                SharedSeedScalingProfile::UnscaledProjectionV1,
+                SparseBeaconPolicyV1::PrecommittedHashLock {
+                    commitment_digest: beacon_digest,
+                },
+            )
+            .unwrap();
+        let comp = swarm_torch_core::compression::SharedSeedResidualCompressor::new(3, 2).unwrap();
+        let (_u, commitment) = comp.prepare_pre_seed_vector(&[0.1, 0.2, 0.3]).unwrap();
+        let sparse_msg = SharedSeedCommitmentMessageV1 {
+            context_digest: sparse_ctx.context_digest().unwrap(),
+            commitment,
+        };
+        let sparse_encoded = encode_shared_seed_commitment_payload_v2(&sparse_msg).unwrap();
+        let sparse_wire = BundledGossipDeliveryV2::new_signed(
+            &p1.auth,
+            InnerUpdateV2 {
+                originator_public_key: *p1.auth.key_pair().public_key(),
+                swarm_instance_id: coord.swarm_instance_id(),
+                run_id: *coord.run_id().as_bytes(),
+                round_id: 0, // bogus round_id = 0 genesis alias!
+                contribution_id: 3,
+                base_checkpoint_digest: *coord.parent_digest().as_bytes(),
+                context_policy_digest: coord.context_policy_digest(),
+                payload_kind: PayloadKindV1::SharedSeedCommitmentV1,
+                compression_schema_version: COMPRESSION_SCHEMA_SHARED_SEED_COMMITMENT_V1,
+                num_elements: sparse_msg.commitment.original_len,
+                reported_examples: 0,
+                encoded_payload: sparse_encoded,
+                originator_signature: Vec::new(),
+            },
+            coord.coordinator_peer_id(),
+            sid,
+            1,
+            3,
+            100,
+        )
+        .to_bytes()
+        .unwrap();
+        let sparse_err = coord
+            .submit_sparse_commitment_delivery(&sparse_wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100)
+            .unwrap_err();
+        assert!(matches!(
+            sparse_err,
+            RoundError::StaleRoundRejected {
+                submission_round: 0,
+                current_round: 1,
+                max_staleness: 0,
+            }
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `[H-05]` + `[M-04]` + `[F2-A]` Adversarial Regression:
+    /// - `RoundCoordinatorConfig::validate` enforces `MAX_COHORT_SIZE`, aggregation hyperparameters,
+    ///   and `max_clock_skew_secs >= 1`.
+    /// - `aggregate_lora_cohort_verified_round` fails closed with `DimensionMismatch` when
+    ///   `base_weights_to_merge.len() != model.num_parameters()`, deduplicates idempotent LoRA
+    ///   resends cleanly, and rejects mixing dense/LoRA in the same round.
+    /// - `stage_model_and_fitness_step` rejects length mismatch instead of truncating via `.zip()`.
+    /// - `commit_round_plan_v1` emits `AttrValue::U64` for `swarmtorch.round_id`.
+    #[test]
+    fn t_17b3b_config_validation_lora_dimension_idempotency_and_mode_mutex() {
+        use swarm_torch_core::aggregation::{FedAvg, MAX_COHORT_SIZE};
+        use swarm_torch_models::lora::{LoraAdapterPairV1, LoraAggregationModeV1};
+        use swarm_torch_models::safetensors_v1::LoRaAdapterDescriptorV1;
+
+        let p1 = TestPeer::new(1);
+        let p2 = TestPeer::new(2);
+
+        // 1. Config validation checks (`M-04`, `F2-A`)
+        let mut oversized_cohort = BTreeSet::new();
+        for i in 0..=(MAX_COHORT_SIZE as u32) {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&i.to_le_bytes());
+            b[31] = 1;
+            oversized_cohort.insert(PeerId::new(b));
+        }
+        let oversized_cfg = RoundCoordinatorConfig {
+            update_kind: UpdateKindV1::default(),
+            aggregation: RobustAggregation::FedAvg,
+            weighting_policy: WeightingPolicyV1::EqualPeerVote,
+            authorized_cohort: oversized_cohort,
+            min_quorum: 1,
+            max_staleness: 0,
+            max_clock_skew_secs: 60,
+        };
+        assert!(matches!(
+            oversized_cfg.validate(),
+            Err(RoundConfigError::CohortTooLarge { .. })
+        ));
+
+        for bad_agg in [
+            RobustAggregation::TrimmedMean {
+                trim_ratio: f32::NAN,
+            },
+            RobustAggregation::TrimmedMean { trim_ratio: 0.5 },
+            RobustAggregation::CenteredClipping {
+                tau: -1.0,
+                max_iterations: 2,
+            },
+            RobustAggregation::CenteredClipping {
+                tau: 1.0,
+                max_iterations: 0,
+            },
+        ] {
+            let bad_cfg = RoundCoordinatorConfig {
+                update_kind: UpdateKindV1::default(),
+                aggregation: bad_agg,
+                weighting_policy: WeightingPolicyV1::EqualPeerVote,
+                authorized_cohort: [p1.peer_id].into_iter().collect(),
+                min_quorum: 1,
+                max_staleness: 0,
+                max_clock_skew_secs: 60,
+            };
+            assert!(matches!(
+                bad_cfg.validate(),
+                Err(RoundConfigError::InvalidAggregation(_))
+            ));
+        }
+
+        let zero_skew_cfg = RoundCoordinatorConfig {
+            update_kind: UpdateKindV1::default(),
+            aggregation: RobustAggregation::FedAvg,
+            weighting_policy: WeightingPolicyV1::EqualPeerVote,
+            authorized_cohort: [p1.peer_id].into_iter().collect(),
+            min_quorum: 1,
+            max_staleness: 0,
+            max_clock_skew_secs: 0,
+        };
+        assert_eq!(
+            zero_skew_cfg.validate(),
+            Err(RoundConfigError::InvalidClockSkew(0))
+        );
+
+        // 2. stage_model_and_fitness_step length mismatch fails closed (`M-04`)
+        let model_3 = linear_model_2_1(&[1.0, 2.0, 0.5]);
+        assert!(matches!(
+            stage_model_and_fitness_step::<
+                LinearModel,
+                SgdOptimizer<LinearModel, 16>,
+                DummyEvaluator,
+            >(
+                &model_3,
+                UpdateKindV1::ModelDeltaV1 {
+                    server_learning_rate: 1.0
+                },
+                &[0.1, 0.2],
+                None,
+                None,
+            ),
+            Err(RoundError::DimensionMismatch {
+                expected: 3,
+                got: 2
+            })
+        ));
+
+        // 3. LoRA sub-matrix dimension fail-closed (`H-05`), idempotent resend dedup, & mode mutex (`M-04`)
+        let base = temp_dir("17b3b_lora_mutex");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let run_id = RunId::from_bytes([0xC3; 16]);
+        let mut sess = DataOpsSession::create(
+            &base,
+            run_id,
+            ArtifactWriteProfile::default(),
+            LockAcquisitionPolicy::FailFast,
+        )
+        .unwrap();
+        let cfg = RoundCoordinatorConfig {
+            update_kind: UpdateKindV1::default(),
+            aggregation: RobustAggregation::FedAvg,
+            weighting_policy: WeightingPolicyV1::EqualPeerVote,
+            authorized_cohort: [p1.peer_id, p2.peer_id].into_iter().collect(),
+            min_quorum: 2,
+            max_staleness: 0,
+            max_clock_skew_secs: 60,
+        };
+        let mut coord = SwarmRoundCoordinator::initialize(
+            run_id,
+            cfg,
+            linear_model_3_1(&[1.0, 2.0, 0.5, 0.25]),
+            &mut sess,
+            1_000,
+        )
+        .unwrap();
+        let s1 = p1.establish_session(&mut coord, 1, 0xC3, 100);
+        let s2 = p2.establish_session(&mut coord, 1, 0xC4, 100);
+        let pair1 = LoraAdapterPairV1::try_new(
+            LoRaAdapterDescriptorV1 {
+                target_module: "q_proj".to_string(),
+                tensor_a_name: "q_proj.lora_A".to_string(),
+                tensor_b_name: "q_proj.lora_B".to_string(),
+                rank: 1,
+                alpha: 1.0,
+            },
+            2,
+            2,
+            vec![1.0, 0.0],
+            vec![2.0, 0.0],
+        )
+        .unwrap();
+        let pair2 = LoraAdapterPairV1::try_new(
+            LoRaAdapterDescriptorV1 {
+                target_module: "q_proj".to_string(),
+                tensor_a_name: "q_proj.lora_A".to_string(),
+                tensor_b_name: "q_proj.lora_B".to_string(),
+                rank: 1,
+                alpha: 1.0,
+            },
+            2,
+            2,
+            vec![0.0, 1.0],
+            vec![0.0, 2.0],
+        )
+        .unwrap();
+        let v1 = verify_lora_delivery(&mut coord, &p1, s1, 1, 1, 100, &pair1).unwrap();
+        let v1_dup = verify_lora_delivery(&mut coord, &p1, s1, 1, 2, 100, &pair1).unwrap();
+        let v2 = verify_lora_delivery(&mut coord, &p2, s2, 1, 1, 100, &pair2).unwrap();
+
+        // Mixing dense submission while LoRA submissions are active MUST fail closed!
+        let dense_wire = p1.build_dense_delivery(
+            &coord,
+            s1,
+            1,
+            3,
+            100,
+            1,
+            coord.parent_digest(),
+            PayloadKindV1::ModelDeltaV1,
+            &[0.1, 0.1, 0.1, 0.1],
+            0,
+        );
+        assert!(matches!(
+            coord.submit_verified_delivery(&dense_wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100),
+            Err(RoundError::InvalidWirePayload(_))
+        ));
+
+        // Mismatched `base_weights_to_merge` length (2 != 4) MUST fail closed with DimensionMismatch!
+        let mut wrong_base = vec![0.0f32; 2];
+        assert!(matches!(
+            coord.aggregate_lora_cohort_verified_round(
+                &[v1, v1_dup, v2],
+                LoraAggregationModeV1::FloraStackingV1 {
+                    max_stacked_rank: 8
+                },
+                &FedAvg,
+                Some(&mut wrong_base),
+                1.0,
+                &mut sess,
+                2_000,
+            ),
+            Err(RoundError::DimensionMismatch {
+                expected: 4,
+                got: 2
+            })
+        ));
+        assert_eq!(coord.current_round(), 1);
+
+        // Idempotent duplicate LoRA token `v1_dup` deduplicates cleanly on exact 4-param merge!
+        let v1_b = verify_lora_delivery(&mut coord, &p1, s1, 1, 4, 100, &pair1).unwrap();
+        let v1_b_dup = verify_lora_delivery(&mut coord, &p1, s1, 1, 5, 100, &pair1).unwrap();
+        let v2_b = verify_lora_delivery(&mut coord, &p2, s2, 1, 2, 100, &pair2).unwrap();
+        let mut base_w = vec![1.0f32; 4];
+        let _ = coord
+            .aggregate_lora_cohort_verified_round(
+                &[v1_b, v1_b_dup, v2_b],
+                LoraAggregationModeV1::FloraStackingV1 {
+                    max_stacked_rank: 8,
+                },
+                &FedAvg,
+                Some(&mut base_w),
+                1.0,
+                &mut sess,
+                2_100,
+            )
+            .unwrap();
+        assert_eq!(coord.current_round(), 2);
+        assert_eq!(coord.model().parameters(), base_w.as_slice());
         let _ = fs::remove_dir_all(&base);
     }
 }

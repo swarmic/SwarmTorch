@@ -274,11 +274,99 @@ pub fn node_id_from_key(node_key: &str) -> NodeId {
     NodeId::from_bytes(bytes)
 }
 
+/// Maximum allowed nesting depth for recursive [`CanonValue`] arrays and objects (`M-05`).
+pub const MAX_CANON_VALUE_DEPTH: usize = 32;
+
+fn validate_canon_value(v: &CanonValue, depth: usize) -> Result<(), NodeValidationError> {
+    if depth > MAX_CANON_VALUE_DEPTH {
+        return Err(NodeValidationError::ParamNestingTooDeep {
+            max: MAX_CANON_VALUE_DEPTH,
+        });
+    }
+    match v {
+        CanonValue::Null | CanonValue::Bool(_) | CanonValue::I64(_) | CanonValue::U64(_) => Ok(()),
+        CanonValue::F64(f) => {
+            if !f.is_finite() {
+                return Err(NodeValidationError::NonFiniteParamValue);
+            }
+            Ok(())
+        }
+        CanonValue::Str(_) => Ok(()),
+        CanonValue::Array(items) => {
+            for item in items {
+                validate_canon_value(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        CanonValue::Object(map) => {
+            for val in map.values() {
+                validate_canon_value(val, depth + 1)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Canonicalize a [`CanonValue`] recursively for stable JSON/postcard roundtrip hashing (`M-05`):
+/// - Rejects nesting depth `> MAX_CANON_VALUE_DEPTH` and non-finite `F64` (`NaN`/`Inf`).
+/// - Canonicalizes `-0.0` to `+0.0`.
+/// - Normalizes `U64(u)` with `u <= i64::MAX as u64` to `I64(u as i64)` so untagged JSON
+///   deserialization yields identical enum variants and identical `node_def_hash_v1`/`op_hash_v0`.
+fn canonicalize_canon_value(v: &CanonValue, depth: usize) -> Result<CanonValue, postcard::Error> {
+    if depth > MAX_CANON_VALUE_DEPTH {
+        return Err(postcard::Error::SerdeSerCustom);
+    }
+    match v {
+        CanonValue::Null => Ok(CanonValue::Null),
+        CanonValue::Bool(b) => Ok(CanonValue::Bool(*b)),
+        CanonValue::I64(i) => Ok(CanonValue::I64(*i)),
+        CanonValue::U64(u) => {
+            if *u <= i64::MAX as u64 {
+                Ok(CanonValue::I64(*u as i64))
+            } else {
+                Ok(CanonValue::U64(*u))
+            }
+        }
+        CanonValue::F64(f) => {
+            if !f.is_finite() {
+                return Err(postcard::Error::SerdeSerCustom);
+            }
+            Ok(CanonValue::F64(if *f == 0.0 { 0.0 } else { *f }))
+        }
+        CanonValue::Str(s) => Ok(CanonValue::Str(s.clone())),
+        CanonValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(canonicalize_canon_value(item, depth + 1)?);
+            }
+            Ok(CanonValue::Array(out))
+        }
+        CanonValue::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, val) in map {
+                out.insert(k.clone(), canonicalize_canon_value(val, depth + 1)?);
+            }
+            Ok(CanonValue::Object(out))
+        }
+    }
+}
+
+fn canonicalize_canon_params(params: &CanonParams) -> Result<CanonParams, postcard::Error> {
+    let mut out = BTreeMap::new();
+    for (k, v) in params {
+        out.insert(k.clone(), canonicalize_canon_value(v, 0)?);
+    }
+    Ok(out)
+}
+
 /// Compute `node_def_hash` for a node (canonical binary encoding).
 ///
-/// Excludes runtime/planner metadata such as `execution_hint`.
+/// Excludes runtime/planner metadata such as `execution_hint`. Rejects non-finite floats or
+/// excessive `CanonValue` nesting, canonicalizes `-0.0` to `+0.0`, and normalizes `U64` values
+/// representable as `I64` for JSON-roundtrip hash invariance (`M-05`).
 pub fn node_def_hash_v1(node: &NodeV1) -> Result<[u8; 32], postcard::Error> {
     let code_ref = node.code_ref.as_deref().unwrap_or("");
+    let canonical_params = canonicalize_canon_params(&node.params)?;
     let canonical = NodeDefCanonicalV1 {
         schema_version: GRAPH_SCHEMA_V1,
         op_kind: node.op_kind,
@@ -286,7 +374,7 @@ pub fn node_def_hash_v1(node: &NodeV1) -> Result<[u8; 32], postcard::Error> {
         code_ref,
         inputs: &node.inputs,
         outputs: &node.outputs,
-        params: &node.params,
+        params: &canonical_params,
     };
 
     // Postcard provides a deterministic binary encoding when the input types are deterministic
@@ -301,12 +389,13 @@ pub fn node_def_hash_v1(node: &NodeV1) -> Result<[u8; 32], postcard::Error> {
 /// Compute canonical op hash from operation definition semantics only.
 pub fn op_hash_v0(node: &NodeV1) -> Result<[u8; 32], postcard::Error> {
     let code_ref = node.code_ref.as_deref().unwrap_or("");
+    let canonical_params = canonicalize_canon_params(&node.params)?;
     let canonical = NodeOpCanonicalV0 {
         schema_version: GRAPH_SCHEMA_V1,
         op_kind: node.op_kind,
         op_type: &node.op_type,
         code_ref,
-        params: &node.params,
+        params: &canonical_params,
     };
     let bytes = postcard::to_allocvec(&canonical)?;
     let digest = Sha256::digest(&bytes);
@@ -326,9 +415,11 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Normalize a node for persistence:
+/// - canonicalizes `params` (`U64` <= `i64::MAX` -> `I64`, `-0.0` -> `+0.0`, rejects non-finite/deep)
 /// - fills `node_id` from `node_key`
-/// - computes `node_def_hash`
+/// - computes `node_def_hash` and `op_hash`
 pub fn normalize_node_v1(mut node: NodeV1) -> Result<NodeV1, postcard::Error> {
+    node.params = canonicalize_canon_params(&node.params)?;
     node.node_id = Some(node_id_from_key(&node.node_key));
     let digest = node_def_hash_v1(&node)?;
     node.node_def_hash = Some(hex_lower(&digest));
@@ -337,11 +428,11 @@ pub fn normalize_node_v1(mut node: NodeV1) -> Result<NodeV1, postcard::Error> {
     Ok(node)
 }
 
-// ── NodeV1 write-path validation (M-09) ──────────────────────────
+// ── NodeV1 write-path validation (M-09, M-05) ────────────────────
 
-/// Maximum length for `NodeV1.node_key`.
+/// Maximum length for `NodeV1.node_key` (in Unicode scalar values).
 pub const MAX_NODE_KEY_LEN: usize = 256;
-/// Maximum length for `NodeV1.op_type`.
+/// Maximum length for `NodeV1.op_type` (in Unicode scalar values).
 pub const MAX_OP_TYPE_LEN: usize = 128;
 /// Maximum number of inputs per node.
 pub const MAX_NODE_INPUTS: usize = 256;
@@ -357,6 +448,10 @@ pub const MAX_PARAMS_COUNT: usize = 128;
 /// tolerant to avoid breaking historical bundles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeValidationError {
+    /// `node_key` is empty.
+    EmptyNodeKey,
+    /// `op_type` is empty.
+    EmptyOpType,
     /// `node_key` exceeds `MAX_NODE_KEY_LEN` chars.
     NodeKeyTooLong { len: usize, max: usize },
     /// `op_type` exceeds `MAX_OP_TYPE_LEN` chars.
@@ -367,11 +462,17 @@ pub enum NodeValidationError {
     TooManyOutputs { count: usize, max: usize },
     /// Number of params exceeds `MAX_PARAMS_COUNT`.
     TooManyParams { count: usize, max: usize },
+    /// A `CanonValue::F64` parameter is `NaN` or infinite.
+    NonFiniteParamValue,
+    /// Recursive `CanonValue` parameter exceeds `MAX_CANON_VALUE_DEPTH`.
+    ParamNestingTooDeep { max: usize },
 }
 
 impl core::fmt::Display for NodeValidationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::EmptyNodeKey => write!(f, "node_key must not be empty"),
+            Self::EmptyOpType => write!(f, "op_type must not be empty"),
             Self::NodeKeyTooLong { len, max } => {
                 write!(f, "node_key length {len} exceeds maximum {max}")
             }
@@ -387,6 +488,12 @@ impl core::fmt::Display for NodeValidationError {
             Self::TooManyParams { count, max } => {
                 write!(f, "params count {count} exceeds maximum {max}")
             }
+            Self::NonFiniteParamValue => {
+                write!(f, "node param contains non-finite float (NaN/Inf rejected)")
+            }
+            Self::ParamNestingTooDeep { max } => {
+                write!(f, "node param nesting depth exceeds maximum {max}")
+            }
         }
     }
 }
@@ -398,15 +505,23 @@ impl core::fmt::Display for NodeValidationError {
 /// This function does NOT mutate the node. Call it before `normalize_node_v1`
 /// on the write path (graph construction / artifact persistence).
 pub fn validate_node_v1(node: &NodeV1) -> Result<(), NodeValidationError> {
-    if node.node_key.len() > MAX_NODE_KEY_LEN {
+    if node.node_key.is_empty() {
+        return Err(NodeValidationError::EmptyNodeKey);
+    }
+    let key_chars = node.node_key.chars().count();
+    if key_chars > MAX_NODE_KEY_LEN {
         return Err(NodeValidationError::NodeKeyTooLong {
-            len: node.node_key.len(),
+            len: key_chars,
             max: MAX_NODE_KEY_LEN,
         });
     }
-    if node.op_type.len() > MAX_OP_TYPE_LEN {
+    if node.op_type.is_empty() {
+        return Err(NodeValidationError::EmptyOpType);
+    }
+    let op_chars = node.op_type.chars().count();
+    if op_chars > MAX_OP_TYPE_LEN {
         return Err(NodeValidationError::OpTypeTooLong {
-            len: node.op_type.len(),
+            len: op_chars,
             max: MAX_OP_TYPE_LEN,
         });
     }
@@ -427,6 +542,9 @@ pub fn validate_node_v1(node: &NodeV1) -> Result<(), NodeValidationError> {
             count: node.params.len(),
             max: MAX_PARAMS_COUNT,
         });
+    }
+    for val in node.params.values() {
+        validate_canon_value(val, 0)?;
     }
     Ok(())
 }
@@ -535,14 +653,55 @@ pub fn validate_graph_v1(graph: &GraphV1) -> Result<(), GraphValidationError> {
 }
 
 impl GraphV1 {
-    /// Normalize all nodes (fill derived fields).
+    /// Normalize all nodes (fill derived fields) and remap `edges` from unambiguous pre-normalization
+    /// `node_id` values to the canonical derived `node_id_from_key(&node.node_key)` (`M-05`).
+    ///
+    /// Any stale `old_id` that collides with another node's `old_id` or with any node's canonical
+    /// derived `node_id` is intentionally excluded from remapping so canonical endpoints are never
+    /// silently miswired; callers must follow normalization with [`validate_graph_v1`].
     pub fn normalize(mut self) -> Result<Self, postcard::Error> {
         self.schema_version = GRAPH_SCHEMA_V1;
-        self.nodes = self
-            .nodes
-            .into_iter()
-            .map(normalize_node_v1)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut normalized_nodes = Vec::with_capacity(self.nodes.len());
+        let mut raw_pairs: Vec<(NodeId, NodeId)> = Vec::new();
+        let mut old_id_counts: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+        let mut canonical_new_ids: alloc::collections::BTreeSet<[u8; 16]> =
+            alloc::collections::BTreeSet::new();
+
+        for node in self.nodes {
+            let old_id = node.node_id;
+            let norm = normalize_node_v1(node)?;
+            if let Some(new_id) = norm.node_id {
+                canonical_new_ids.insert(*new_id.as_bytes());
+                if let Some(old) = old_id {
+                    *old_id_counts.entry(*old.as_bytes()).or_insert(0) += 1;
+                    if old != new_id {
+                        raw_pairs.push((old, new_id));
+                    }
+                }
+            }
+            normalized_nodes.push(norm);
+        }
+
+        let mut id_remap: BTreeMap<[u8; 16], NodeId> = BTreeMap::new();
+        for (old, new_id) in raw_pairs {
+            let old_bytes = *old.as_bytes();
+            if old_id_counts.get(&old_bytes).copied().unwrap_or(0) == 1
+                && !canonical_new_ids.contains(&old_bytes)
+            {
+                id_remap.insert(old_bytes, new_id);
+            }
+        }
+        if !id_remap.is_empty() {
+            for edge in &mut self.edges {
+                if let Some(&mapped) = id_remap.get(edge.from_node_id.as_bytes()) {
+                    edge.from_node_id = mapped;
+                }
+                if let Some(&mapped) = id_remap.get(edge.to_node_id.as_bytes()) {
+                    edge.to_node_id = mapped;
+                }
+            }
+        }
+        self.nodes = normalized_nodes;
         Ok(self)
     }
 }
@@ -873,6 +1032,133 @@ mod tests {
         assert!(matches!(
             err,
             GraphValidationError::UnknownEdgeEndpoint { .. }
+        ));
+    }
+
+    #[test]
+    fn wave17b3b_canon_value_roundtrip_finiteness_depth_and_graph_edge_remap() {
+        // 1. U64(5) and I64(5), plus -0.0 and +0.0, hash identically before & after JSON roundtrip!
+        let mut n_u64 = make_valid_node();
+        n_u64.params.insert("k".to_string(), CanonValue::U64(5));
+        n_u64.params.insert("z".to_string(), CanonValue::F64(-0.0));
+        let norm_u64 = normalize_node_v1(n_u64).unwrap();
+        let json = serde_json::to_string(&norm_u64).unwrap();
+        let decoded: NodeV1 = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, norm_u64);
+        assert_eq!(
+            node_def_hash_v1(&decoded).unwrap(),
+            node_def_hash_v1(&norm_u64).unwrap()
+        );
+        assert_eq!(
+            op_hash_v0(&decoded).unwrap(),
+            op_hash_v0(&norm_u64).unwrap()
+        );
+
+        // 2. NaN/Inf rejected by both validate_node_v1 and node_def_hash_v1!
+        let mut n_nan = make_valid_node();
+        n_nan
+            .params
+            .insert("x".to_string(), CanonValue::F64(f64::NAN));
+        assert_eq!(
+            validate_node_v1(&n_nan),
+            Err(NodeValidationError::NonFiniteParamValue)
+        );
+        assert!(node_def_hash_v1(&n_nan).is_err());
+
+        // 3. Empty node_key / op_type and deep nesting rejected!
+        let mut n_empty = make_valid_node();
+        n_empty.node_key = String::new();
+        assert_eq!(
+            validate_node_v1(&n_empty),
+            Err(NodeValidationError::EmptyNodeKey)
+        );
+        let mut deep = CanonValue::Null;
+        for _ in 0..=(MAX_CANON_VALUE_DEPTH + 1) {
+            deep = CanonValue::Array(vec![deep]);
+        }
+        let mut n_deep = make_valid_node();
+        n_deep.params.insert("d".to_string(), deep);
+        assert_eq!(
+            validate_node_v1(&n_deep),
+            Err(NodeValidationError::ParamNestingTooDeep {
+                max: MAX_CANON_VALUE_DEPTH
+            })
+        );
+        assert!(node_def_hash_v1(&n_deep).is_err());
+
+        // 4. GraphV1::normalize remaps edges from pre-normalization node_ids!
+        let mut a = make_valid_node();
+        a.node_key = "stage/a".to_string();
+        let old_a = NodeId::from_bytes([0x11; 16]);
+        a.node_id = Some(old_a);
+        let mut b = make_valid_node();
+        b.node_key = "stage/b".to_string();
+        let old_b = NodeId::from_bytes([0x22; 16]);
+        b.node_id = Some(old_b);
+        let graph = GraphV1 {
+            schema_version: GRAPH_SCHEMA_V1,
+            graph_id: Some("remap".to_string()),
+            nodes: vec![a, b],
+            edges: vec![EdgeV1 {
+                from_node_id: old_a,
+                to_node_id: old_b,
+                asset_key: None,
+            }],
+        };
+        let norm = graph.normalize().unwrap();
+        assert!(validate_graph_v1(&norm).is_ok());
+        assert_eq!(norm.edges[0].from_node_id, node_id_from_key("stage/a"));
+        assert_eq!(norm.edges[0].to_node_id, node_id_from_key("stage/b"));
+
+        // 5. Colliding pre-normalization node_id (Node A carries Node B's canonical ID, or two
+        //    nodes share the same stale old_id) MUST NOT silently miswire canonical endpoints!
+        let canonical_a = node_id_from_key("stage/a");
+        let canonical_b = node_id_from_key("stage/b");
+        let mut a_collide = make_valid_node();
+        a_collide.node_key = "stage/a".to_string();
+        a_collide.node_id = Some(canonical_b); // stale ID collides with Node B's canonical ID!
+        let mut b_clean = make_valid_node();
+        b_clean.node_key = "stage/b".to_string();
+        b_clean.node_id = None;
+        let colliding_graph = GraphV1 {
+            schema_version: GRAPH_SCHEMA_V1,
+            graph_id: Some("collide".to_string()),
+            nodes: vec![a_collide, b_clean],
+            edges: vec![EdgeV1 {
+                from_node_id: canonical_a,
+                to_node_id: canonical_b, // legitimately targets Node B
+                asset_key: None,
+            }],
+        };
+        let norm_collide = colliding_graph.normalize().unwrap();
+        assert!(validate_graph_v1(&norm_collide).is_ok());
+        // Edge targeting canonical_b MUST remain targeting canonical_b (never miswired to A)!
+        assert_eq!(norm_collide.edges[0].from_node_id, canonical_a);
+        assert_eq!(norm_collide.edges[0].to_node_id, canonical_b);
+
+        // Duplicate stale old_id across two nodes MUST NOT silently pick the last node!
+        let dup_old = NodeId::from_bytes([0x99; 16]);
+        let mut a_dup = make_valid_node();
+        a_dup.node_key = "stage/a".to_string();
+        a_dup.node_id = Some(dup_old);
+        let mut b_dup = make_valid_node();
+        b_dup.node_key = "stage/b".to_string();
+        b_dup.node_id = Some(dup_old);
+        let dup_graph = GraphV1 {
+            schema_version: GRAPH_SCHEMA_V1,
+            graph_id: Some("dup_old".to_string()),
+            nodes: vec![a_dup, b_dup],
+            edges: vec![EdgeV1 {
+                from_node_id: dup_old,
+                to_node_id: canonical_b,
+                asset_key: None,
+            }],
+        };
+        let norm_dup = dup_graph.normalize().unwrap();
+        assert_eq!(norm_dup.edges[0].from_node_id, dup_old);
+        assert!(matches!(
+            validate_graph_v1(&norm_dup),
+            Err(GraphValidationError::UnknownEdgeEndpoint { .. })
         ));
     }
 }

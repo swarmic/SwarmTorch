@@ -262,6 +262,21 @@ pub struct HistoricalAnchorsBlobV1 {
     pub anchors: BTreeMap<u64, Vec<f32>>,
 }
 
+/// Persisted certified-DP authority binding mode (`T1-C01`, `Wave 17B-3b`).
+///
+/// Once a certified-DP training lineage is bound to [`Self::PrivateAuthorityBound`], legacy
+/// non-authority finalizers (`finalize_round`, `begin_dp_poisson_round_*`, and non-authority
+/// sibling paths) MUST fail closed — including after authenticated restart recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DpAuthorityBindingModeV1 {
+    /// Standalone legacy mode with no external private DP authority bound.
+    #[default]
+    StandaloneLegacy,
+    /// Bound to a durable private `DpAttemptControllerV1` + independent spend anchor.
+    PrivateAuthorityBound,
+}
+
 /// Complete durable coordinator snapshot persisted as an immutable CAS blob (`ST-04`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CoordinatorResumeStateV2 {
@@ -298,6 +313,8 @@ pub struct CoordinatorResumeStateV2 {
     pub dp_profile: Option<swarm_torch_core::dp::DpMechanismProfileV1>,
     #[serde(default)]
     pub dp_certified_subsampling_q: Option<f64>,
+    #[serde(default)]
+    pub dp_authority_binding_mode: DpAuthorityBindingModeV1,
     #[serde(default)]
     pub equivocated_peers: Vec<PeerId>,
     pub committed_unix_nanos: u64,

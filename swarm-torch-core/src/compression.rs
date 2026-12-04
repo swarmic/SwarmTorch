@@ -507,19 +507,20 @@ impl ClassicResidualCompressor {
 
         let compressed = CompressedGradient::compress(&compensated, self.method.clone())?;
         let reconstructed = compressed.decompress()?;
+        if reconstructed.len() != self.residual.len() {
+            return Err(CompressionError::ShapeMismatch);
+        }
 
-        for ((slot, &u), &rec) in self
-            .residual
-            .iter_mut()
-            .zip(compensated.iter())
-            .zip(reconstructed.iter())
-        {
+        // Prepare & validate the complete next residual BEFORE mutating `self.residual` (`M-05`).
+        let mut next_residual = Vec::with_capacity(self.residual.len());
+        for (&u, &rec) in compensated.iter().zip(reconstructed.iter()) {
             let next_res = ((u as f64) - (rec as f64)) as f32;
             if !next_res.is_finite() {
                 return Err(CompressionError::NonFiniteValue);
             }
-            *slot = next_res;
+            next_residual.push(next_res);
         }
+        self.residual = next_residual;
 
         Ok(compressed)
     }
@@ -964,6 +965,18 @@ impl PreSeedVectorCommitmentV1 {
             return Err(CompressionError::ShapeMismatch);
         }
         let layers = Self::build_tree_layers(vector)?;
+        self.open_for_seed_with_layers(vector, &layers, k, seed, scaling)
+    }
+
+    fn open_for_seed_with_layers(
+        &self,
+        vector: &[f32],
+        layers: &[Vec<[u8; 32]>],
+        k: usize,
+        seed: [u8; 32],
+        scaling: SharedSeedScalingProfile,
+    ) -> core::result::Result<(SharedSeedSparsePayloadV1, MerkleOpeningBatchV1), CompressionError>
+    {
         let root = layers
             .last()
             .and_then(|top| top.first())
@@ -996,7 +1009,7 @@ impl PreSeedVectorCommitmentV1 {
         Ok((payload, MerkleOpeningBatchV1 { proofs }))
     }
 
-    /// Commit to `vector` and open the $k$ coordinates for `seed` in one call.
+    /// Commit to `vector` and open the $k$ coordinates for `seed` in one single Merkle build (`M-05`).
     pub fn commit_and_open(
         vector: &[f32],
         k: usize,
@@ -1006,8 +1019,18 @@ impl PreSeedVectorCommitmentV1 {
         (Self, SharedSeedSparsePayloadV1, MerkleOpeningBatchV1),
         CompressionError,
     > {
-        let commitment = Self::commit(vector)?;
-        let (payload, openings) = commitment.open_for_seed(vector, k, seed, scaling)?;
+        let layers = Self::build_tree_layers(vector)?;
+        let root = layers
+            .last()
+            .and_then(|top| top.first())
+            .copied()
+            .ok_or(CompressionError::InvalidData)?;
+        let commitment = Self {
+            original_len: vector.len() as u32,
+            merkle_root: root,
+        };
+        let (payload, openings) =
+            commitment.open_for_seed_with_layers(vector, &layers, k, seed, scaling)?;
         Ok((commitment, payload, openings))
     }
 }
@@ -1194,6 +1217,9 @@ impl SharedSeedResidualCompressor {
     {
         if pre_seed_u.len() != self.residual.len() {
             return Err(CompressionError::ShapeMismatch);
+        }
+        if pre_seed_u.iter().any(|v| !v.is_finite()) {
+            return Err(CompressionError::NonFiniteValue);
         }
         let (payload, openings) = commitment.open_for_seed(
             pre_seed_u,

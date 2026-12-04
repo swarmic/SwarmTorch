@@ -23,8 +23,9 @@ use std::thread;
 
 use swarm_torch::artifacts::{
     read_committed_head_v1, read_validated_dp_ledger_v2, ArtifactWriteProfile,
-    CheckpointContentDigestV1, DataOpsSession, LockAcquisitionPolicy, RunArtifactBundle,
-    TrustPolicy, DP_LEDGER_REL_PATH,
+    CheckpointContentDigestV1, CommittedHeadV1, CoordinatorResumeStateV2, DataOpsSession,
+    DpAuthorityBindingModeV1, LockAcquisitionPolicy, ManifestEntryV1, ManifestV1,
+    RunArtifactBundle, TrustPolicy, DP_LEDGER_REL_PATH,
 };
 use swarm_torch::coordinator::{
     compute_optimizer_snapshot_digest_hex, encode_dense_update_payload_v2,
@@ -38,9 +39,17 @@ use swarm_torch::coordinator::{
 use swarm_torch::dp_authority::{
     CoordinatorOwnershipGenerationV1, DpAttemptControllerV1, DpAttemptStateV1,
     DpAuthorityCredentialsV1, DpAuthorityError, DpAuthorityFaultHookV1, DpAuthorityHaltReasonV1,
-    DpCollectionCutoffV1, DpRecoveryOutcomeV1, DpRecoveryProfileV1, DpSpendAnchorStoreV1,
-    FileDpAuthorityStoreV1, FileDpSpendAnchorStoreV1,
+    DpAuthorizedCutoffPolicyV1, DpCollectionClockReadingV1, DpCollectionCutoffV1,
+    DpRecoveryOutcomeV1, DpRecoveryProfileV1, DpSpendAnchorStoreV1, FileDpAuthorityStoreV1,
+    FileDpSpendAnchorStoreV1, PRIVATE_BLOB_MAGIC_V2,
 };
+
+fn clock_at_cutoff(cutoff: DpCollectionCutoffV1) -> DpCollectionClockReadingV1 {
+    DpCollectionClockReadingV1 {
+        clock_epoch_id: cutoff.clock_epoch_id,
+        now_unix_secs: cutoff.deadline_unix_secs,
+    }
+}
 use swarm_torch::mcp_inspector::McpInspectorServerV1;
 use swarm_torch::report::load_report;
 use swarm_torch_core::aggregation::{FedAsyncStalenessDescriptorV1, RobustAggregation};
@@ -533,6 +542,10 @@ fn plan_addendum_1_spend_anchor_rollback_and_domain_concurrency() {
         let err = coord_a.finalize_dp_round_with_authority::<CountingOptimizer, NoopFitness, _, _>(
             &mut ctrl,
             &attempt_id,
+            DpCollectionClockReadingV1 {
+                clock_epoch_id: 1,
+                now_unix_secs: 500,
+            },
             None,
             None,
             &mut sess_a,
@@ -843,6 +856,7 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                                 .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                                     &mut ctrl,
                                     &initial_attempt_id,
+                                    clock_at_cutoff(cutoff),
                                     Some(&mut opt),
                                     None,
                                     &mut session,
@@ -860,6 +874,7 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                                 .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                                     &mut ctrl,
                                     &initial_attempt_id,
+                                    clock_at_cutoff(cutoff),
                                     Some(&mut opt),
                                     None,
                                     &mut session,
@@ -885,6 +900,7 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                                 .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                                     &mut ctrl,
                                     &initial_attempt_id,
+                                    clock_at_cutoff(cutoff),
                                     Some(&mut opt),
                                     None,
                                     &mut session,
@@ -959,6 +975,7 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                             &mut ctrl2,
                             &resumed.attempt_id,
+                            clock_at_cutoff(resumed.collection_cutoff),
                             Some(&mut opt2),
                             None,
                             &mut session2,
@@ -992,6 +1009,7 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                             &mut ctrl2,
                             &resumed.attempt_id,
+                            clock_at_cutoff(resumed.collection_cutoff),
                             Some(&mut opt2),
                             None,
                             &mut session2,
@@ -1022,6 +1040,7 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                             &mut ctrl2,
                             &fresh_id,
+                            clock_at_cutoff(cutoff),
                             Some(&mut opt2),
                             None,
                             &mut session2,
@@ -1080,6 +1099,7 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                             &mut ctrl2,
                             &fresh_id,
+                            clock_at_cutoff(cutoff),
                             Some(&mut opt2),
                             None,
                             &mut session2,
@@ -1491,7 +1511,12 @@ fn amendment_d_cases_1_through_14_conformance() {
             .unwrap();
         ctrl.set_fault_hook(Some(DpAuthorityFaultHookV1::UncertainDebitAck));
         assert!(ctrl
-            .claim_evaluation_debit(&recovered_attempt_id, Some(&bundle_dir), 1_310)
+            .claim_evaluation_debit(
+                &recovered_attempt_id,
+                clock_at_cutoff(cutoff),
+                Some(&bundle_dir),
+                1_310,
+            )
             .is_err());
     }
     {
@@ -1582,6 +1607,7 @@ fn amendment_d_cases_1_through_14_conformance() {
             .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                 &mut ctrl,
                 &attempt2,
+                clock_at_cutoff(cutoff),
                 Some(&mut opt),
                 Some(&NoopFitness),
                 &mut sess_r,
@@ -2258,7 +2284,12 @@ fn real_os_process_kill_recovery_across_crash_seams() {
 
         if stage == "after_debit" || stage == "after_sanitized" {
             let _ = ctrl
-                .claim_evaluation_debit(&attempt_id, Some(&bundle_dir), 5_200)
+                .claim_evaluation_debit(
+                    &attempt_id,
+                    clock_at_cutoff(cutoff),
+                    Some(&bundle_dir),
+                    5_200,
+                )
                 .unwrap();
         }
         if stage == "after_sanitized" {
@@ -2391,6 +2422,7 @@ fn real_os_process_kill_recovery_across_crash_seams() {
                     .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                         &mut ctrl2,
                         &resumed.attempt_id,
+                        clock_at_cutoff(resumed.collection_cutoff),
                         Some(&mut opt2),
                         None,
                         &mut sess2,
@@ -2664,6 +2696,7 @@ fn t_c2_double_restart_from_spent_abandoned_succeeds_without_divergence() {
             .finalize_dp_round_with_authority::<CountingOptimizer, NoopFitness, _, _>(
                 &mut ctrl,
                 &attempt_id,
+                clock_at_cutoff(cutoff),
                 None,
                 None,
                 &mut session,
@@ -2795,6 +2828,7 @@ fn t_c3_and_c4c_multi_lineage_interleaved_projection_and_no_false_halt() {
         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
             &mut ctrl_a,
             &a1,
+            clock_at_cutoff(cutoff),
             Some(&mut opt_a),
             None,
             &mut sess_a,
@@ -2836,6 +2870,7 @@ fn t_c3_and_c4c_multi_lineage_interleaved_projection_and_no_false_halt() {
         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
             &mut ctrl_a,
             &a2,
+            clock_at_cutoff(cutoff),
             Some(&mut opt_a),
             None,
             &mut sess_a,
@@ -2899,6 +2934,7 @@ fn t_c3_and_c4c_multi_lineage_interleaved_projection_and_no_false_halt() {
         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
             &mut ctrl_b2,
             &b1,
+            clock_at_cutoff(cutoff),
             Some(&mut opt_b),
             None,
             &mut sess_b,
@@ -2988,6 +3024,7 @@ fn t_c4_anchor_rollback_charge_at_sampling_sanitized_rollback_and_split_brain() 
             .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                 &mut ctrl,
                 &attempt_id,
+                clock_at_cutoff(cutoff),
                 Some(&mut opt),
                 None,
                 &mut sess,
@@ -3165,6 +3202,7 @@ fn t_h1_high_precision_float_recovery_roundtrip_1e23() {
         .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
             &mut ctrl,
             &attempt_id,
+            clock_at_cutoff(cutoff),
             Some(&mut opt),
             None,
             &mut sess,
@@ -3381,6 +3419,7 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
             .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                 &mut ctrl,
                 &aid,
+                clock_at_cutoff(cutoff),
                 Some(&mut opt),
                 None,
                 &mut sess,
@@ -3472,6 +3511,7 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
             coord.finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                 &mut ctrl,
                 "nonexistent",
+                clock_at_cutoff(cutoff),
                 Some(&mut opt),
                 None,
                 &mut sess,
@@ -3645,6 +3685,7 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
                 .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                     &mut ctrl_m1,
                     &aid_m1,
+                    clock_at_cutoff(cutoff),
                     Some(&mut opt_m1),
                     None,
                     &mut sess_m1,
@@ -3695,22 +3736,22 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
             let _ = coord_m1_r
                 .begin_dp_attempt_with_authority(&mut ctrl_m1_r, cutoff, None, &sess_m1_r, 1_400)
                 .unwrap();
-            let sid2 = onboard_peer_v2(&mut coord_m1_r, eq_peer_obj, 1, 99, 200);
-            let d_r2 = build_signed_dense_delivery(
-                &coord_m1_r,
-                eq_peer_obj,
-                sid2,
-                1,
-                1,
-                coord_m1_r.current_round(),
-                coord_m1_r.parent_digest(),
-                PayloadKindV1::GradientV1,
-                &[0.1, 0.1, 0.1],
-                200,
-            );
+            // Hardened `17B-3b` handshake gate rejects privately persisted equivocated peers
+            // immediately at `register_session_challenge_v2` before any Round-2 session opens!
+            let eq_challenge = SessionHandshakeChallengeV2 {
+                swarm_instance_id: coord_m1_r.swarm_instance_id(),
+                run_id: *coord_m1_r.run_id().as_bytes(),
+                policy_digest: coord_m1_r.context_policy_digest(),
+                receiver_peer: coord_m1_r.coordinator_peer_id(),
+                sender_peer: eq_peer_obj.peer_id,
+                requested_epoch: 1,
+                initial_sequence: 0,
+                receiver_nonce: [99u8; 32],
+                issued_at_secs: 200,
+            };
             assert!(matches!(
-                coord_m1_r.submit_verified_delivery(&d_r2, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 200),
-                Err(RoundError::EquivocationRejected { sender, .. }) if sender == eq_peer_obj.peer_id
+                coord_m1_r.register_session_challenge_v2(eq_challenge),
+                Err(RoundError::EquivocationRejected { sender, round_id: 2 }) if sender == eq_peer_obj.peer_id
             ));
         }
 
@@ -3720,6 +3761,7 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
         let err = coord.finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
             &mut ctrl,
             &aid,
+            clock_at_cutoff(cutoff),
             Some(&mut opt),
             None,
             &mut sess,
@@ -3966,6 +4008,7 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
             .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                 &mut ctrl_a,
                 &aid_a,
+                clock_at_cutoff(cutoff),
                 Some(&mut opt_a),
                 None,
                 &mut sess_a,
@@ -4096,6 +4139,7 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
             .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                 &mut ctrl,
                 &aid,
+                clock_at_cutoff(cutoff),
                 Some(&mut opt),
                 None,
                 &mut sess,
@@ -4380,6 +4424,7 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
             .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
                 &mut ctrl,
                 &aid,
+                clock_at_cutoff(cutoff),
                 Some(&mut opt),
                 None,
                 &mut sess,
@@ -4504,7 +4549,7 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
             .unwrap();
         ctrl_s1.set_fault_hook(Some(DpAuthorityFaultHookV1::FailAfterDebitBeforeSanitized));
         assert!(ctrl_s1
-            .claim_evaluation_debit(&aid_s1, Some(&bdir_s1), 1_150)
+            .claim_evaluation_debit(&aid_s1, clock_at_cutoff(cutoff), Some(&bdir_s1), 1_150)
             .is_err());
         copy_dir_recursive(&andir_s1, &anchor_pre_abandon);
         drop(ctrl_s1);
@@ -4743,7 +4788,7 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
             .unwrap();
         assert_eq!(ctrl_f6.tip().unwrap().spend_sequence, 1);
         let _ = ctrl_f6
-            .claim_evaluation_debit(&aid_f6, Some(&bdir_f6), 1_120)
+            .claim_evaluation_debit(&aid_f6, clock_at_cutoff(cutoff), Some(&bdir_f6), 1_120)
             .unwrap();
         // Mismatched noisy_mean_update rejected in record_sanitized_result!
         let out = DpFedAvgMechanismV1::execute_round_v1(
@@ -4838,6 +4883,1226 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
                 1_155,
             )
             .unwrap();
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `[T1-C01]` End-to-End Conformance:
+/// An authority-bound certified-DP lineage persists `DpAuthorityBindingModeV1::PrivateAuthorityBound`
+/// in `CoordinatorResumeStateV2` across restarts and fails closed (`RoundError::DpAuthorityRequired`)
+/// on legacy `finalize_round`, `begin_dp_poisson_round_os_rng_v1`, `finalize_sparse_round`, and
+/// `restore_weights_only` — with zero spend debit, zero noise execution, and zero public state
+/// mutation. Tampered resume bundles claiming `PrivateAuthorityBound` without `dp_profile` also fail.
+#[test]
+fn t_t1_c01_authority_bound_rejects_legacy_finalize_before_and_after_resume() {
+    let base = unique_test_dir("t1_c01_authority_binding");
+    let bdir = base.join("bundle");
+    let adir = base.join("authority");
+    let andir = base.join("anchor");
+    let peers = make_cohort(4);
+    let dp_profile = certified_dp_profile(20.0);
+    let run_id = RunId::from_bytes([141u8; 16]);
+    let creds = DpAuthorityCredentialsV1::from_master_seed([142u8; 32]).unwrap();
+    let cutoff = DpCollectionCutoffV1 {
+        clock_epoch_id: 1,
+        deadline_unix_secs: 2_000,
+    };
+
+    // 1. Initialize coordinator explicitly bound to private DP authority.
+    let mut sess = DataOpsSession::create(
+        &bdir,
+        run_id,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+    let mut model = LinearModel::new(2, 1).unwrap();
+    model.load_parameters(&[1.0, -0.5, 0.25]).unwrap();
+    let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+        run_id,
+        make_dp_config(&peers, UpdateKindV1::GradientV1),
+        model,
+        &mut sess,
+        1_000,
+        None,
+    )
+    .unwrap();
+    coord
+        .configure_certified_dp_fedavg_bound_to_authority(
+            &run_dir,
+            dp_profile,
+            1.0,
+            &TrustPolicy::LegacyPermissive,
+        )
+        .unwrap();
+    assert_eq!(
+        coord.dp_authority_binding_mode(),
+        DpAuthorityBindingModeV1::PrivateAuthorityBound
+    );
+
+    let store = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+    let anchor = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let mut ctrl = DpAttemptControllerV1::new(
+        store,
+        anchor,
+        creds.clone(),
+        CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+    );
+    ctrl.configure_genesis(
+        [143u8; 32],
+        run_id,
+        dp_profile,
+        1.0,
+        DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+        &coord.parent_digest().to_hex(),
+        None,
+        1_000,
+    )
+    .unwrap();
+
+    // 2. BEFORE Round 1: legacy finalize_round, begin_dp_poisson_round_os_rng_v1,
+    //    begin_dp_poisson_round_with_cutoff_os_rng_v1, submit_verified_delivery,
+    //    finalize_sparse_round, step_fedasync_verified_delivery, and
+    //    aggregate_lora_cohort_verified_round MUST all fail closed with `RoundError::DpAuthorityRequired`.
+    let mut opt = CountingOptimizer::new(0.1);
+    assert!(matches!(
+        coord.finalize_round(&[], Some(&mut opt), Some(&NoopFitness), &mut sess, 1_010),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord.begin_dp_poisson_round_os_rng_v1(),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord.begin_dp_poisson_round_with_cutoff_os_rng_v1(cutoff),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord.submit_verified_delivery(&[], DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord.finalize_sparse_round(&[], Some(&mut opt), Some(&NoopFitness), &mut sess, 1_015),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord.step_fedasync_verified_delivery(
+            &[],
+            DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+            100,
+            1.0,
+            &mut sess,
+            1_016,
+        ),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord.aggregate_lora_cohort_verified_round(
+            &[],
+            LoraAggregationModeV1::FloraStackingV1 {
+                max_stacked_rank: DEFAULT_MAX_FLORA_STACKED_RANK,
+            },
+            &swarm_torch_core::aggregation::FedAvg,
+            None,
+            1.0,
+            &mut sess,
+            1_017,
+        ),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert_eq!(opt.step_count, 0);
+    assert_eq!(coord.current_round(), 1);
+    assert_eq!(ctrl.tip().unwrap().spend_sequence, 0);
+    assert_eq!(
+        read_validated_dp_ledger_v2(&run_dir)
+            .unwrap()
+            .entries_v2
+            .len(),
+        0
+    );
+
+    // 3. Execute an authentic authority-backed Round 1.
+    let aid = coord
+        .begin_dp_attempt_with_authority(&mut ctrl, cutoff, None, &sess, 1_100)
+        .unwrap();
+    let s0 = onboard_peer_v2(&mut coord, &peers[0], 1, 10, 100);
+    let d0 = build_signed_dense_delivery(
+        &coord,
+        &peers[0],
+        s0,
+        1,
+        1,
+        1,
+        coord.parent_digest(),
+        PayloadKindV1::GradientV1,
+        &[0.1, 0.2, 0.3],
+        101,
+    );
+    let _ = coord
+        .submit_verified_delivery_with_authority(
+            &mut ctrl,
+            &aid,
+            &d0,
+            DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+            101,
+            1_120,
+        )
+        .unwrap();
+    let _ = coord
+        .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
+            &mut ctrl,
+            &aid,
+            clock_at_cutoff(cutoff),
+            Some(&mut opt),
+            Some(&NoopFitness),
+            &mut sess,
+            1_200,
+        )
+        .unwrap();
+    assert_eq!(coord.current_round(), 2);
+    assert_eq!(opt.step_count, 1);
+    assert_eq!(ctrl.tip().unwrap().spend_sequence, 1);
+    let head_after_r1 = read_committed_head_v1(&run_dir).unwrap();
+    assert_eq!(head_after_r1.round_id, 1);
+
+    // Drop live handles to simulate process restart.
+    drop(ctrl);
+    drop(coord);
+    drop(sess);
+
+    // 4. Resume exact training state -> `PrivateAuthorityBound` MUST persist across restart!
+    let mut sess_r = DataOpsSession::open(
+        &run_dir,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let mut opt_r = CountingOptimizer::new(0.1);
+    let mut coord_r = SwarmRoundCoordinator::resume_exact_training_state(
+        make_dp_config(&peers, UpdateKindV1::GradientV1),
+        LinearModel::new(2, 1).unwrap(),
+        Some(&mut opt_r),
+        &sess_r,
+        &TrustPolicy::LegacyPermissive,
+    )
+    .unwrap();
+    assert_eq!(
+        coord_r.dp_authority_binding_mode(),
+        DpAuthorityBindingModeV1::PrivateAuthorityBound
+    );
+
+    // Post-resume legacy calls MUST fail closed with ZERO ledger, head, or optimizer mutation!
+    assert!(matches!(
+        coord_r.finalize_round(
+            &[],
+            Some(&mut opt_r),
+            Some(&NoopFitness),
+            &mut sess_r,
+            1_300
+        ),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord_r.begin_dp_poisson_round_os_rng_v1(),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord_r.begin_dp_poisson_round_with_cutoff_os_rng_v1(cutoff),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord_r.submit_verified_delivery(&[], DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 200),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord_r.finalize_sparse_round(
+            &[],
+            Some(&mut opt_r),
+            Some(&NoopFitness),
+            &mut sess_r,
+            1_305,
+        ),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord_r.step_fedasync_verified_delivery(
+            &[],
+            DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+            200,
+            1.0,
+            &mut sess_r,
+            1_306,
+        ),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert!(matches!(
+        coord_r.aggregate_lora_cohort_verified_round(
+            &[],
+            LoraAggregationModeV1::FloraStackingV1 {
+                max_stacked_rank: DEFAULT_MAX_FLORA_STACKED_RANK,
+            },
+            &swarm_torch_core::aggregation::FedAvg,
+            None,
+            1.0,
+            &mut sess_r,
+            1_307,
+        ),
+        Err(RoundError::DpAuthorityRequired)
+    ));
+    assert_eq!(opt_r.step_count, 0);
+    assert_eq!(coord_r.current_round(), 2);
+    assert_eq!(
+        read_validated_dp_ledger_v2(&run_dir)
+            .unwrap()
+            .entries_v2
+            .len(),
+        1
+    );
+    assert_eq!(
+        read_committed_head_v1(&run_dir).unwrap().manifest_sha256,
+        head_after_r1.manifest_sha256
+    );
+
+    // Weights-only restore (both default & with_signer) MUST reject a `PrivateAuthorityBound` bundle.
+    assert!(SwarmRoundCoordinator::restore_weights_only(
+        make_dp_config(&peers, UpdateKindV1::GradientV1),
+        LinearModel::new(2, 1).unwrap(),
+        &sess_r,
+        &TrustPolicy::LegacyPermissive,
+    )
+    .is_err());
+    let dummy_signer = KeyPair::from_seed([149u8; 32]).unwrap();
+    assert!(SwarmRoundCoordinator::restore_weights_only_with_signer(
+        make_dp_config(&peers, UpdateKindV1::GradientV1),
+        LinearModel::new(2, 1).unwrap(),
+        &sess_r,
+        &TrustPolicy::LegacyPermissive,
+        Some(dummy_signer),
+    )
+    .is_err());
+
+    // Verify spend anchor remained at exact spend_sequence == 1 after all rejected legacy attempts.
+    let anchor_check = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let domain_hex = hex_encode_32([143u8; 32]);
+    let snap = anchor_check
+        .load_anchor(&domain_hex, creds.public_key_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap.spend_sequence, 1);
+
+    // 5. `[B-2]` REAL on-disk tampered bundle tests exercising `resume_exact_training_state` AND
+    //    `resume_exact_training_state_with_dp_profile`:
+    //    (a) `PrivateAuthorityBound` + `dp_profile = None` + `round_id = 0` + no ledger,
+    //    (b) `PrivateAuthorityBound` + `dp_profile = Some(...)` + `round_id = 1` + `dp/ledger.ndjson` stripped!
+    drop(coord_r);
+    drop(sess_r);
+
+    let tamper_bundle = |dst: &Path, strip_profile_and_zero_round: bool| {
+        copy_dir_recursive(&run_dir, dst);
+        let head_path = dst.join("checkpoints/committed_head.json");
+        let manifest_path = dst.join("manifest.json");
+        let mut head: CommittedHeadV1 =
+            serde_json::from_str(&fs::read_to_string(&head_path).unwrap()).unwrap();
+        let mut manifest: ManifestV1 =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let old_hex = head
+            .resume_state_cas_uri
+            .strip_prefix("cas://sha256/")
+            .unwrap()
+            .to_string();
+        let old_rel = format!("blobs/sha256/{old_hex}");
+        let mut resume_v2: CoordinatorResumeStateV2 =
+            serde_json::from_slice(&fs::read(dst.join(&old_rel)).unwrap()).unwrap();
+        assert_eq!(
+            resume_v2.dp_authority_binding_mode,
+            DpAuthorityBindingModeV1::PrivateAuthorityBound
+        );
+
+        // Strip `dp/ledger.ndjson` from manifest and disk in both tampering scenarios.
+        let _ = fs::remove_file(dst.join(DP_LEDGER_REL_PATH));
+        manifest.entries.retain(|e| e.path != DP_LEDGER_REL_PATH);
+
+        if strip_profile_and_zero_round {
+            resume_v2.dp_profile = None;
+            resume_v2.dp_certified_subsampling_q = None;
+            resume_v2.round_id = 0;
+            resume_v2.next_round_id = 1;
+            head.round_id = 0;
+        }
+
+        let new_resume_bytes = serde_json::to_vec_pretty(&resume_v2).unwrap();
+        let new_hex = hex_encode_32(sha256_bytes(&new_resume_bytes));
+        let new_rel = format!("blobs/sha256/{new_hex}");
+        fs::write(dst.join(&new_rel), &new_resume_bytes).unwrap();
+        manifest.entries.retain(|e| e.path != old_rel);
+        manifest.entries.push(ManifestEntryV1 {
+            path: new_rel,
+            sha256: new_hex.clone(),
+            bytes: new_resume_bytes.len() as u64,
+            required: true,
+        });
+        manifest.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let manifest_sha = hex_encode_32(sha256_bytes(&manifest_bytes));
+        fs::write(&manifest_path, &manifest_bytes).unwrap();
+        let archived_manifest = dst.join(format!(
+            "checkpoints/manifests/gen_{:020}.manifest.json",
+            head.generation
+        ));
+        fs::write(&archived_manifest, &manifest_bytes).unwrap();
+        head.manifest_sha256 = manifest_sha;
+        head.resume_state_cas_uri = format!("cas://sha256/{new_hex}");
+        fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
+    };
+
+    // Tampered Case (a): PrivateAuthorityBound + dp_profile=None + round_id=0 -> MUST fail closed
+    // even when caller passes `expected_dp_profile = Some((dp_profile, Some(1.0)))`!
+    let tampered_a = base.join("tampered_no_profile");
+    tamper_bundle(&tampered_a, true);
+    let sess_ta = DataOpsSession::open(
+        &tampered_a,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let mut opt_ta = CountingOptimizer::new(0.1);
+    assert!(matches!(
+        SwarmRoundCoordinator::resume_exact_training_state(
+            make_dp_config(&peers, UpdateKindV1::GradientV1),
+            LinearModel::new(2, 1).unwrap(),
+            Some(&mut opt_ta),
+            &sess_ta,
+            &TrustPolicy::LegacyPermissive,
+        ),
+        Err(RoundError::ResumeStateMismatch(_))
+    ));
+    assert!(matches!(
+        SwarmRoundCoordinator::resume_exact_training_state_with_dp_profile(
+            make_dp_config(&peers, UpdateKindV1::GradientV1),
+            LinearModel::new(2, 1).unwrap(),
+            Some(&mut opt_ta),
+            &sess_ta,
+            &TrustPolicy::LegacyPermissive,
+            Some((dp_profile, Some(1.0))),
+        ),
+        Err(RoundError::ResumeStateMismatch(_))
+    ));
+    drop(sess_ta);
+
+    // Tampered Case (b): PrivateAuthorityBound + dp_profile=Some + dp/ledger.ndjson stripped ->
+    // MUST fail closed instead of silently zeroing DP spend!
+    let tampered_b = base.join("tampered_missing_ledger");
+    tamper_bundle(&tampered_b, false);
+    let sess_tb = DataOpsSession::open(
+        &tampered_b,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let mut opt_tb = CountingOptimizer::new(0.1);
+    assert!(matches!(
+        SwarmRoundCoordinator::resume_exact_training_state(
+            make_dp_config(&peers, UpdateKindV1::GradientV1),
+            LinearModel::new(2, 1).unwrap(),
+            Some(&mut opt_tb),
+            &sess_tb,
+            &TrustPolicy::LegacyPermissive,
+        ),
+        Err(RoundError::ResumeStateMismatch(_))
+    ));
+    drop(sess_tb);
+
+    // 6. `[M-2]` `bind_certified_dp_authority` MUST reject mid-round binding when a standalone
+    //    sampled cohort is already active, and succeed cleanly before round sampling begins!
+    let (_sess_m2, mut coord_m2, _rdir_m2) = init_certified_bundle_and_coord(
+        &base.join("mid_round_bind"),
+        RunId::from_bytes([148u8; 16]),
+        &peers,
+        dp_profile,
+        0.5,
+        UpdateKindV1::GradientV1,
+        None,
+    );
+    let _ = coord_m2.begin_dp_poisson_round_os_rng_v1().unwrap();
+    assert!(matches!(
+        coord_m2.bind_certified_dp_authority(),
+        Err(RoundError::DpAuthority(_))
+    ));
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `[T1-C02]` End-to-End Conformance:
+/// Enforces authority-authorized minimum round cutoff policy in `begin_attempt` and internal
+/// cutoff + clock-epoch validation inside `claim_evaluation_debit` and
+/// `finalize_dp_round_with_authority` — both live and after crash/restart before cutoff.
+#[test]
+fn t_t1_c02_internal_cutoff_and_authorized_min_policy_enforced() {
+    let base = unique_test_dir("t1_c02_internal_cutoff");
+    let bdir = base.join("bundle");
+    let adir = base.join("authority");
+    let andir = base.join("anchor");
+    let peers = make_cohort(4);
+    let peer_ids: Vec<PeerId> = peers.iter().map(|p| p.peer_id).collect();
+    let dp_profile = certified_dp_profile(20.0);
+    let run_id = RunId::from_bytes([151u8; 16]);
+    let creds = DpAuthorityCredentialsV1::from_master_seed([152u8; 32]).unwrap();
+
+    let (mut sess, mut coord, run_dir) = init_certified_bundle_and_coord(
+        &bdir,
+        run_id,
+        &peers,
+        dp_profile,
+        1.0,
+        UpdateKindV1::GradientV1,
+        None,
+    );
+    let store = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+    let anchor = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let mut ctrl = DpAttemptControllerV1::new(
+        store,
+        anchor,
+        creds.clone(),
+        CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+    );
+    ctrl.configure_genesis(
+        [153u8; 32],
+        run_id,
+        dp_profile,
+        1.0,
+        DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+        &coord.parent_digest().to_hex(),
+        None,
+        1_000,
+    )
+    .unwrap();
+
+    // Freeze authority-owned minimum cutoff policy for Round 1 (`clock_epoch_id = 7, min = 5_000`).
+    ctrl.authorize_round_cutoff_policy(
+        1,
+        DpAuthorizedCutoffPolicyV1 {
+            clock_epoch_id: 7,
+            min_deadline_unix_secs: 5_000,
+        },
+    )
+    .unwrap();
+
+    // 1. Forged earlier cutoff (4_999 < 5_000) MUST be rejected with zero spend/reservation!
+    let forged_early = DpCollectionCutoffV1 {
+        clock_epoch_id: 7,
+        deadline_unix_secs: 4_999,
+    };
+    let err_early = coord
+        .begin_dp_attempt_with_authority(&mut ctrl, forged_early, None, &sess, 1_050)
+        .unwrap_err();
+    assert!(matches!(
+        err_early,
+        RoundError::DpCollectionCutoffBeforeAuthorizedMinimum {
+            clock_epoch_id: 7,
+            min_deadline_unix_secs: 5_000,
+            requested_deadline_unix_secs: 4_999,
+        }
+    ));
+    assert_eq!(ctrl.tip().unwrap().spend_sequence, 0);
+
+    // 2. Wrong clock epoch (8 != 7) MUST be rejected with zero spend/reservation!
+    let wrong_epoch = DpCollectionCutoffV1 {
+        clock_epoch_id: 8,
+        deadline_unix_secs: 5_200,
+    };
+    let err_epoch = coord
+        .begin_dp_attempt_with_authority(&mut ctrl, wrong_epoch, None, &sess, 1_060)
+        .unwrap_err();
+    assert!(matches!(
+        err_epoch,
+        RoundError::DpCollectionClockEpochMismatch {
+            expected: 7,
+            got: 8,
+        }
+    ));
+    assert_eq!(ctrl.tip().unwrap().spend_sequence, 0);
+
+    // 3. Lengthened valid cutoff (5_200 >= 5_000, epoch 7) succeeds!
+    let valid_cutoff = DpCollectionCutoffV1 {
+        clock_epoch_id: 7,
+        deadline_unix_secs: 5_200,
+    };
+    let aid = coord
+        .begin_dp_attempt_with_authority(&mut ctrl, valid_cutoff, None, &sess, 1_100)
+        .unwrap();
+
+    // 4. Premature finalize (now = 5_199 < 5_200) and mismatched clock epoch (epoch 99) MUST BOTH
+    //    fail closed inside `finalize_dp_round_with_authority` AND `claim_evaluation_debit` with
+    //    zero spend debit, zero noise execution, and unchanged ledger / committed_head!
+    let mut opt = CountingOptimizer::new(0.1);
+    let premature_clock = DpCollectionClockReadingV1 {
+        clock_epoch_id: 7,
+        now_unix_secs: 5_199,
+    };
+    let wrong_clock = DpCollectionClockReadingV1 {
+        clock_epoch_id: 99,
+        now_unix_secs: 6_000,
+    };
+    assert!(matches!(
+        coord.finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
+            &mut ctrl,
+            &aid,
+            premature_clock,
+            Some(&mut opt),
+            Some(&NoopFitness),
+            &mut sess,
+            1_150,
+        ),
+        Err(RoundError::DpCollectionCutoffNotReached {
+            clock_epoch_id: 7,
+            now_unix_secs: 5_199,
+            deadline_unix_secs: 5_200,
+        })
+    ));
+    assert!(matches!(
+        coord.finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
+            &mut ctrl,
+            &aid,
+            wrong_clock,
+            Some(&mut opt),
+            Some(&NoopFitness),
+            &mut sess,
+            1_155,
+        ),
+        Err(RoundError::DpCollectionClockEpochMismatch {
+            expected: 7,
+            got: 99,
+        })
+    ));
+    assert!(matches!(
+        ctrl.claim_evaluation_debit(&aid, premature_clock, Some(&run_dir), 1_160),
+        Err(DpAuthorityError::CollectionCutoffNotReached {
+            clock_epoch_id: 7,
+            now_unix_secs: 5_199,
+            deadline_unix_secs: 5_200,
+        })
+    ));
+    assert_eq!(ctrl.tip().unwrap().spend_sequence, 0);
+    assert_eq!(ctrl.tip().unwrap().state, DpAttemptStateV1::AttemptSampled);
+    assert_eq!(opt.step_count, 0);
+    assert_eq!(
+        read_validated_dp_ledger_v2(&run_dir)
+            .unwrap()
+            .entries_v2
+            .len(),
+        0
+    );
+
+    // 5. Simulate restart BEFORE cutoff -> recovery resumes collection; premature finalize MUST
+    //    STILL fail closed, and finalize at exact cutoff (`now = 5_200`) MUST succeed with 1 debit!
+    drop(ctrl);
+    drop(coord);
+    drop(sess);
+
+    let mut sess_r = DataOpsSession::open(
+        &run_dir,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let mut opt_r = CountingOptimizer::new(0.1);
+    let mut coord_r = SwarmRoundCoordinator::resume_exact_training_state(
+        make_dp_config(&peers, UpdateKindV1::GradientV1),
+        LinearModel::new(2, 1).unwrap(),
+        Some(&mut opt_r),
+        &sess_r,
+        &TrustPolicy::LegacyPermissive,
+    )
+    .unwrap();
+    let store_r = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+    let anchor_r = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let mut ctrl_r = DpAttemptControllerV1::new(
+        store_r,
+        anchor_r,
+        creds,
+        CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
+    );
+    let DpRecoveryOutcomeV1::ResumeCollection(resumed) = ctrl_r
+        .recover_and_reconcile(
+            &peer_ids,
+            Some(&run_dir),
+            &TrustPolicy::LegacyPermissive,
+            1_200,
+        )
+        .unwrap()
+    else {
+        panic!("expected ResumeCollection before cutoff");
+    };
+    coord_r
+        .configure_certified_dp_fedavg_bound_to_authority(
+            &run_dir,
+            dp_profile,
+            1.0,
+            &TrustPolicy::LegacyPermissive,
+        )
+        .unwrap();
+    coord_r.restore_resumed_dp_attempt(&resumed).unwrap();
+
+    // Still premature after restart -> fail closed!
+    assert!(matches!(
+        coord_r.finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
+            &mut ctrl_r,
+            &aid,
+            premature_clock,
+            Some(&mut opt_r),
+            Some(&NoopFitness),
+            &mut sess_r,
+            1_210,
+        ),
+        Err(RoundError::DpCollectionCutoffNotReached {
+            clock_epoch_id: 7,
+            now_unix_secs: 5_199,
+            deadline_unix_secs: 5_200,
+        })
+    ));
+    assert_eq!(ctrl_r.tip().unwrap().spend_sequence, 0);
+
+    // Exact cutoff reached (`now = 5_200`) -> succeeds cleanly with exactly 1 debit!
+    let _ = coord_r
+        .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
+            &mut ctrl_r,
+            &aid,
+            clock_at_cutoff(valid_cutoff),
+            Some(&mut opt_r),
+            Some(&NoopFitness),
+            &mut sess_r,
+            1_220,
+        )
+        .unwrap();
+    assert_eq!(ctrl_r.tip().unwrap().spend_sequence, 1);
+    assert_eq!(ctrl_r.tip().unwrap().state, DpAttemptStateV1::Committed);
+    assert_eq!(opt_r.step_count, 1);
+    assert_eq!(read_committed_head_v1(&run_dir).unwrap().round_id, 1);
+    assert_eq!(
+        read_validated_dp_ledger_v2(&run_dir)
+            .unwrap()
+            .entries_v2
+            .len(),
+        1
+    );
+    drop(ctrl_r);
+    drop(coord_r);
+    drop(sess_r);
+
+    // 6. `[B-3]` Restart after `DebitDurable` crash (`SpentAbandoned` -> `AbandonedNeedsFreshAttempt`):
+    //    `recover_and_reconcile` MUST rehydrate frozen `authorized_round_cutoff_policies` from the
+    //    verified signed journal so a restarted controller retrying Round 1 WITHOUT re-calling
+    //    `authorize_round_cutoff_policy` STILL rejects a shortened cutoff or mismatched epoch!
+    {
+        let bdir_b3 = base.join("b3_bundle");
+        let adir_b3 = base.join("b3_authority");
+        let andir_b3 = base.join("b3_anchor");
+        let run_b3 = RunId::from_bytes([154u8; 16]);
+        let creds_b3 = DpAuthorityCredentialsV1::from_master_seed([155u8; 32]).unwrap();
+        let (mut sess_b3, mut coord_b3, rdir_b3) = init_certified_bundle_and_coord(
+            &bdir_b3,
+            run_b3,
+            &peers,
+            dp_profile,
+            1.0,
+            UpdateKindV1::GradientV1,
+            None,
+        );
+        let store_b3 = FileDpAuthorityStoreV1::open_exclusive(&adir_b3, &rdir_b3).unwrap();
+        let anchor_b3 =
+            FileDpSpendAnchorStoreV1::open_disjoint(&andir_b3, &rdir_b3, &adir_b3).unwrap();
+        let mut ctrl_b3 = DpAttemptControllerV1::new(
+            store_b3,
+            anchor_b3,
+            creds_b3.clone(),
+            CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+        );
+        ctrl_b3
+            .configure_genesis(
+                [156u8; 32],
+                run_b3,
+                dp_profile,
+                1.0,
+                DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+                &coord_b3.parent_digest().to_hex(),
+                None,
+                1_000,
+            )
+            .unwrap();
+        ctrl_b3
+            .authorize_round_cutoff_policy(
+                1,
+                DpAuthorizedCutoffPolicyV1 {
+                    clock_epoch_id: 7,
+                    min_deadline_unix_secs: 5_000,
+                },
+            )
+            .unwrap();
+        let aid_b3 = coord_b3
+            .begin_dp_attempt_with_authority(&mut ctrl_b3, valid_cutoff, None, &sess_b3, 1_100)
+            .unwrap();
+        ctrl_b3.set_fault_hook(Some(DpAuthorityFaultHookV1::FailAfterDebitBeforeSanitized));
+        let mut opt_b3 = CountingOptimizer::new(0.1);
+        assert!(coord_b3
+            .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
+                &mut ctrl_b3,
+                &aid_b3,
+                clock_at_cutoff(valid_cutoff),
+                Some(&mut opt_b3),
+                Some(&NoopFitness),
+                &mut sess_b3,
+                1_150,
+            )
+            .is_err());
+        drop(ctrl_b3);
+        drop(coord_b3);
+        drop(sess_b3);
+
+        // Restart cleanly WITHOUT calling `authorize_round_cutoff_policy`:
+        let sess_b3_r = DataOpsSession::open(
+            &rdir_b3,
+            ArtifactWriteProfile::default(),
+            LockAcquisitionPolicy::FailFast,
+        )
+        .unwrap();
+        let mut opt_b3_r = CountingOptimizer::new(0.1);
+        let mut coord_b3_r = SwarmRoundCoordinator::resume_exact_training_state(
+            make_dp_config(&peers, UpdateKindV1::GradientV1),
+            LinearModel::new(2, 1).unwrap(),
+            Some(&mut opt_b3_r),
+            &sess_b3_r,
+            &TrustPolicy::LegacyPermissive,
+        )
+        .unwrap();
+        coord_b3_r
+            .configure_certified_dp_fedavg_bound_to_authority(
+                &rdir_b3,
+                dp_profile,
+                1.0,
+                &TrustPolicy::LegacyPermissive,
+            )
+            .unwrap();
+        let store_b3_r = FileDpAuthorityStoreV1::open_exclusive(&adir_b3, &rdir_b3).unwrap();
+        let anchor_b3_r =
+            FileDpSpendAnchorStoreV1::open_disjoint(&andir_b3, &rdir_b3, &adir_b3).unwrap();
+        let mut ctrl_b3_r = DpAttemptControllerV1::new(
+            store_b3_r,
+            anchor_b3_r,
+            creds_b3,
+            CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
+        );
+        let outcome = ctrl_b3_r
+            .recover_and_reconcile(
+                &peer_ids,
+                Some(&rdir_b3),
+                &TrustPolicy::LegacyPermissive,
+                1_200,
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(_)
+        ));
+        // Forged shortened cutoff (100 < 5_000) MUST STILL fail closed on retried Round 1!
+        assert!(matches!(
+            coord_b3_r.begin_dp_attempt_with_authority(
+                &mut ctrl_b3_r,
+                DpCollectionCutoffV1 {
+                    clock_epoch_id: 7,
+                    deadline_unix_secs: 100,
+                },
+                None,
+                &sess_b3_r,
+                1_210,
+            ),
+            Err(RoundError::DpCollectionCutoffBeforeAuthorizedMinimum {
+                clock_epoch_id: 7,
+                min_deadline_unix_secs: 5_000,
+                requested_deadline_unix_secs: 100,
+            })
+        ));
+        // Trying to weaken the frozen policy via `authorize_round_cutoff_policy` MUST also fail!
+        assert!(ctrl_b3_r
+            .authorize_round_cutoff_policy(
+                1,
+                DpAuthorizedCutoffPolicyV1 {
+                    clock_epoch_id: 7,
+                    min_deadline_unix_secs: 100,
+                },
+            )
+            .is_err());
+        // Valid cutoff `>= 5_000` succeeds cleanly!
+        let _ = coord_b3_r
+            .begin_dp_attempt_with_authority(&mut ctrl_b3_r, valid_cutoff, None, &sess_b3_r, 1_220)
+            .unwrap();
+    }
+
+    // 7. `[H-2]` Standalone `begin_dp_poisson_round_with_cutoff_os_rng_v1` + premature
+    //    `finalize_round` MUST enforce cutoff unconditionally under BOTH `q = 1.0` AND `q = 0.5`!
+    for (idx, q_val) in [1.0f64, 0.5f64].into_iter().enumerate() {
+        let (mut sess_s, mut coord_s, rdir_s) = init_certified_bundle_and_coord(
+            &base.join(format!("standalone_cutoff_q_{idx}")),
+            RunId::from_bytes([157 + idx as u8; 16]),
+            &peers,
+            dp_profile,
+            q_val,
+            UpdateKindV1::GradientV1,
+            None,
+        );
+        let standalone_cutoff = DpCollectionCutoffV1 {
+            clock_epoch_id: 1,
+            deadline_unix_secs: 5_000,
+        };
+        let _ = coord_s
+            .begin_dp_poisson_round_with_cutoff_os_rng_v1(standalone_cutoff)
+            .unwrap();
+        let mut opt_s = CountingOptimizer::new(0.1);
+        // Premature timestamp (4_999 s < 5_000 s) MUST fail closed with zero DP ledger debit!
+        assert!(matches!(
+            coord_s.finalize_round(
+                &[],
+                Some(&mut opt_s),
+                Some(&NoopFitness),
+                &mut sess_s,
+                4_999 * 1_000_000_000,
+            ),
+            Err(RoundError::DpCollectionCutoffNotReached {
+                clock_epoch_id: 1,
+                now_unix_secs: 4_999,
+                deadline_unix_secs: 5_000,
+            })
+        ));
+        assert_eq!(
+            read_validated_dp_ledger_v2(&rdir_s)
+                .unwrap()
+                .entries_v2
+                .len(),
+            0
+        );
+        // At cutoff (`5_000 s`) -> succeeds cleanly!
+        let _ = coord_s
+            .finalize_round(
+                &[],
+                Some(&mut opt_s),
+                Some(&NoopFitness),
+                &mut sess_s,
+                5_000 * 1_000_000_000,
+            )
+            .unwrap();
+        assert_eq!(
+            read_validated_dp_ledger_v2(&rdir_s)
+                .unwrap()
+                .entries_v2
+                .len(),
+            1
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `[CT-EQ-01]` & `[AF-1]` Integration Regression:
+/// Verifies `SparseBeaconRevealV1::verify` (backed by `subtle::ConstantTimeEq`) accepts exact
+/// hash-lock matches and rejects 1-bit mismatches, AND verifies live authority-backed rounds write
+/// `STDPENC2` envelopes exclusively to disk (never `STDPENC1`).
+#[test]
+fn t_ct_eq_01_sparse_beacon_hashlock_and_authority_stdpenc2_on_disk() {
+    let swarm_id = [0x12u8; 16];
+    let run_id = RunId::from_bytes([0x34u8; 16]);
+    let round_id = 3u64;
+    let beacon_r = [0x56u8; 32];
+    let context_digest = [0x78u8; 32];
+    let commitments_root = [0x9au8; 32];
+
+    let commitment_digest =
+        SparseBeaconPolicyV1::precommit_digest(&swarm_id, run_id, round_id, &beacon_r);
+    let policy = SparseBeaconPolicyV1::PrecommittedHashLock { commitment_digest };
+    let valid_reveal = SparseBeaconRevealV1 {
+        beacon_r,
+        signature: None,
+    };
+    valid_reveal
+        .verify(
+            &policy,
+            &swarm_id,
+            run_id,
+            round_id,
+            &context_digest,
+            &commitments_root,
+        )
+        .expect("exact precommitted hashlock must verify");
+
+    let mut bad_beacon = beacon_r;
+    bad_beacon[31] ^= 0x01;
+    let invalid_reveal = SparseBeaconRevealV1 {
+        beacon_r: bad_beacon,
+        signature: None,
+    };
+    assert!(invalid_reveal
+        .verify(
+            &policy,
+            &swarm_id,
+            run_id,
+            round_id,
+            &context_digest,
+            &commitments_root,
+        )
+        .is_err());
+
+    // Verify live authority-backed round writes `STDPENC2` on disk.
+    let base = unique_test_dir("af1_live_stdpenc2");
+    let bdir = base.join("bundle");
+    let adir = base.join("authority");
+    let andir = base.join("anchor");
+    let peers = make_cohort(4);
+    let dp_profile = certified_dp_profile(20.0);
+    let creds = DpAuthorityCredentialsV1::from_master_seed([161u8; 32]).unwrap();
+    let cutoff = DpCollectionCutoffV1 {
+        clock_epoch_id: 1,
+        deadline_unix_secs: 2_000,
+    };
+    let (sess, mut coord, run_dir) = init_certified_bundle_and_coord(
+        &bdir,
+        run_id,
+        &peers,
+        dp_profile,
+        1.0,
+        UpdateKindV1::GradientV1,
+        None,
+    );
+    let store = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+    let anchor = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+    let mut ctrl = DpAttemptControllerV1::new(
+        store,
+        anchor,
+        creds,
+        CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+    );
+    assert_eq!(
+        &ctrl.cipher_capabilities().write_format_magic,
+        PRIVATE_BLOB_MAGIC_V2
+    );
+    ctrl.configure_genesis(
+        [162u8; 32],
+        run_id,
+        dp_profile,
+        1.0,
+        DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+        &coord.parent_digest().to_hex(),
+        None,
+        1_000,
+    )
+    .unwrap();
+    let aid = coord
+        .begin_dp_attempt_with_authority(&mut ctrl, cutoff, None, &sess, 1_100)
+        .unwrap();
+    let s0 = onboard_peer_v2(&mut coord, &peers[0], 1, 20, 100);
+    let d0 = build_signed_dense_delivery(
+        &coord,
+        &peers[0],
+        s0,
+        1,
+        1,
+        1,
+        coord.parent_digest(),
+        PayloadKindV1::GradientV1,
+        &[0.1, -0.2, 0.3],
+        101,
+    );
+    let _ = coord
+        .submit_verified_delivery_with_authority(
+            &mut ctrl,
+            &aid,
+            &d0,
+            DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+            101,
+            1_110,
+        )
+        .unwrap();
+
+    // Every on-disk encrypted blob file under `<authority_dir>/blobs` MUST carry `STDPENC2` magic!
+    let mut blob_count = 0usize;
+    for entry in fs::read_dir(adir.join("blobs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("enc") {
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(
+                &bytes[..8],
+                PRIVATE_BLOB_MAGIC_V2,
+                "live authority blob {} must use STDPENC2",
+                path.display()
+            );
+            blob_count += 1;
+        }
+    }
+    assert!(blob_count >= 2, "expected cohort + update STDPENC2 blobs");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `[M-1]`, `[M-2]`, & `[L-3]` Round 2 Adversarial Regressions:
+/// - `[M-1]` Direct 3-stage `commit_prepared_submission` fails closed with `DpAuthorityRequired`
+///   BEFORE mutating `self.replay`, so retrying the exact signed wire frame via
+///   `submit_verified_delivery_with_authority` succeeds cleanly;
+/// - `[M-2]` Mid-round `configure_certified_dp_fedavg_bound_to_authority` fails closed BEFORE
+///   mutating `dp_accountant` or binding mode when a non-authority cohort is already active;
+/// - `[L-3]` `DpAttemptControllerV1::begin_attempt` fails closed when `round_id == 0`.
+#[test]
+fn t_17b3b_round2_commit_prepared_mid_round_bind_and_round_zero_begin_attempt() {
+    let base = unique_test_dir("r2_m1_m2_l3");
+    let peers = make_cohort(4);
+    let peer_ids: Vec<PeerId> = peers.iter().map(|p| p.peer_id).collect();
+    let dp_profile = certified_dp_profile(20.0);
+    let creds = DpAuthorityCredentialsV1::from_master_seed([165u8; 32]).unwrap();
+    let cutoff = DpCollectionCutoffV1 {
+        clock_epoch_id: 1,
+        deadline_unix_secs: 2_000,
+    };
+
+    // 1. `[M-1]` + `[L-3]` on a `PrivateAuthorityBound` coordinator:
+    {
+        let run_id = RunId::from_bytes([166u8; 16]);
+        let bdir = base.join("m1_bundle");
+        let adir = base.join("m1_auth");
+        let andir = base.join("m1_anchor");
+        let (sess, mut coord, run_dir) = init_certified_bundle_and_coord(
+            &bdir,
+            run_id,
+            &peers,
+            dp_profile,
+            1.0,
+            UpdateKindV1::GradientV1,
+            None,
+        );
+        coord.bind_certified_dp_authority().unwrap();
+        let store = FileDpAuthorityStoreV1::open_exclusive(&adir, &run_dir).unwrap();
+        let anchor = FileDpSpendAnchorStoreV1::open_disjoint(&andir, &run_dir, &adir).unwrap();
+        let mut ctrl = DpAttemptControllerV1::new(
+            store,
+            anchor,
+            creds,
+            CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+        );
+        ctrl.configure_genesis(
+            [167u8; 32],
+            run_id,
+            dp_profile,
+            1.0,
+            DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+            &coord.parent_digest().to_hex(),
+            None,
+            1_000,
+        )
+        .unwrap();
+
+        // `[L-3]` `begin_attempt(0, ...)` MUST fail closed with `InvalidStateTransition`!
+        let r0_err = ctrl
+            .begin_attempt(
+                0,
+                &peer_ids,
+                &coord.parent_digest().to_hex(),
+                None,
+                cutoff,
+                Some(&run_dir),
+                1_050,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                r0_err,
+                DpAuthorityError::InvalidStateTransition { ref actual, .. } if actual == "0"
+            ),
+            "expected round_id == 0 rejection, got {r0_err:?}"
+        );
+
+        let attempt_id = coord
+            .begin_dp_attempt_with_authority(&mut ctrl, cutoff, None, &sess, 1_100)
+            .unwrap();
+        let sid0 = onboard_peer_v2(&mut coord, &peers[0], 1, 21, 100);
+        let d0 = build_signed_dense_delivery(
+            &coord,
+            &peers[0],
+            sid0,
+            1,
+            1,
+            1,
+            coord.parent_digest(),
+            PayloadKindV1::GradientV1,
+            &[0.1, -0.2, 0.3],
+            101,
+        );
+
+        // Run Stage A -> Stage B -> Stage C directly on `commit_prepared_submission`:
+        let prepared = coord
+            .prepare_verified_delivery(&d0, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 101)
+            .unwrap();
+        let validated = coord
+            .expected_round_context()
+            .validate_sync_submission(prepared)
+            .unwrap();
+        assert!(matches!(
+            coord.commit_prepared_submission(validated),
+            Err(RoundError::DpAuthorityRequired)
+        ));
+        assert_eq!(coord.admitted_count(), 0);
+
+        // Retrying the exact same signed wire frame (same sequence=1) via the authority-backed
+        // entrypoint MUST succeed, proving `commit_prepared_submission` did NOT burn `self.replay`!
+        let decision = coord
+            .submit_verified_delivery_with_authority(
+                &mut ctrl,
+                &attempt_id,
+                &d0,
+                DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+                101,
+                1_110,
+            )
+            .expect("retry after rejected commit_prepared_submission must succeed cleanly");
+        assert!(matches!(decision, SubmissionDecision::Admitted { .. }));
+        assert_eq!(coord.admitted_count(), 1);
+    }
+
+    // 2. `[M-2]` Mid-round `configure_certified_dp_fedavg_bound_to_authority` MUST fail closed
+    //    BEFORE mutating `dp_accountant` or binding mode when a standalone cohort is active!
+    {
+        let run_id = RunId::from_bytes([168u8; 16]);
+        let bdir = base.join("m2_bundle");
+        let (_sess, mut coord, run_dir) = init_certified_bundle_and_coord(
+            &bdir,
+            run_id,
+            &peers,
+            dp_profile,
+            1.0,
+            UpdateKindV1::GradientV1,
+            None,
+        );
+        let _ = coord.begin_dp_poisson_round_os_rng_v1().unwrap();
+        let gen_before = coord.coordinator_generation();
+        let alt_profile = certified_dp_profile(50.0);
+
+        for attempt_profile in [dp_profile, alt_profile] {
+            let err = coord
+                .configure_certified_dp_fedavg_bound_to_authority(
+                    &run_dir,
+                    attempt_profile,
+                    1.0,
+                    &TrustPolicy::LegacyPermissive,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, RoundError::DpAuthority(_)),
+                "expected mid-round bind rejection, got {err:?}"
+            );
+            assert_eq!(
+                coord.dp_authority_binding_mode(),
+                DpAuthorityBindingModeV1::StandaloneLegacy
+            );
+            assert_eq!(coord.coordinator_generation(), gen_before);
+            assert_eq!(
+                coord.dp_accountant().map(|a| a.profile()),
+                Some(&dp_profile)
+            );
+        }
     }
 
     let _ = fs::remove_dir_all(&base);

@@ -39,6 +39,7 @@ serde = { workspace = true }
 postcard = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
 
 # no_std compatible random
 rand_core = { version = "0.6", default-features = false }

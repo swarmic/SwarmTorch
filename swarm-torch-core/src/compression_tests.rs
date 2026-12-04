@@ -633,3 +633,74 @@ fn sparse_round_context_verifier_and_bandwidth_report_enforce_common_support() {
         report.total_two_phase_wire_bytes
     );
 }
+
+#[test]
+fn wave17b3b_classic_residual_atomic_on_error_and_single_build_commit_and_open() {
+    let mut comp =
+        ClassicResidualCompressor::new(4, CompressionMethod::TopK { k_ratio: 0.5 }).unwrap();
+    let _ = comp.compress_step(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let snapshot = comp.residual().to_vec();
+    assert_eq!(
+        comp.compress_step(&[1.0, f32::NAN, 1.0, 1.0]).unwrap_err(),
+        CompressionError::NonFiniteValue
+    );
+    assert_eq!(comp.residual(), snapshot.as_slice());
+
+    let vec = alloc::vec![0.25f32, -0.5, 1.5, -2.0, 0.75, 0.0, -1.25, 3.0];
+    let seed = [0x42u8; 32];
+    let (c1, p1, o1) = PreSeedVectorCommitmentV1::commit_and_open(
+        &vec,
+        3,
+        seed,
+        SharedSeedScalingProfile::UnscaledProjectionV1,
+    )
+    .unwrap();
+    let c2 = PreSeedVectorCommitmentV1::commit(&vec).unwrap();
+    let (p2, o2) = c2
+        .open_for_seed(
+            &vec,
+            3,
+            seed,
+            SharedSeedScalingProfile::UnscaledProjectionV1,
+        )
+        .unwrap();
+    assert_eq!(c1, c2);
+    assert_eq!(p1, p2);
+    assert_eq!(o1, o2);
+    assert!(verify_shared_seed_openings_v1(&c1, &p1, &o1).is_ok());
+
+    // Verify `SharedSeedResidualCompressor::finalize_with_seed` rejects non-finite `pre_seed_u`
+    // without mutating internal residual state (`L-1` / `M-05`).
+    let mut ss_comp = SharedSeedResidualCompressor::new(4, 2).unwrap();
+    let (pre_seed_u, comm_ss) = ss_comp
+        .prepare_pre_seed_vector(&[1.0, 2.0, 3.0, 4.0])
+        .unwrap();
+    let ss_res_before = ss_comp.residual().to_vec();
+    let mut bad_u = pre_seed_u;
+    bad_u[1] = f32::INFINITY;
+    assert_eq!(
+        ss_comp
+            .finalize_with_seed(&bad_u, &comm_ss, seed)
+            .unwrap_err(),
+        CompressionError::NonFiniteValue
+    );
+    assert_eq!(ss_comp.residual(), ss_res_before.as_slice());
+
+    // Exercise `ClassicResidualCompressor` atomic residual preservation on non-finite overflow
+    // (`u = g + r` overflows `f32::MAX` after a non-zero quantized residual accumulates) and `NaN`.
+    let mut q_comp =
+        ClassicResidualCompressor::new(2, CompressionMethod::Quantized { scale: 2.0e36 }).unwrap();
+    let _ = q_comp.compress_step(&[1.5e36, -1.5e36]).unwrap();
+    let q_snapshot = q_comp.residual().to_vec();
+    assert_eq!(q_snapshot, vec![1.5e36, -1.5e36]);
+    assert_eq!(
+        q_comp.compress_step(&[f32::MAX, -f32::MAX]).unwrap_err(),
+        CompressionError::NonFiniteValue
+    );
+    assert_eq!(q_comp.residual(), q_snapshot.as_slice());
+    assert_eq!(
+        q_comp.compress_step(&[f32::NAN, 0.0]).unwrap_err(),
+        CompressionError::NonFiniteValue
+    );
+    assert_eq!(q_comp.residual(), q_snapshot.as_slice());
+}

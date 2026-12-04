@@ -130,7 +130,7 @@ pub struct SwarmConfig {
     pub convergence_threshold: f32,
 }
 
-/// SwarmConfig validation error (M-13).
+/// SwarmConfig validation error (M-13, F2-A).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SwarmConfigError {
     /// `max_rounds` must be non-zero.
@@ -139,6 +139,10 @@ pub enum SwarmConfigError {
     ConvergenceThresholdNotFinite,
     /// `convergence_threshold` must be non-negative.
     ConvergenceThresholdNegative,
+    /// `topology` failed invariant validation (e.g., zero or oversized fanout/layers).
+    InvalidTopology(swarm_torch_core::algorithms::TopologyError),
+    /// `aggregation` failed hyperparameter validation (e.g., NaN or out-of-range threshold).
+    InvalidAggregation(swarm_torch_core::Error),
 }
 
 impl std::fmt::Display for SwarmConfigError {
@@ -151,6 +155,8 @@ impl std::fmt::Display for SwarmConfigError {
             Self::ConvergenceThresholdNegative => {
                 write!(f, "convergence_threshold must be non-negative")
             }
+            Self::InvalidTopology(err) => write!(f, "invalid topology: {err}"),
+            Self::InvalidAggregation(err) => write!(f, "invalid aggregation: {err:?}"),
         }
     }
 }
@@ -158,7 +164,7 @@ impl std::fmt::Display for SwarmConfigError {
 impl std::error::Error for SwarmConfigError {}
 
 impl SwarmConfig {
-    /// Validate configuration.
+    /// Validate configuration invariants including `topology` and `aggregation` (`M-13`, `F2-A`).
     pub fn validate(&self) -> std::result::Result<(), SwarmConfigError> {
         if self.max_rounds == 0 {
             return Err(SwarmConfigError::MaxRoundsZero);
@@ -169,6 +175,12 @@ impl SwarmConfig {
         if self.convergence_threshold < 0.0 {
             return Err(SwarmConfigError::ConvergenceThresholdNegative);
         }
+        self.topology
+            .validate()
+            .map_err(SwarmConfigError::InvalidTopology)?;
+        self.aggregation
+            .validate()
+            .map_err(SwarmConfigError::InvalidAggregation)?;
         Ok(())
     }
 }
@@ -325,5 +337,38 @@ mod tests {
             .convergence_threshold(0.001)
             .try_build();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn try_build_rejects_invalid_topology_and_aggregation() {
+        assert!(matches!(
+            SwarmCluster::builder()
+                .topology(Topology::gossip(0))
+                .try_build(),
+            Err(SwarmConfigError::InvalidTopology(_))
+        ));
+        assert!(matches!(
+            SwarmCluster::builder()
+                .topology(Topology::hierarchical(99))
+                .try_build(),
+            Err(SwarmConfigError::InvalidTopology(_))
+        ));
+        assert!(matches!(
+            SwarmCluster::builder()
+                .consensus(RobustAggregation::TrimmedMean {
+                    trim_ratio: f32::NAN
+                })
+                .try_build(),
+            Err(SwarmConfigError::InvalidAggregation(_))
+        ));
+        assert!(matches!(
+            SwarmCluster::builder()
+                .consensus(RobustAggregation::CenteredClipping {
+                    tau: -1.0,
+                    max_iterations: 0
+                })
+                .try_build(),
+            Err(SwarmConfigError::InvalidAggregation(_))
+        ));
     }
 }

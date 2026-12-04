@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.aes-gcm]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "0.10.3"
+notes = "Wave 17 (17B-3b / AF-1 A1) first-party registry inspection of aes-gcm 0.10.3 (MIT OR Apache-2.0, MSRV 1.56, RustCrypto NCC Group Dec 2019 / Feb 2020 implementation lineage review): verified decrypt_in_place_detached checks tag via subtle::ConstantTimeEq before applying CTR keystream (RUSTSEC-2023-0096 patched) and zeroizes ghash_key under zeroize feature; aes/ghash/polyval zeroize unified explicitly; residual polyval 0.6.2 ManuallyDrop state remanence tracked in exemption-rationale.md"
+
 [[audits.ed25519-dalek]]
 who = "swarmic <swarmflow.io@gmail.com>"
 criteria = "safe-to-deploy"
@@ -18,6 +24,12 @@ who = "swarmic <swarmflow.io@gmail.com>"
 criteria = "safe-to-deploy"
 version = "0.2.17"
 notes = "Wave 16 (16A-2 / ST-02) first-party registry inspection of getrandom 0.2.17 (MIT OR Apache-2.0, Rust 2018; BCryptGenRandom on Windows, SYS_getrandom/urandom on Linux, getentropy on macOS/BSD, EINTR-retrying exact fills; zero new transitive crates beyond already-locked cfg-if/libc/wasi)"
+
+[[audits.hkdf]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "0.12.4"
+notes = "Wave 17 (17B-3b / AF-1 A1) first-party registry inspection of hkdf 0.12.4 (MIT OR Apache-2.0, #![no_std], #![forbid(unsafe_code)], MSRV 1.56): verified RFC 5869 HKDF-Extract(salt, IKM) and HKDF-Expand(PRK, info, L) length checks; dependency-internal HMAC/PRK/output temporary remanence explicitly tracked in exemption-rationale.md"
 
 [[audits.portable-atomic]]
 who = "swarmic <swarmflow.io@gmail.com>"

@@ -4166,7 +4166,9 @@ fn st15_verify_committed_head_rejects_newline_tail_snapshot_tamper_symlink_manif
     if d_ok {
         let mut m_json: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        m_json["signature"] = serde_json::Value::Null;
+        // Drop the (now stale) signature block entirely: `"signature": null` is schema-invalid
+        // under the canonical manifest parser (`M-06`) and would mask the symlink check below.
+        m_json.as_object_mut().unwrap().remove("signature");
         let mut entries_arr = m_json["entries"].as_array().cloned().unwrap();
         let mut extra = entries_arr[0].clone();
         extra["path"] = serde_json::Value::String("datasets/escape_dangling".to_string());
@@ -4993,4 +4995,1246 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     assert!(!raw_ledger.contains("sampled_cohort"));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+// -------------------------------------------------------------------------
+// Wave 17B-4a-1 (M-06): canonical original-byte manifest parser, root-only manifest
+// self-exclusion, and Draft 2020-12 `$ref` sibling + depth semantics.
+// -------------------------------------------------------------------------
+
+/// Compact single-line re-encoding of the on-disk manifest, used as a base for raw-byte variants.
+fn m06_compact_manifest_string(bundle: &RunArtifactBundle) -> String {
+    let raw = fs::read(bundle.run_dir().join("manifest.json")).unwrap();
+    let manifest = super::bundle::parse_manifest_v1_bytes(&raw).unwrap();
+    serde_json::to_string(&manifest).unwrap()
+}
+
+/// Replace the first occurrence of `anchor` in `base` (the anchor must exist).
+fn m06_inject(base: &str, anchor: &str, replacement: &str) -> String {
+    assert!(
+        base.contains(anchor),
+        "anchor {anchor} must exist in manifest"
+    );
+    base.replacen(anchor, replacement, 1)
+}
+
+/// Schema whose root `$ref` starts a chain of exactly `hops` nested `$ref` resolutions.
+fn m06_ref_chain_schema(hops: usize) -> String {
+    let mut defs = serde_json::Map::new();
+    for i in 1..hops {
+        defs.insert(
+            format!("d{i}"),
+            serde_json::json!({ "$ref": format!("#/$defs/d{}", i + 1) }),
+        );
+    }
+    defs.insert(
+        format!("d{hops}"),
+        serde_json::json!({ "type": "integer", "minimum": 0 }),
+    );
+    serde_json::json!({
+        "$schema": schema_check::JSON_SCHEMA_DRAFT_2020_12,
+        "$id": "https://swarmtorch.dev/schemas/v1/t_ref_chain.schema.json",
+        "$ref": "#/$defs/d1",
+        "$defs": defs,
+    })
+    .to_string()
+}
+
+#[test]
+fn t_schema_check_raw_manifest_and_ref_siblings() {
+    use super::bundle::parse_manifest_v1_bytes;
+    use schema_check::{
+        validate_json_bytes_against_schema, validate_verified_bundle_schemas,
+        JSON_SCHEMA_DRAFT_2020_12,
+    };
+    use swarm_torch_core::crypto::KeyPair;
+
+    // 1. `$ref` is evaluated alongside its sibling keywords (Draft 2020-12 §8.2.3.1).
+    let sibling_schema = serde_json::json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "$id": "https://swarmtorch.dev/schemas/v1/t_ref_siblings.schema.json",
+        "$ref": "#/$defs/Base",
+        "required": ["b"],
+        "properties": {
+            "name": { "$ref": "#/$defs/Short", "minLength": 3, "pattern": "^[a-z]+$" }
+        },
+        "$defs": {
+            "Base": { "type": "object", "required": ["a"] },
+            "Short": { "type": "string", "maxLength": 8 }
+        }
+    })
+    .to_string();
+    validate_json_bytes_against_schema(br#"{"a":1,"b":2,"name":"abcd"}"#, &sibling_schema)
+        .expect("instance satisfying both the $ref target and its siblings must pass");
+    let sibling_cases: [(&str, &str); 6] = [
+        (r#"{"a":1,"b":2,"name":"ab"}"#, "sibling minLength"),
+        (r#"{"a":1,"b":2,"name":"ABCD"}"#, "sibling pattern"),
+        (
+            r#"{"a":1,"b":2,"name":"abcdefghij"}"#,
+            "$ref target maxLength",
+        ),
+        (r#"{"a":1,"b":2,"name":5}"#, "$ref target type"),
+        (r#"{"a":1,"name":"abcd"}"#, "root sibling required"),
+        (r#"{"b":2,"name":"abcd"}"#, "root $ref target required"),
+    ];
+    for (instance, why) in sibling_cases {
+        assert!(
+            validate_json_bytes_against_schema(instance.as_bytes(), &sibling_schema).is_err(),
+            "{why} must be enforced alongside $ref for {instance}"
+        );
+    }
+    let non_string_ref = serde_json::json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "$id": "https://swarmtorch.dev/schemas/v1/t_ref_non_string.schema.json",
+        "$ref": 7
+    })
+    .to_string();
+    let err = validate_json_bytes_against_schema(b"1", &non_string_ref).unwrap_err();
+    assert!(err.message.contains("$ref must be a string"), "{err}");
+
+    // 2. The bundle schema check validates the ORIGINAL verified manifest bytes.
+    let base = temp_dir("t_schema_check_raw_manifest");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xD0; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let signer = KeyPair::from_seed([0xD1; 32]).unwrap();
+    bundle.finalize_signed_manifest(&signer).unwrap();
+    let on_disk = fs::read(bundle.run_dir().join("manifest.json")).unwrap();
+    let verified = bundle
+        .verify_and_load(&TrustPolicy::strict_with_key(*signer.public_key()))
+        .unwrap();
+    assert_eq!(verified.manifest_bytes(), on_disk.as_slice());
+    assert_ne!(
+        verified.manifest_bytes(),
+        serde_json::to_vec(verified.manifest()).unwrap().as_slice(),
+        "schema check input must be the raw pretty bytes, not a compact re-serialization"
+    );
+    validate_verified_bundle_schemas(&verified)
+        .expect("bundled v1 schemas must still validate a fresh signed bundle");
+
+    // 3. The canonical parser rejects raw shapes that bare `serde` derive would accept.
+    let run_hex = run_id.to_string();
+    let seq_form = format!(r#"[1,"{run_hex}","sha256",[]]"#);
+    assert!(
+        serde_json::from_str::<ManifestV1>(&seq_form).is_ok(),
+        "serde derive accepts a sequence-encoded struct (parser differential)"
+    );
+    let err = parse_manifest_v1_bytes(seq_form.as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("expected type"), "{err}");
+
+    let null_signature = format!(
+        r#"{{"schema_version":1,"run_id":"{run_hex}","hash_algo":"sha256","entries":[],"signature":null}}"#
+    );
+    assert!(serde_json::from_str::<ManifestV1>(&null_signature).is_ok());
+    let err = parse_manifest_v1_bytes(null_signature.as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("$.signature"), "{err}");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m06_manifest_parser_rejects_duplicate_keys_at_top_entry_and_signature_levels() {
+    use super::bundle::parse_manifest_v1_bytes;
+    use crate::mcp_inspector::McpInspectorServerV1;
+    use swarm_torch_core::crypto::KeyPair;
+
+    let base = temp_dir("m06_duplicate_keys");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xD2; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let signer = KeyPair::from_seed([0xD3; 32]).unwrap();
+    bundle.finalize_signed_manifest(&signer).unwrap();
+    let strict = TrustPolicy::strict_with_key(*signer.public_key());
+    let manifest_path = bundle.run_dir().join("manifest.json");
+    let mcp =
+        McpInspectorServerV1::strict_with_key(bundle.run_dir(), *signer.public_key()).unwrap();
+    let mcp_list = r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#;
+
+    // Positive control: a compact re-encoding of the signed manifest verifies at every consumer.
+    let compact = m06_compact_manifest_string(&bundle);
+    fs::write(&manifest_path, &compact).unwrap();
+    bundle.verify_and_load(&strict).unwrap();
+    crate::report::load_report_strict(bundle.run_dir(), &strict).unwrap();
+    let ok: serde_json::Value =
+        serde_json::from_str(&mcp.handle_jsonrpc_line(mcp_list).unwrap()).unwrap();
+    assert!(ok.get("result").is_some(), "positive MCP control: {ok}");
+
+    let zero_hash = "0".repeat(64);
+    let cases = [
+        (
+            "top-level",
+            m06_inject(
+                &compact,
+                r#""hash_algo":"sha256""#,
+                r#""hash_algo":"sha256","hash_algo":"sha256""#,
+            ),
+        ),
+        (
+            "top-level escaped member name",
+            m06_inject(
+                &compact,
+                r#""hash_algo":"sha256""#,
+                r#""hash_algo":"sha256","hash\u005falgo":"sha256""#,
+            ),
+        ),
+        (
+            "entry",
+            m06_inject(&compact, r#""path":"#, r#""path":"shadow.bin","path":"#),
+        ),
+        (
+            "signature",
+            m06_inject(
+                &compact,
+                r#""entries_hash":"#,
+                &format!(r#""entries_hash":"{zero_hash}","entries_hash":"#),
+            ),
+        ),
+    ];
+    for (level, variant) in &cases {
+        let err = parse_manifest_v1_bytes(variant.as_bytes())
+            .expect_err("duplicate keys must be rejected by the canonical parser");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{level}");
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "{level}: {err}"
+        );
+
+        fs::write(&manifest_path, variant).unwrap();
+        let err = bundle
+            .verify_and_load(&strict)
+            .expect_err("duplicate-key manifest must fail strict verification");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{level}: {err}");
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "{level}: {err}"
+        );
+        assert!(bundle.validate_manifest().is_err(), "{level}");
+        let err = crate::report::load_report_strict(bundle.run_dir(), &strict).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "{level}: {err}"
+        );
+        let resp: serde_json::Value =
+            serde_json::from_str(&mcp.handle_jsonrpc_line(mcp_list).unwrap()).unwrap();
+        assert_eq!(resp["error"]["code"], -32001, "{level}: {resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("duplicate JSON object key"),
+            "{level}: {resp}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m06_manifest_parser_rejects_unknown_fields_at_top_entry_and_signature_levels() {
+    use super::bundle::parse_manifest_v1_bytes;
+    use swarm_torch_core::crypto::KeyPair;
+
+    let base = temp_dir("m06_unknown_fields");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xD4; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let signer = KeyPair::from_seed([0xD5; 32]).unwrap();
+    bundle.finalize_signed_manifest(&signer).unwrap();
+    let strict = TrustPolicy::strict_with_key(*signer.public_key());
+    let manifest_path = bundle.run_dir().join("manifest.json");
+    let compact = m06_compact_manifest_string(&bundle);
+
+    // The Ed25519 signature covers only `entries_hash`, so before `M-06` these signed manifests
+    // with smuggled members verified under `TrustPolicy::Strict`.
+    let cases = [
+        (
+            "top-level",
+            m06_inject(
+                &compact,
+                r#""hash_algo":"sha256""#,
+                r#""hash_algo":"sha256","x_extra":1"#,
+            ),
+            "x_extra",
+        ),
+        (
+            "entry",
+            m06_inject(&compact, r#""path":"#, r#""mode":"0644","path":"#),
+            "mode",
+        ),
+        (
+            "signature",
+            m06_inject(
+                &compact,
+                r#""entries_hash":"#,
+                r#""key_id":"k1","entries_hash":"#,
+            ),
+            "key_id",
+        ),
+    ];
+    for (level, variant, field) in &cases {
+        let needle = format!("unexpected additional property '{field}'");
+        let err = parse_manifest_v1_bytes(variant.as_bytes()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{level}");
+        assert!(err.to_string().contains(&needle), "{level}: {err}");
+        // Defense in depth: the typed contract also denies unknown fields.
+        assert!(
+            serde_json::from_str::<ManifestV1>(variant).is_err(),
+            "{level}"
+        );
+
+        fs::write(&manifest_path, variant).unwrap();
+        let err = bundle.verify_and_load(&strict).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{level}: {err}");
+        assert!(err.to_string().contains(&needle), "{level}: {err}");
+        assert!(bundle.validate_manifest().is_err(), "{level}");
+    }
+
+    // Restoring the canonical bytes verifies again (no persistent state was mutated).
+    fs::write(&manifest_path, &compact).unwrap();
+    bundle.verify_and_load(&strict).unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m06_verify_committed_head_routes_active_and_archived_manifests_through_canonical_parser() {
+    use super::bundle::parse_manifest_v1_bytes;
+    use crate::coordinator::{
+        RoundCoordinatorConfig, SwarmRoundCoordinator, UpdateKindV1, WeightingPolicyV1,
+    };
+    use sha2::{Digest, Sha256};
+    use swarm_torch_core::aggregation::RobustAggregation;
+    use swarm_torch_core::crypto::KeyPair;
+    use swarm_torch_models::simple::LinearModel;
+
+    let base = temp_dir("m06_committed_head_manifest");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xD6; 16]);
+    let signer = KeyPair::from_seed([0xD7; 32]).unwrap();
+    let strict = TrustPolicy::strict_with_key(*signer.public_key());
+
+    let mut session = DataOpsSession::create(
+        &base,
+        run_id,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let run_dir = session.sink().bundle().run_dir().to_path_buf();
+    let peer = KeyPair::from_seed([0xD8; 32]).unwrap().peer_id();
+    let cfg = RoundCoordinatorConfig {
+        update_kind: UpdateKindV1::ModelDeltaV1 {
+            server_learning_rate: 1.0,
+        },
+        aggregation: RobustAggregation::FedAvg,
+        weighting_policy: WeightingPolicyV1::EqualPeerVote,
+        authorized_cohort: [peer].into_iter().collect(),
+        min_quorum: 1,
+        max_staleness: 0,
+        max_clock_skew_secs: 60,
+    };
+    let _coord = SwarmRoundCoordinator::initialize(
+        run_id,
+        cfg,
+        LinearModel::new(1, 1).unwrap(),
+        &mut session,
+        1_000,
+    )
+    .unwrap();
+    drop(session);
+
+    let bundle = RunArtifactBundle::open(&run_dir).unwrap();
+    bundle.finalize_signed_manifest(&signer).unwrap();
+    let manifest_path = run_dir.join("manifest.json");
+    let pretty = fs::read(&manifest_path).unwrap();
+    let pin_head = |bytes: &[u8]| -> u64 {
+        let mut head = super::cas::read_committed_head_v1(&run_dir).unwrap();
+        head.manifest_sha256 = hex_lower(&Sha256::digest(bytes));
+        super::cas::write_committed_head_v1(&run_dir, &head).unwrap();
+        head.generation
+    };
+
+    // Positive control (active branch).
+    pin_head(&pretty);
+    bundle.verify_committed_head(&strict).unwrap();
+
+    let pretty_str = String::from_utf8(pretty.clone()).unwrap();
+    let duplicate = m06_inject(
+        &pretty_str,
+        r#""hash_algo": "sha256""#,
+        r#""hash_algo": "sha256", "hash_algo": "sha256""#,
+    );
+    let unknown = m06_inject(
+        &pretty_str,
+        r#""hash_algo": "sha256""#,
+        r#""hash_algo": "sha256", "x_extra": 1"#,
+    );
+    for (label, variant, needle) in [
+        ("duplicate", &duplicate, "duplicate JSON object key"),
+        ("unknown", &unknown, "unexpected additional property"),
+    ] {
+        // Active branch: the head pins the tampered bytes, so only the canonical parser rejects.
+        fs::write(&manifest_path, variant).unwrap();
+        let generation = pin_head(variant.as_bytes());
+        let err = bundle.verify_committed_head(&strict).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}: {err}");
+        assert!(err.to_string().contains(needle), "active {label}: {err}");
+
+        // Archived (crash-recovery) branch: the active manifest no longer matches the pin, the
+        // archived generation manifest does.
+        fs::write(&manifest_path, &pretty).unwrap();
+        super::cas::write_archived_generation_manifest_bytes(
+            &run_dir,
+            generation,
+            variant.as_bytes(),
+        )
+        .unwrap();
+        let err = bundle.verify_committed_head(&strict).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}: {err}");
+        assert!(err.to_string().contains(needle), "archived {label}: {err}");
+    }
+
+    // Positive control (archived branch): canonical archived bytes pinned, active bytes differ.
+    let generation = pin_head(&pretty);
+    super::cas::write_archived_generation_manifest_bytes(&run_dir, generation, &pretty).unwrap();
+    let compact = serde_json::to_vec(&parse_manifest_v1_bytes(&pretty).unwrap()).unwrap();
+    fs::write(&manifest_path, &compact).unwrap();
+    bundle
+        .verify_committed_head(&strict)
+        .expect("canonical archived manifest must verify in the crash-recovery branch");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m06_nested_manifest_json_artifact_is_hashed_and_tamper_detected() {
+    use std::collections::BTreeSet;
+    use swarm_torch_core::crypto::KeyPair;
+
+    let base = temp_dir("m06_nested_manifest_json");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xD9; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let run_dir = bundle.run_dir().to_path_buf();
+    let signer = KeyPair::from_seed([0xDA; 32]).unwrap();
+    let strict = TrustPolicy::strict_with_key(*signer.public_key());
+
+    let nested = run_dir.join("sub").join("manifest.json");
+    let nested_bytes = br#"{"nested":true}"#;
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, nested_bytes).unwrap();
+    let deep = run_dir.join("artifacts").join("deep").join("manifest.json");
+    fs::create_dir_all(deep.parent().unwrap()).unwrap();
+    fs::write(&deep, b"[]").unwrap();
+
+    let signed = bundle.finalize_signed_manifest(&signer).unwrap();
+    let paths: BTreeSet<&str> = signed.entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(paths.contains("sub/manifest.json"), "{paths:?}");
+    assert!(paths.contains("artifacts/deep/manifest.json"), "{paths:?}");
+    assert!(
+        !paths.contains("manifest.json"),
+        "only the bundle-root manifest is self-excluded"
+    );
+    let verified = bundle.verify_and_load(&strict).unwrap();
+    assert_eq!(
+        verified.get_bytes("sub/manifest.json"),
+        Some(&nested_bytes[..])
+    );
+
+    // Same-length tamper of a nested `manifest.json` artifact fails closed.
+    fs::write(&nested, br#"{"nested":null}"#).unwrap();
+    let err = bundle.verify_and_load(&strict).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("sha256 mismatch for sub/manifest.json"),
+        "{err}"
+    );
+    assert!(bundle.validate_manifest().is_err());
+
+    // Deleting it also fails closed.
+    fs::remove_file(&nested).unwrap();
+    let err = bundle.validate_manifest().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("missing file listed in manifest: sub/manifest.json"),
+        "{err}"
+    );
+
+    // Verification never accepts the bundle-root manifest itself as an entry.
+    fs::write(&nested, nested_bytes).unwrap();
+    bundle.finalize_manifest().unwrap();
+    bundle.validate_manifest().unwrap();
+    let manifest_path = run_dir.join("manifest.json");
+    let mut m_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    m_json["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "path": "manifest.json",
+            "sha256": "0".repeat(64),
+            "bytes": 0,
+            "required": false
+        }));
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&m_json).unwrap()).unwrap();
+    let err = bundle.validate_manifest().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("must not list the bundle-root manifest.json"),
+        "{err}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m06_schema_ref_depth_cap_accepts_32_rejects_33_and_terminates_cycles() {
+    use schema_check::{
+        validate_json_bytes_against_schema, validate_ndjson_bytes_against_schema,
+        JSON_SCHEMA_DRAFT_2020_12, MAX_SCHEMA_REF_DEPTH,
+    };
+
+    assert_eq!(MAX_SCHEMA_REF_DEPTH, 32);
+    validate_json_bytes_against_schema(b"7", &m06_ref_chain_schema(1)).unwrap();
+
+    let at_cap = m06_ref_chain_schema(MAX_SCHEMA_REF_DEPTH);
+    validate_json_bytes_against_schema(b"7", &at_cap).expect("32 nested $ref hops are accepted");
+    // The terminal constraint is still enforced, so the whole chain was evaluated.
+    let err = validate_json_bytes_against_schema(b"-1", &at_cap).unwrap_err();
+    assert!(err.message.contains("minimum"), "{err}");
+
+    let over_cap = m06_ref_chain_schema(MAX_SCHEMA_REF_DEPTH + 1);
+    let err = validate_json_bytes_against_schema(b"7", &over_cap).unwrap_err();
+    assert!(err.message.contains("MAX_SCHEMA_REF_DEPTH"), "{err}");
+    assert!(err.message.contains("depth 33"), "{err}");
+
+    let self_cycle = serde_json::json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "$id": "https://swarmtorch.dev/schemas/v1/t_ref_self_cycle.schema.json",
+        "$ref": "#/$defs/a",
+        "$defs": { "a": { "$ref": "#/$defs/a", "type": "integer" } }
+    })
+    .to_string();
+    let mutual_cycle = serde_json::json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "$id": "https://swarmtorch.dev/schemas/v1/t_ref_mutual_cycle.schema.json",
+        "$ref": "#/$defs/a",
+        "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" } }
+    })
+    .to_string();
+    for schema in [&self_cycle, &mutual_cycle] {
+        let err = validate_json_bytes_against_schema(b"1", schema).unwrap_err();
+        assert!(err.message.contains("MAX_SCHEMA_REF_DEPTH"), "{err}");
+        let err = validate_ndjson_bytes_against_schema(b"1\n2\n", schema).unwrap_err();
+        assert!(err.message.contains("MAX_SCHEMA_REF_DEPTH"), "{err}");
+    }
+}
+
+#[test]
+fn m06_legacy_manifests_still_verify_and_manifest_size_boundary() {
+    use super::bundle::parse_manifest_v1_bytes;
+    use swarm_torch_core::crypto::KeyPair;
+
+    let base = temp_dir("m06_legacy_manifest");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xDB; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let manifest_path = bundle.run_dir().join("manifest.json");
+    let signer = KeyPair::from_seed([0xDC; 32]).unwrap();
+    let strict = TrustPolicy::strict_with_key(*signer.public_key());
+
+    // 1. Current writer output (unsigned, pretty) verifies.
+    bundle.validate_manifest().unwrap();
+    let manifest = parse_manifest_v1_bytes(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert!(manifest.signature.is_none());
+
+    // 2. Pre-signature legacy shape: no `signature` member, permuted member order, irregular
+    //    insignificant whitespace.
+    let entries_json = serde_json::to_string(&manifest.entries).unwrap();
+    let legacy = format!(
+        "{{ \"entries\": {entries_json},\n\t\"hash_algo\":\"sha256\",  \"run_id\":\"{run_id}\", \"schema_version\":1 }}\r\n"
+    );
+    fs::write(&manifest_path, &legacy).unwrap();
+    let verified = bundle
+        .verify_and_load(&TrustPolicy::LegacyPermissive)
+        .unwrap();
+    assert_eq!(verified.manifest(), &manifest);
+    assert_eq!(verified.manifest_bytes(), legacy.as_bytes());
+    assert_eq!(
+        verified.status(),
+        VerificationStatus::UnverifiedLegacyPermissive
+    );
+    // The parser accepts it; the trust policy (not the parser) rejects an unsigned manifest.
+    let err = bundle.verify_and_load(&strict).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // 3. Size boundary: exactly MAX_MANIFEST_BYTES is accepted, one more byte is rejected.
+    let cap = usize::try_from(MAX_MANIFEST_BYTES).unwrap();
+    let mut at_cap = legacy.clone().into_bytes();
+    at_cap.resize(cap, b' ');
+    assert_eq!(parse_manifest_v1_bytes(&at_cap).unwrap(), manifest);
+    fs::write(&manifest_path, &at_cap).unwrap();
+    bundle.validate_manifest().unwrap();
+    let mut over_cap = at_cap;
+    over_cap.push(b' ');
+    let err = parse_manifest_v1_bytes(&over_cap).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("exceeds maximum"), "{err}");
+    fs::write(&manifest_path, &over_cap).unwrap();
+    let err = bundle.validate_manifest().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // 4. Trailing non-whitespace after the JSON document is rejected.
+    let trailing = format!("{legacy}{{}}");
+    assert!(parse_manifest_v1_bytes(trailing.as_bytes()).is_err());
+
+    // 5. Writer/reader parity: a re-finalized signed manifest verifies strictly.
+    fs::write(&manifest_path, &legacy).unwrap();
+    bundle.finalize_signed_manifest(&signer).unwrap();
+    bundle.verify_and_load(&strict).unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+// -------------------------------------------------------------------------
+// Wave 17B-4a-1 (M-06) independent T-Agent regressions.
+// -------------------------------------------------------------------------
+
+#[test]
+fn m06_tagent_unique_key_parser_rejects_nested_escaped_duplicates_and_framing_variants() {
+    use super::bundle::parse_manifest_v1_bytes;
+    use super::io::parse_json_value_unique_keys;
+
+    // Duplicates are rejected at every depth, including objects nested inside arrays, and after
+    // escape decoding (`"d"` vs `"\u0064"`, `"é"` vs `"\u00e9"`).
+    let dup_cases: [&[u8]; 5] = [
+        br#"[[{"a":1,"b":{"c":[{"d":1,"\u0064":2}]}}]]"#,
+        br#"{"x":[[],[[{"k":{"k":{"k":0,"k":1}}}]]]}"#,
+        "{\"\u{e9}\":1,\"\\u00e9\":2}".as_bytes(),
+        br#"{"a":1,"b":2,"a":1}"#,
+        br#"{"":0,"":0}"#,
+    ];
+    for case in dup_cases {
+        let err = parse_json_value_unique_keys(case).expect_err("duplicate key must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "{}: {err}",
+            String::from_utf8_lossy(case)
+        );
+    }
+    // Equal member names in sibling (distinct) objects are not duplicates.
+    let ok = parse_json_value_unique_keys(br#"{"a":{"x":1},"b":[{"x":1},{"x":2}],"c":{"a":0}}"#)
+        .expect("same name in distinct objects is valid");
+    assert_eq!(ok["b"][1]["x"], 2);
+
+    // Framing: JSON insignificant whitespace (SP, HT, CR, LF) is accepted around the document;
+    // a UTF-8 BOM, form feed, NUL, and any trailing non-whitespace document are rejected.
+    assert!(parse_json_value_unique_keys(b" \t\r\n{} \r\n\t ").is_ok());
+    let framing_rejects: [&[u8]; 6] = [
+        b"\xEF\xBB\xBF{}",
+        b"\x0C{}",
+        b"{}\x00",
+        b"{} {}",
+        b"{}x",
+        b"",
+    ];
+    for case in framing_rejects {
+        assert!(
+            parse_json_value_unique_keys(case).is_err(),
+            "{:?} must be rejected",
+            case
+        );
+    }
+    // Lone surrogate escapes in member names are rejected (no lossy key normalization).
+    assert!(parse_json_value_unique_keys(br#"{"\ud800":1}"#).is_err());
+    // Nesting depth is bounded by the serde_json recursion limit (no unbounded stack growth).
+    let deep = format!("{}{}", "[".repeat(4096), "]".repeat(4096));
+    assert!(parse_json_value_unique_keys(deep.as_bytes()).is_err());
+
+    // Same framing rules on a real manifest through the canonical parser.
+    let base = temp_dir("m06_tagent_framing");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let bundle = RunArtifactBundle::create(&base, RunId::from_bytes([0xE0; 16])).unwrap();
+    let manifest_path = bundle.run_dir().join("manifest.json");
+    let raw = fs::read(&manifest_path).unwrap();
+    let mut crlf = Vec::new();
+    for &b in &raw {
+        if b == b'\n' {
+            crlf.push(b'\r');
+        }
+        crlf.push(b);
+    }
+    assert_eq!(
+        parse_manifest_v1_bytes(&crlf).unwrap(),
+        parse_manifest_v1_bytes(&raw).unwrap()
+    );
+    let mut bom = b"\xEF\xBB\xBF".to_vec();
+    bom.extend_from_slice(&raw);
+    assert!(parse_manifest_v1_bytes(&bom).is_err());
+    fs::write(&manifest_path, &bom).unwrap();
+    assert_eq!(
+        bundle.validate_manifest().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    // Duplicate key nested inside an entry object (inside the `entries` array) of a real manifest.
+    let s = String::from_utf8(raw.clone()).unwrap();
+    let nested_dup = s.replacen(
+        "\"required\": ",
+        "\"required\": true, \"requir\\u0065d\": ",
+        1,
+    );
+    assert_ne!(nested_dup, s);
+    let err = parse_manifest_v1_bytes(nested_dup.as_bytes()).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate JSON object key"),
+        "{err}"
+    );
+    fs::write(&manifest_path, &raw).unwrap();
+    bundle.validate_manifest().unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m06_tagent_writer_self_check_rejects_oversized_manifest_before_any_write() {
+    use swarm_torch_core::crypto::KeyPair;
+
+    let base = temp_dir("m06_tagent_writer_self_check");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let bundle = RunArtifactBundle::create(&base, RunId::from_bytes([0xE1; 16])).unwrap();
+    let run_dir = bundle.run_dir().to_path_buf();
+    let signer = KeyPair::from_seed([0xE2; 32]).unwrap();
+    let strict = TrustPolicy::strict_with_key(*signer.public_key());
+    bundle.finalize_signed_manifest(&signer).unwrap();
+    let manifest_path = run_dir.join("manifest.json");
+    let committed = fs::read(&manifest_path).unwrap();
+
+    // ~1 KiB relative paths (valid: <= 1024 bytes) so a few thousand empty files push the
+    // pretty-printed manifest past MAX_MANIFEST_BYTES.
+    let seg = "s".repeat(240);
+    let deep = run_dir.join("artifacts").join(&seg).join(&seg).join(&seg);
+    fs::create_dir_all(&deep).unwrap();
+    for i in 0..3_900u32 {
+        fs::write(deep.join(format!("{i:0>240}")), b"").unwrap();
+    }
+
+    for signed in [true, false] {
+        let err = if signed {
+            bundle.finalize_signed_manifest(&signer).map(|_| ())
+        } else {
+            bundle.finalize_manifest()
+        }
+        .expect_err("writer must refuse a manifest the canonical reader would reject");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
+        // Validate-before-commit: the previously committed manifest bytes are untouched.
+        assert_eq!(
+            fs::read(&manifest_path).unwrap(),
+            committed,
+            "signed={signed}"
+        );
+    }
+    let leftovers: Vec<_> = fs::read_dir(&run_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("manifest") && n != "manifest.json")
+        .collect();
+    assert!(leftovers.is_empty(), "no temp manifest left: {leftovers:?}");
+    bundle.verify_and_load(&strict).unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+// -------------------------------------------------------------------------
+// Wave 17B-4a-1 (M-06) T-Agent F1/F2 fixes: evaluation limits are non-recoverable inside
+// combinators, and evaluation work is bounded by a step budget.
+// -------------------------------------------------------------------------
+
+/// Wrap `body` (a schema object) with the `$schema` / `$id` header the validator requires.
+fn m06_schema_doc(body: serde_json::Value) -> String {
+    let mut doc = body;
+    let obj = doc.as_object_mut().expect("schema body must be an object");
+    obj.insert(
+        "$schema".to_string(),
+        serde_json::Value::String(schema_check::JSON_SCHEMA_DRAFT_2020_12.to_string()),
+    );
+    obj.insert(
+        "$id".to_string(),
+        serde_json::Value::String(
+            "https://swarmtorch.dev/schemas/v1/t_m06_limits.schema.json".into(),
+        ),
+    );
+    doc.to_string()
+}
+
+/// `$defs` `d1..d{hops}` where `d1` starts a chain of exactly `hops` `$ref` resolutions (counting
+/// the reference to `d1`) ending in an integer schema.
+fn m06_chain_defs(hops: usize) -> serde_json::Value {
+    let mut defs = serde_json::Map::new();
+    for i in 1..hops {
+        defs.insert(
+            format!("d{i}"),
+            serde_json::json!({ "$ref": format!("#/$defs/d{}", i + 1) }),
+        );
+    }
+    defs.insert(format!("d{hops}"), serde_json::json!({ "type": "integer" }));
+    serde_json::Value::Object(defs)
+}
+
+/// Binary `anyOf`/`oneOf` ladder of `levels` levels whose every branch is a `$ref` to the next
+/// level, ending in `leaf` (`levels + 1` `$ref` resolutions on the deepest path).
+fn m06_ladder_schema(combinator: &str, levels: usize, leaf: serde_json::Value) -> String {
+    let mut defs = serde_json::Map::new();
+    for i in 0..levels {
+        let next = format!("#/$defs/l{}", i + 1);
+        defs.insert(
+            format!("l{i}"),
+            serde_json::json!({ combinator: [{ "$ref": next }, { "$ref": next }] }),
+        );
+    }
+    defs.insert(format!("l{levels}"), leaf);
+    m06_schema_doc(serde_json::json!({ "$ref": "#/$defs/l0", "$defs": defs }))
+}
+
+#[test]
+fn m06_ref_depth_cap_is_non_recoverable_inside_combinators() {
+    use schema_check::{
+        validate_json_bytes_against_schema, validate_ndjson_bytes_against_schema,
+        MAX_SCHEMA_REF_DEPTH,
+    };
+
+    let self_cycle = serde_json::json!({ "a": { "$ref": "#/$defs/a" } });
+    let expect_cap = |schema: &str, instance: &[u8], label: &str| {
+        let err = validate_json_bytes_against_schema(instance, schema)
+            .expect_err("a capped branch must not be absorbed as a non-match");
+        assert!(
+            err.message.contains("MAX_SCHEMA_REF_DEPTH"),
+            "{label}: {err}"
+        );
+    };
+
+    // T-Agent reproduction 1: `oneOf` with a 33-hop chain beside a matching `integer` branch.
+    let one_of_chain_33 = m06_schema_doc(serde_json::json!({
+        "oneOf": [{ "$ref": "#/$defs/d1" }, { "type": "integer" }],
+        "$defs": m06_chain_defs(MAX_SCHEMA_REF_DEPTH + 1),
+    }));
+    expect_cap(&one_of_chain_33, b"7", "oneOf[33-hop chain, integer]");
+    // Neighboring valid case: the same layout with a 32-hop chain (at the cap) evaluates
+    // normally, with exactly one matching branch for each instance.
+    let one_of_chain_32 = m06_schema_doc(serde_json::json!({
+        "oneOf": [{ "$ref": "#/$defs/d1" }, { "type": "string" }],
+        "$defs": m06_chain_defs(MAX_SCHEMA_REF_DEPTH),
+    }));
+    validate_json_bytes_against_schema(b"7", &one_of_chain_32)
+        .expect("32-hop chain branch matches; string branch does not");
+    validate_json_bytes_against_schema(b"\"x\"", &one_of_chain_32)
+        .expect("only the string branch matches");
+
+    // T-Agent reproduction 2: `oneOf` with a self-cycle beside a matching `integer` branch.
+    let one_of_cycle = m06_schema_doc(serde_json::json!({
+        "oneOf": [{ "$ref": "#/$defs/a" }, { "type": "integer" }],
+        "$defs": self_cycle.clone(),
+    }));
+    expect_cap(&one_of_cycle, b"7", "oneOf[self-cycle, integer]");
+
+    // `anyOf` with the capped branch first.
+    let any_of_cycle = m06_schema_doc(serde_json::json!({
+        "anyOf": [{ "$ref": "#/$defs/a" }, { "type": "integer" }],
+        "$defs": self_cycle.clone(),
+    }));
+    expect_cap(&any_of_cycle, b"7", "anyOf[self-cycle, integer]");
+
+    // Nested `oneOf[anyOf[capped, X], Y]`, with both the cycle and the 33-hop chain.
+    let nested_cycle = m06_schema_doc(serde_json::json!({
+        "oneOf": [
+            { "anyOf": [{ "$ref": "#/$defs/a" }, { "type": "integer" }] },
+            { "type": "string" }
+        ],
+        "$defs": self_cycle.clone(),
+    }));
+    expect_cap(
+        &nested_cycle,
+        b"7",
+        "oneOf[anyOf[self-cycle, integer], string]",
+    );
+    let nested_chain = m06_schema_doc(serde_json::json!({
+        "oneOf": [
+            { "anyOf": [{ "$ref": "#/$defs/d1" }, { "type": "integer" }] },
+            { "type": "string" }
+        ],
+        "$defs": m06_chain_defs(MAX_SCHEMA_REF_DEPTH + 1),
+    }));
+    expect_cap(
+        &nested_chain,
+        b"7",
+        "oneOf[anyOf[33-hop chain, integer], string]",
+    );
+
+    // Limits also propagate through `items`, `properties` and `additionalProperties`.
+    let under_items = m06_schema_doc(serde_json::json!({
+        "type": "array",
+        "items": { "anyOf": [{ "$ref": "#/$defs/a" }, { "type": "integer" }] },
+        "$defs": self_cycle.clone(),
+    }));
+    expect_cap(&under_items, b"[1,2]", "items/anyOf");
+    let under_props = m06_schema_doc(serde_json::json!({
+        "type": "object",
+        "properties": { "p": { "oneOf": [{ "$ref": "#/$defs/a" }, { "type": "integer" }] } },
+        "additionalProperties": { "anyOf": [{ "$ref": "#/$defs/a" }, { "type": "integer" }] },
+        "$defs": self_cycle.clone(),
+    }));
+    expect_cap(&under_props, br#"{"p":1}"#, "properties/oneOf");
+    expect_cap(&under_props, br#"{"q":1}"#, "additionalProperties/anyOf");
+
+    // NDJSON entry point uses the same non-recoverable path.
+    let err = validate_ndjson_bytes_against_schema(b"7\n", &one_of_cycle).unwrap_err();
+    assert!(err.message.contains("MAX_SCHEMA_REF_DEPTH"), "{err}");
+
+    // Malformed-schema branches are also non-recoverable (previously absorbed as non-matches).
+    let unresolved = m06_schema_doc(serde_json::json!({
+        "anyOf": [{ "$ref": "#/$defs/missing" }, { "type": "integer" }],
+        "$defs": {},
+    }));
+    let err = validate_json_bytes_against_schema(b"7", &unresolved).unwrap_err();
+    assert!(err.message.contains("unresolved $ref"), "{err}");
+    let bad_regex = m06_schema_doc(serde_json::json!({
+        "anyOf": [{ "type": "string", "pattern": "(" }, { "type": "string" }],
+    }));
+    let err = validate_json_bytes_against_schema(b"\"x\"", &bad_regex).unwrap_err();
+    assert!(
+        err.message.contains("invalid schema regex pattern"),
+        "{err}"
+    );
+
+    // `anyOf` short-circuits at the first matching branch, so a capped branch after a match is
+    // never evaluated (no limit is reached).
+    let any_of_match_first = m06_schema_doc(serde_json::json!({
+        "anyOf": [{ "type": "integer" }, { "$ref": "#/$defs/a" }],
+        "$defs": self_cycle,
+    }));
+    validate_json_bytes_against_schema(b"7", &any_of_match_first).unwrap();
+}
+
+#[test]
+fn m06_schema_eval_step_budget_bounds_branching_ref_structures() {
+    use schema_check::{
+        validate_json_bytes_counting_steps, MAX_SCHEMA_REF_DEPTH, MIN_SCHEMA_EVAL_STEP_BUDGET,
+        SCHEMA_EVAL_STEPS_PER_INSTANCE_VALUE,
+    };
+
+    assert_eq!(MIN_SCHEMA_EVAL_STEP_BUDGET, 65_536);
+    assert_eq!(SCHEMA_EVAL_STEPS_PER_INSTANCE_VALUE, 64);
+
+    // T-Agent F2 reproduction: a branching `$ref` cycle (about 2^33 evaluations without limits)
+    // ends after a bounded number of steps.
+    let branching_cycle = m06_schema_doc(serde_json::json!({
+        "$ref": "#/$defs/a",
+        "$defs": { "a": { "anyOf": [{ "$ref": "#/$defs/a" }, { "$ref": "#/$defs/a" }] } },
+    }));
+    let (result, steps) = validate_json_bytes_counting_steps(b"7", &branching_cycle);
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("MAX_SCHEMA_REF_DEPTH") || err.message.contains("step budget"),
+        "{err}"
+    );
+    assert!(
+        steps <= MIN_SCHEMA_EVAL_STEP_BUDGET,
+        "branching cycle used {steps} steps"
+    );
+
+    // Acyclic binary ladders below the `$ref` depth cap: only the step budget can stop them.
+    // A 31-level ladder (32 `$ref` resolutions deep) would need 4 * 2^31 - 2 steps.
+    let levels = MAX_SCHEMA_REF_DEPTH - 1;
+    for (combinator, leaf) in [
+        ("anyOf", serde_json::json!({ "type": "string" })),
+        ("oneOf", serde_json::json!({ "type": "integer" })),
+    ] {
+        let ladder = m06_ladder_schema(combinator, levels, leaf);
+        let (result, steps) = validate_json_bytes_counting_steps(b"7", &ladder);
+        let err = result.unwrap_err();
+        assert!(err.message.contains("step budget"), "{combinator}: {err}");
+        // A one-value instance gets exactly the floor budget, and evaluation stops there.
+        assert_eq!(steps, MIN_SCHEMA_EVAL_STEP_BUDGET, "{combinator}");
+    }
+
+    // Neighboring valid case: a 10-level failing `anyOf` ladder costs exactly 4 * 2^10 - 2 steps,
+    // stays under budget, and reports the ordinary instance mismatch (not a limit).
+    let small = m06_ladder_schema("anyOf", 10, serde_json::json!({ "type": "string" }));
+    let (result, steps) = validate_json_bytes_counting_steps(b"7", &small);
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("does not match expected type"),
+        "{err}"
+    );
+    assert_eq!(steps, 4 * (1u64 << 10) - 2);
+    let (result, steps) = validate_json_bytes_counting_steps(b"\"x\"", &small);
+    result.unwrap();
+    // Root node + (ladder node + first `$ref` branch) per level + leaf.
+    assert_eq!(
+        steps,
+        1 + 2 * 10 + 1,
+        "anyOf short-circuits on the first matching branch"
+    );
+
+    // The budget scales with instance size: a 2,000-value array validates against a schema
+    // costing 2 steps per item plus the root, far above the floor-only budget for 1 value.
+    let items = m06_schema_doc(serde_json::json!({
+        "type": "array",
+        "items": { "$ref": "#/$defs/n" },
+        "$defs": { "n": { "type": "integer" } },
+    }));
+    // Justification check for SCHEMA_EVAL_STEPS_PER_INSTANCE_VALUE: the costliest bundled path
+    // (all-null `columnar_table` cells, which try every `anyOf` branch) stays within 6 steps per
+    // instance value.
+    fn count_values(v: &serde_json::Value) -> u64 {
+        1 + match v {
+            serde_json::Value::Array(a) => a.iter().map(count_values).sum(),
+            serde_json::Value::Object(o) => o.values().map(count_values).sum(),
+            _ => 0,
+        }
+    }
+    let table = serde_json::json!({
+        "schema_version": 1,
+        "table_format": "stcl-json-v1",
+        "row_count": 200,
+        "columns": [{ "name": "c", "dtype": "utf8", "nullable": true }],
+        "rows": vec![vec![serde_json::Value::Null; 5]; 200],
+    });
+    let (result, steps) = validate_json_bytes_counting_steps(
+        &serde_json::to_vec(&table).unwrap(),
+        schema_check::COLUMNAR_TABLE_SCHEMA_JSON,
+    );
+    result.unwrap();
+    assert!(
+        steps <= 6 * count_values(&table),
+        "{steps} steps for {} values",
+        count_values(&table)
+    );
+
+    let big: Vec<u32> = (0..2_000).collect();
+    let (result, steps) =
+        validate_json_bytes_counting_steps(&serde_json::to_vec(&big).unwrap(), &items);
+    result.unwrap();
+    assert_eq!(steps, 1 + 2 * 2_000);
+}
+
+/// Every schema node that `validate_value_node` can evaluate against the *same* instance value
+/// when entered at `schema` (the node itself, its `$ref` target, and `oneOf` / `anyOf`
+/// candidates, recursively), with multiplicity.
+fn m06_tagent_same_value_visits<'a>(
+    schema: &'a serde_json::Value,
+    root: &'a serde_json::Value,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    out.push(schema);
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    if let Some(r) = obj.get("$ref").and_then(serde_json::Value::as_str) {
+        let name = r.strip_prefix("#/$defs/").expect("local $defs ref");
+        m06_tagent_same_value_visits(&root["$defs"][name], root, out);
+    }
+    for kw in ["oneOf", "anyOf"] {
+        if let Some(arr) = obj.get(kw).and_then(serde_json::Value::as_array) {
+            for candidate in arr {
+                m06_tagent_same_value_visits(candidate, root, out);
+            }
+        }
+    }
+}
+
+/// Upper bound on the evaluation steps charged to any single instance value under `entry`
+/// schemas, over every instance shape (no short-circuiting assumed).
+fn m06_tagent_max_steps_per_value(
+    entry: &[&serde_json::Value],
+    root: &serde_json::Value,
+    depth: usize,
+) -> usize {
+    use std::collections::BTreeSet;
+    assert!(depth < 64, "shipped v1 schemas must not be recursive");
+    let mut here = Vec::new();
+    for s in entry {
+        m06_tagent_same_value_visits(s, root, &mut here);
+    }
+    let mut worst = here.len();
+    let items: Vec<&serde_json::Value> = here.iter().filter_map(|t| t.get("items")).collect();
+    if !items.is_empty() {
+        worst = worst.max(m06_tagent_max_steps_per_value(&items, root, depth + 1));
+    }
+    let mut names: BTreeSet<Option<&str>> = BTreeSet::new();
+    names.insert(None); // a member name listed in no `properties`
+    for t in &here {
+        if let Some(props) = t.get("properties").and_then(serde_json::Value::as_object) {
+            names.extend(props.keys().map(|k| Some(k.as_str())));
+        }
+    }
+    for name in names {
+        let children: Vec<&serde_json::Value> = here
+            .iter()
+            .filter_map(|t| {
+                let listed = name.and_then(|k| t.get("properties").and_then(|p| p.get(k)));
+                match (listed, t.get("additionalProperties")) {
+                    (Some(ps), _) => Some(ps),
+                    (None, Some(add @ serde_json::Value::Object(_))) => Some(add),
+                    _ => None,
+                }
+            })
+            .collect();
+        if !children.is_empty() {
+            worst = worst.max(m06_tagent_max_steps_per_value(&children, root, depth + 1));
+        }
+    }
+    worst
+}
+
+#[test]
+fn m06_tagent_shipped_schemas_never_exceed_the_scaled_step_budget() {
+    use schema_check::{
+        COLUMNAR_TABLE_SCHEMA_JSON, EVENT_SCHEMA_JSON, GRAPH_SCHEMA_JSON, LINEAGE_SCHEMA_JSON,
+        MANIFEST_SCHEMA_JSON, MATERIALIZATION_SCHEMA_JSON, METRIC_SCHEMA_JSON,
+        REGISTRY_SCHEMA_JSON, RUN_SCHEMA_JSON, SCHEMA_EVAL_STEPS_PER_INSTANCE_VALUE,
+        SPAN_SCHEMA_JSON,
+    };
+
+    // Steps for a document are at most `sum(visits per value) <= max_visits * values`, so a
+    // per-value bound at or below SCHEMA_EVAL_STEPS_PER_INSTANCE_VALUE proves the budget
+    // `max(MIN, 64 * values)` can never reject any instance (valid or not, of any size) under
+    // the bundled schemas, including the derived NDJSON line schemas (`$defs` entry points).
+    let shipped = [
+        ("manifest", MANIFEST_SCHEMA_JSON, None),
+        ("run", RUN_SCHEMA_JSON, None),
+        ("graph", GRAPH_SCHEMA_JSON, None),
+        ("registry", REGISTRY_SCHEMA_JSON, None),
+        (
+            "registry_update line",
+            REGISTRY_SCHEMA_JSON,
+            Some("DatasetEntryV1"),
+        ),
+        ("lineage", LINEAGE_SCHEMA_JSON, None),
+        (
+            "lineage_edge line",
+            LINEAGE_SCHEMA_JSON,
+            Some("LineageEdgeV1"),
+        ),
+        ("span", SPAN_SCHEMA_JSON, None),
+        ("event", EVENT_SCHEMA_JSON, None),
+        ("metric", METRIC_SCHEMA_JSON, None),
+        ("materialization", MATERIALIZATION_SCHEMA_JSON, None),
+        ("columnar_table", COLUMNAR_TABLE_SCHEMA_JSON, None),
+    ];
+    let mut report = Vec::new();
+    for (label, raw, def) in shipped {
+        let root: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let entry = match def {
+            Some(name) => &root["$defs"][name],
+            None => &root,
+        };
+        assert!(entry.is_object(), "{label}");
+        let worst = m06_tagent_max_steps_per_value(&[entry], &root, 0) as u64;
+        report.push(format!("{label}={worst}"));
+        assert!(
+            worst <= SCHEMA_EVAL_STEPS_PER_INSTANCE_VALUE / 4,
+            "{label}: worst-case {worst} steps per value leaves under 4x headroom"
+        );
+    }
+    // The documented costliest path (`columnar_table` cells: `items` + `anyOf` + 5 branches).
+    assert!(
+        report.contains(&"columnar_table=6".to_string()),
+        "{report:?}"
+    );
+
+    // The validator silently ignores keywords it does not implement (`allOf`, `not`,
+    // `if`/`then`/`else`, `prefixItems`, `contains`, ...). Production only evaluates bundled
+    // schemas, so pin that every bundled schema uses only implemented assertions/applicators or
+    // annotation-only keywords: adding an unimplemented keyword must fail here, not fail open.
+    const IMPLEMENTED: &[&str] = &[
+        "$ref",
+        "oneOf",
+        "anyOf",
+        "type",
+        "const",
+        "enum",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "items",
+        "maxProperties",
+        "required",
+        "properties",
+        "additionalProperties",
+    ];
+    const NON_ASSERTING: &[&str] = &[
+        "$schema",
+        "$id",
+        "$defs",
+        "$comment",
+        "title",
+        "description",
+        "format",
+        "default",
+        "examples",
+    ];
+    fn walk(node: &serde_json::Value, at: &str, bad: &mut Vec<String>) {
+        let Some(obj) = node.as_object() else {
+            bad.push(format!("{at}: non-object schema node"));
+            return;
+        };
+        for (kw, v) in obj {
+            if !IMPLEMENTED.contains(&kw.as_str()) && !NON_ASSERTING.contains(&kw.as_str()) {
+                bad.push(format!("{at}: unimplemented keyword {kw}"));
+            }
+            match (kw.as_str(), v) {
+                ("$defs" | "properties", serde_json::Value::Object(m)) => {
+                    for (name, sub) in m {
+                        walk(sub, &format!("{at}/{kw}/{name}"), bad);
+                    }
+                }
+                ("items", sub) | ("additionalProperties", sub @ serde_json::Value::Object(_)) => {
+                    walk(sub, &format!("{at}/{kw}"), bad)
+                }
+                ("oneOf" | "anyOf", serde_json::Value::Array(arr)) => {
+                    for (i, sub) in arr.iter().enumerate() {
+                        walk(sub, &format!("{at}/{kw}/{i}"), bad);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Negative control: the walker flags unimplemented keywords at any nesting level.
+    let mut bad = Vec::new();
+    walk(
+        &serde_json::json!({
+            "allOf": [],
+            "properties": { "p": { "items": { "not": {} } } },
+            "$defs": { "d": { "anyOf": [{ "if": {} }] } }
+        }),
+        "control",
+        &mut bad,
+    );
+    assert_eq!(bad.len(), 3, "{bad:#?}");
+    bad.clear();
+    for (label, raw, _) in shipped {
+        walk(&serde_json::from_str(raw).unwrap(), label, &mut bad);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }

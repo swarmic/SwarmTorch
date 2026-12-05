@@ -123,6 +123,105 @@ pub(crate) fn parse_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> 
     serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Parse `bytes` as exactly one JSON document into a [`serde_json::Value`] tree, rejecting
+/// duplicate object member names at every nesting depth (`M-06`).
+///
+/// `serde_json::Value` keeps only the last duplicate member and `serde` derive skips duplicate
+/// unknown members, so original bytes are checked here before any typed decode. Callers bound
+/// `bytes.len()`; nesting depth is bounded by `serde_json`'s recursion limit; trailing
+/// non-whitespace bytes are rejected.
+pub(crate) fn parse_json_value_unique_keys(bytes: &[u8]) -> io::Result<serde_json::Value> {
+    use serde::de::DeserializeSeed;
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = UniqueKeysValueSeed
+        .deserialize(&mut de)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    de.end()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(value)
+}
+
+struct UniqueKeysValueSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for UniqueKeysValueSeed {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(UniqueKeysValueVisitor)
+    }
+}
+
+struct UniqueKeysValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeysValueVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value without duplicate object keys")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::from(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::from(v))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element_seed(UniqueKeysValueSeed)? {
+            out.push(item);
+        }
+        Ok(serde_json::Value::Array(out))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                let shown: String = key.chars().take(64).collect();
+                return Err(<A::Error as serde::de::Error>::custom(format!(
+                    "duplicate JSON object key {shown:?}"
+                )));
+            }
+            let value = map.next_value_seed(UniqueKeysValueSeed)?;
+            out.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+}
+
 pub(crate) fn parse_ndjson_slice_bounded<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     max_line_bytes: usize,

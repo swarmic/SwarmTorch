@@ -27,22 +27,29 @@ use super::cas::{
 use super::dp_ledger::DP_LEDGER_REL_PATH;
 use super::io::{
     append_ndjson_with_policy, atomic_write, collect_files_recursive, decode_hex_exact,
-    ensure_file, hex_lower, open_regular_no_symlink, parse_json_slice, parse_ndjson_slice_bounded,
-    path_is_present_no_symlink, read_and_hash_bounded, read_bytes_bounded, read_json,
-    reject_if_symlink, rel_path_string, sha256_file, sync_parent_dir, write_json_pretty_atomic,
-    DurabilityPolicyV1, MAX_MANIFEST_BYTES, MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES,
-    MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
+    ensure_file, hex_lower, open_regular_no_symlink, parse_json_slice,
+    parse_json_value_unique_keys, parse_ndjson_slice_bounded, path_is_present_no_symlink,
+    read_and_hash_bounded, read_bytes_bounded, read_json, reject_if_symlink, rel_path_string,
+    sha256_file, sync_parent_dir, write_json_pretty_atomic, DurabilityPolicyV1, MAX_MANIFEST_BYTES,
+    MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
 };
 use super::lock::{BundleLockGuard, LockAcquisitionPolicy};
 use super::record_validation_error_to_io;
+use super::schema_check::{validate_json_value_against_schema, MANIFEST_SCHEMA_JSON};
 use super::session::{SnapshotPairCommitV1, SNAPSHOT_PAIR_SCHEMA_V1};
 
 pub const SCHEMA_VERSION_V1: u32 = 1;
+
+/// Bundle-root-relative path of the bundle manifest. Only this exact path is excluded from
+/// manifest entry hashing; nested `.../manifest.json` artifacts are ordinary hashed entries
+/// (`M-06`).
+pub(crate) const MANIFEST_REL_PATH: &str = "manifest.json";
 
 /// Domain-separated Ed25519 signature block for `manifest.json` (`ADR-0023` §3.1, `W10-02`).
 ///
 /// Signs `"swarmtorch.manifest.sig.v1" || u32_le(schema_version) || run_id_raw_16_bytes || u64_le(signed_unix_nanos) || entries_hash`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestSignatureV1 {
     /// Signer's Ed25519 verifying key (64 lowercase hex chars = 32 bytes).
     pub signer_public_key: String,
@@ -55,7 +62,11 @@ pub struct ManifestSignatureV1 {
 }
 
 /// Top-level `manifest.json` contract (`ADR-0016`, `ADR-0023` §3.1).
+///
+/// On-disk bytes are decoded only through the canonical validating parser, which rejects
+/// duplicate keys and unknown fields before typed decoding (`M-06`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestV1 {
     pub schema_version: u32,
     pub run_id: RunId,
@@ -67,6 +78,7 @@ pub struct ManifestV1 {
 
 /// Single path-addressed entry in `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestEntryV1 {
     /// Path relative to `runs/<run_id>/`.
     pub path: String,
@@ -149,6 +161,7 @@ pub struct VerifiedBundleV1 {
     run_dir: PathBuf,
     run_id: RunId,
     manifest: ManifestV1,
+    manifest_bytes: Vec<u8>,
     status: VerificationStatus,
     files: BTreeMap<String, Vec<u8>>,
 }
@@ -167,6 +180,12 @@ impl VerifiedBundleV1 {
     /// Verified [`ManifestV1`].
     pub const fn manifest(&self) -> &ManifestV1 {
         &self.manifest
+    }
+
+    /// Original size-bounded `manifest.json` bytes that [`Self::manifest`] was decoded from by the
+    /// canonical validating parser (`M-06`).
+    pub fn manifest_bytes(&self) -> &[u8] {
+        &self.manifest_bytes
     }
 
     /// Verification status (`VerifiedStrict` vs. `UnverifiedLegacyPermissive`).
@@ -201,6 +220,44 @@ impl VerifiedBundleV1 {
     pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.files
     }
+}
+
+/// Canonical validating parser for original `manifest.json` bytes (`M-06`).
+///
+/// Every manifest reader ([`RunArtifactBundle::verify_and_load`] and both the active and archived
+/// branches of [`RunArtifactBundle::verify_committed_head`]) and the manifest writer's pre-commit
+/// self-check route through this function. Before any typed decode it bounds `raw` by
+/// [`MAX_MANIFEST_BYTES`], rejects duplicate object keys at every depth, and validates the
+/// original-byte JSON tree against the embedded `manifest.schema.json` (`additionalProperties:
+/// false` at the top level, on each entry, and on the signature object), so unknown fields and
+/// non-object encodings that `serde` derive would otherwise accept fail closed. The `ManifestV1`
+/// wire format and `schema_version` are unchanged.
+pub(crate) fn parse_manifest_v1_bytes(raw: &[u8]) -> io::Result<ManifestV1> {
+    let len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    if len > MAX_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest.json size {len} exceeds maximum {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    let tree = parse_json_value_unique_keys(raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid manifest.json: {e}"),
+        )
+    })?;
+    validate_json_value_against_schema(&tree, MANIFEST_SCHEMA_JSON).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid manifest.json: {e}"),
+        )
+    })?;
+    <ManifestV1 as serde::Deserialize>::deserialize(&tree).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid manifest.json: {e}"),
+        )
+    })
 }
 
 /// Compute the canonical SHA-256 `entries_hash` over sorted [`ManifestEntryV1`] items.
@@ -597,11 +654,10 @@ impl RunArtifactBundle {
 
         let mut entries = Vec::new();
         for file_path in files {
-            if file_path.file_name().and_then(|s| s.to_str()) == Some("manifest.json") {
-                continue;
-            }
             let rel = rel_path_string(&file_path, &self.run_dir)?;
-            if is_unhashed_checkpoint_head_rel_path(&rel) {
+            // Only the bundle-root manifest is self-excluded; nested `.../manifest.json`
+            // artifacts are hashed like any other file (`M-06`).
+            if rel == MANIFEST_REL_PATH || is_unhashed_checkpoint_head_rel_path(&rel) {
                 continue;
             }
             validate_manifest_path(&rel)?;
@@ -634,8 +690,10 @@ impl RunArtifactBundle {
         }
 
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
+        // Validate before commit: never persist bytes the canonical reader would reject.
+        parse_manifest_v1_bytes(&manifest_bytes)?;
         let manifest_sha256 = hex_lower(&Sha256::digest(&manifest_bytes));
-        atomic_write(&self.run_dir.join("manifest.json"), &manifest_bytes)?;
+        atomic_write(&self.run_dir.join(MANIFEST_REL_PATH), &manifest_bytes)?;
         Ok((manifest, manifest_bytes, manifest_sha256))
     }
 
@@ -725,9 +783,9 @@ impl RunArtifactBundle {
     ///
     /// Eliminates TOCTOU path reopens and unlisted file consultation.
     pub fn verify_and_load(&self, policy: &TrustPolicy) -> io::Result<VerifiedBundleV1> {
-        let manifest_path = self.run_dir.join("manifest.json");
+        let manifest_path = self.run_dir.join(MANIFEST_REL_PATH);
         let manifest_bytes = read_bytes_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
-        let manifest: ManifestV1 = parse_json_slice(&manifest_bytes)?;
+        let manifest = parse_manifest_v1_bytes(&manifest_bytes)?;
         let canonical_root = self.run_dir.canonicalize()?;
         let status = self.verify_manifest_header_and_policy(&manifest, policy)?;
 
@@ -819,6 +877,7 @@ impl RunArtifactBundle {
             run_dir: self.run_dir.clone(),
             run_id: self.run_id,
             manifest,
+            manifest_bytes,
             status,
             files: loaded_files,
         })
@@ -855,10 +914,10 @@ impl RunArtifactBundle {
         }
 
         let canonical_root = self.run_dir.canonicalize()?;
-        let manifest_path = self.run_dir.join("manifest.json");
+        let manifest_path = self.run_dir.join(MANIFEST_REL_PATH);
         let active_manifest = match read_bytes_bounded(&manifest_path, MAX_MANIFEST_BYTES) {
             Ok(bytes) => {
-                ensure_path_within_bundle(&manifest_path, &canonical_root, "manifest.json")?;
+                ensure_path_within_bundle(&manifest_path, &canonical_root, MANIFEST_REL_PATH)?;
                 let sha = hex_lower(&Sha256::digest(&bytes));
                 Some((bytes, sha))
             }
@@ -879,7 +938,7 @@ impl RunArtifactBundle {
                         ),
                     ));
                 }
-                let active: ManifestV1 = parse_json_slice(&manifest_bytes)?;
+                let active = parse_manifest_v1_bytes(&manifest_bytes)?;
                 let status = self.verify_manifest_header_and_policy(&active, policy)?;
                 validate_manifest_entries_well_formed(&active)?;
                 (active, status)
@@ -915,7 +974,7 @@ impl RunArtifactBundle {
                         ),
                     ));
                 }
-                let archived: ManifestV1 = parse_json_slice(&archive_bytes)?;
+                let archived = parse_manifest_v1_bytes(&archive_bytes)?;
                 let status = self.verify_manifest_header_and_policy(&archived, policy)?;
                 validate_manifest_entries_well_formed(&archived)?;
                 (archived, status)
@@ -1251,6 +1310,13 @@ pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("manifest path contains forbidden control byte: {path}"),
+        ));
+    }
+    // The bundle-root manifest is never a manifest entry (only this exact path is special).
+    if path == MANIFEST_REL_PATH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "manifest entry must not list the bundle-root manifest.json",
         ));
     }
 

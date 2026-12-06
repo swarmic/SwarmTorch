@@ -367,6 +367,17 @@ impl RunArtifactBundle {
 
     /// Create a new bundle directory at `<base>/runs/<run_id>/` with baseline v1 files.
     pub fn create(base: impl AsRef<Path>, run_id: RunId) -> io::Result<Self> {
+        Self::create_locked(base, run_id, LockAcquisitionPolicy::FailFast).map(|(bundle, _)| bundle)
+    }
+
+    /// [`Self::create`] that returns the `.bundle.lock` guard taken (per `lock_policy`) before the
+    /// first baseline file is written, so a caller can keep one continuous hold from creation to
+    /// its own ownership with no window for a second writer (`H-03`).
+    pub(crate) fn create_locked(
+        base: impl AsRef<Path>,
+        run_id: RunId,
+        lock_policy: LockAcquisitionPolicy,
+    ) -> io::Result<(Self, BundleLockGuard)> {
         if !run_id.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -388,7 +399,7 @@ impl RunArtifactBundle {
         fs::create_dir_all(run_dir.join("artifacts"))?;
         fs::create_dir_all(run_dir.join("blobs").join("sha256"))?;
 
-        let _lock = BundleLockGuard::acquire(&run_dir, LockAcquisitionPolicy::FailFast)?;
+        let lock = BundleLockGuard::acquire(&run_dir, lock_policy)?;
 
         // Baseline JSON files.
         let now = SystemTime::now()
@@ -428,7 +439,7 @@ impl RunArtifactBundle {
         let bundle = Self { run_dir, run_id };
         // Emit an initial manifest while holding the lock.
         bundle.finalize_manifest_unlocked(None)?;
-        Ok(bundle)
+        Ok((bundle, lock))
     }
 
     pub fn run_id(&self) -> RunId {

@@ -5,7 +5,15 @@ All notable changes to SwarmTorch are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 2026-12-05 (Wave 17 `17A`–`17B-3b` & `ADR-0026` — Permanent `RUSTSEC-2026-0620` Retirement, Unified DP Authority & `STDPENC2`, Core Invariants)
+## [Unreleased] - 2026-12-07 (Wave 17 `17A`–`17B-4a-2` & `ADR-0026` — Permanent `RUSTSEC-2026-0620` Retirement, Unified DP Authority & `STDPENC2`, Artifact Schema & Sink Lock/Signature Hardening)
+
+### Artifact Sink Lock Ownership, Overflow Ordering, & Manifest Signature Preservation (`17B-4a-2` / `H-03`)
+- Added `RunArtifactSink::new_locked` and `RunArtifactSink::with_profile_locked` (acquiring and owning `.bundle.lock` from construction until `seal` / `seal_and_finalize` / `Drop`) and deprecated unlocked `RunArtifactSink::new` and `RunArtifactSink::with_profile` (which now acquire `.bundle.lock` around each mutation plus any manifest refresh).
+- Closed the creation-to-session lock gap in `DataOpsSession::create` via continuous lock handoff from `RunArtifactBundle::create_locked` into `RunArtifactSink::with_profile_and_lock`.
+- Enforced pre-effect validation across `RunArtifactSink` and `DataOpsSession`: unsigned manifest rewrites (`seal_and_finalize(None)`, `finalize_manifest`, `finalize_checkpoint_manifest(_, None)`, policy-driven refreshes, `DataOpsSession::{commit_and_close(None), finalize}`, and sibling DataOps mutators) now fail closed with `PermissionDenied` (or `InvalidData` when signature state cannot be established) before touching disk or in-memory state whenever the active or `committed_head.json`-pinned manifest is signed, and generation/write/snapshot-pair counter overflows fail closed with `InvalidData` before any lock or file effect.
+
+### Manifest Schema Validation & Bounded `$ref` Evaluation (`17B-4a-1` / `M-06`)
+- Validated `manifest.json` against its original raw bytes (rejecting duplicate keys and unknown fields at top, entry, and signature levels), hashed nested `manifest.json` artifacts by matching root `manifest.json` by exact path only, enforced `$ref` siblings, depth cap `32`, and step-budgeted evaluation in `schema_check.rs`.
 
 ### Permanent `RUSTSEC-2026-0620` Retirement, Direct Downstream Dalek Floor, & Rust `1.85` MSRV (`ADR-0026`)
 - Upgraded `swarm-torch-core` from `ed25519-dalek 2.1.1` / `curve25519-dalek 4.1.3` to `ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }` plus a direct non-optional `curve25519-dalek = { version = "5.1.0", default-features = false }` dependency (`>= 5.1.0, < 6`), retiring `RUSTSEC-2026-0620` across root and all six standalone adapters with **zero** root `deny.toml` or `cargo audit` ignores and deduplicating `adapters/swarm-torch-transport-iroh` to a single `curve25519-dalek 5.1.0`.

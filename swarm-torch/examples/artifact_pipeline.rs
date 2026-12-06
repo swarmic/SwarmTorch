@@ -12,7 +12,8 @@
 use std::sync::Arc;
 
 use swarm_torch::artifacts::{
-    DataOpsSession, OutputSpec, RunArtifactBundle, RunArtifactSink, TrustPolicy,
+    DataOpsSession, LockAcquisitionPolicy, OutputSpec, RunArtifactBundle, RunArtifactSink,
+    TrustPolicy,
 };
 use swarm_torch::report;
 
@@ -124,7 +125,8 @@ fn main() {
         ..Default::default()
     };
 
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     sink.write_graph(&graph).unwrap();
     println!("✓ graph.json written ({} nodes)", graph.nodes.len());
 

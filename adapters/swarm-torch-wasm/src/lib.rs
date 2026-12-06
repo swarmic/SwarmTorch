@@ -1682,7 +1682,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use swarm_torch::artifacts::{DataOpsSession, RunArtifactBundle, RunArtifactSink};
+    use swarm_torch::artifacts::{
+        DataOpsSession, LockAcquisitionPolicy, RunArtifactBundle, RunArtifactSink,
+    };
     use swarm_torch::native_runner::{NativeOpRunner, CONTENT_TYPE_OCTET_STREAM};
     use swarm_torch::scheduler::{
         execute_graph_sequential, execute_graph_with_isolation, RunnerIsolationProfile,
@@ -2143,7 +2145,8 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let run_id = RunId::from_bytes([0x42; 16]);
         let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-        let sink = Arc::new(RunArtifactSink::new(bundle));
+        let sink =
+            Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
         let mut session = DataOpsSession::new(sink);
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
 
@@ -3169,7 +3172,8 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let run_id = RunId::from_bytes([0x43; 16]);
         let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-        let sink = Arc::new(RunArtifactSink::new(bundle));
+        let sink =
+            Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
         let mut session = DataOpsSession::new(sink);
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
 
@@ -4000,7 +4004,8 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let run_id = RunId::from_bytes([0x66; 16]);
         let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-        let sink = Arc::new(RunArtifactSink::new(bundle));
+        let sink =
+            Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
         let mut session = DataOpsSession::new(sink);
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
 
@@ -4523,7 +4528,9 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let run_id = RunId::from_bytes([0x77; 16]);
         let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-        let mut session = DataOpsSession::new(Arc::new(RunArtifactSink::new(bundle)));
+        let mut session = DataOpsSession::new(Arc::new(
+            RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap(),
+        ));
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
         let in_bytes = b"hello";
         let in_hex: String = SandboxedExtensionPolicyV1::sha256_module(in_bytes)

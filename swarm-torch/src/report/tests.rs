@@ -1,7 +1,7 @@
 use super::*;
 use crate::artifacts::{
-    ArtifactWriteProfile, DataOpsSession, ManifestRefreshPolicy, RunArtifactBundle,
-    RunArtifactSink, SnapshotProfile,
+    ArtifactWriteProfile, DataOpsSession, LockAcquisitionPolicy, ManifestRefreshPolicy,
+    RunArtifactBundle, RunArtifactSink, SnapshotProfile,
 };
 use crate::report::render::{render_html, render_timeline};
 use std::fs;
@@ -568,7 +568,10 @@ fn mid_run_report_succeeds_with_manifest_always_policy() {
         snapshot_profile: SnapshotProfile::streaming(100),
         manifest_policy: ManifestRefreshPolicy::Always,
     };
-    let sink = std::sync::Arc::new(RunArtifactSink::with_profile(bundle, profile));
+    let sink = std::sync::Arc::new(
+        RunArtifactSink::with_profile_locked(bundle, profile, LockAcquisitionPolicy::FailFast)
+            .unwrap(),
+    );
     let mut session = DataOpsSession::with_profile(
         std::sync::Arc::clone(&sink),
         SnapshotProfile::streaming(100),

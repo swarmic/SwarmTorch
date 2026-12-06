@@ -496,7 +496,7 @@ fn emit_span_rejects_oversized_name_at_write_time() {
 
     let run_id = RunId::from_bytes([111u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = RunArtifactSink::new(bundle);
+    let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let span = SpanRecord {
         schema_version: 1,
@@ -525,7 +525,7 @@ fn emit_event_rejects_too_many_attrs_at_write_time() {
 
     let run_id = RunId::from_bytes([112u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = RunArtifactSink::new(bundle);
+    let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let mut attrs = AttrMap::new();
     for i in 0..(MAX_RECORD_ATTRS + 1) {
@@ -556,7 +556,7 @@ fn emit_metric_accepts_valid_record_at_write_time() {
 
     let run_id = RunId::from_bytes([113u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = RunArtifactSink::new(bundle);
+    let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let metric = MetricRecord {
         schema_version: 1,
@@ -583,7 +583,7 @@ fn emit_metric_rejects_oversized_unit_at_write_time() {
 
     let run_id = RunId::from_bytes([114u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = RunArtifactSink::new(bundle);
+    let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let metric = MetricRecord {
         schema_version: 1,
@@ -818,7 +818,8 @@ fn materialize_multi_output_is_all_or_nothing_on_write_failure() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([14u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -906,7 +907,8 @@ fn materialize_failure_preserves_in_memory_session_state() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([15u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -993,7 +995,8 @@ fn fingerprint_changes_when_node_def_changes() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([10u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -1027,7 +1030,8 @@ fn fingerprint_changes_when_node_def_changes() {
         RunId::from_bytes([11u8; 16]),
     )
     .unwrap();
-    let sink2 = Arc::new(RunArtifactSink::new(bundle2));
+    let sink2 =
+        Arc::new(RunArtifactSink::new_locked(bundle2, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session2 = DataOpsSession::new(Arc::clone(&sink2));
     session2
         .register_source(
@@ -1060,7 +1064,8 @@ fn fingerprint_changes_when_upstream_changes() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([20u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register two different sources
@@ -1163,7 +1168,8 @@ fn multi_output_fingerprints_unique() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([25u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -1239,7 +1245,8 @@ fn lineage_dedupes_repeated_edges() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([30u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -1321,7 +1328,8 @@ fn snapshot_determinism() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([40u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source and transform
@@ -1390,7 +1398,8 @@ fn trust_propagates_from_untrusted_input() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([50u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register UNTRUSTED source
@@ -1473,7 +1482,8 @@ fn unsafe_reasons_include_untrusted_input() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([51u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -1548,7 +1558,8 @@ fn trust_propagates_from_unsafe_extension() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([60u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register TRUSTED source
@@ -1619,7 +1630,8 @@ fn unsafe_reasons_include_unsafe_extension() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([61u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -1694,7 +1706,8 @@ fn untrusted_transform_audit_adds_unsafe_extension_reason() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([62u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -1772,7 +1785,8 @@ fn source_descriptor_rejects_oversized_uri() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([62u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -1809,7 +1823,8 @@ fn source_descriptor_rejects_oversized_etag_or_version() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([63u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -1848,7 +1863,8 @@ fn materialize_fails_on_missing_input_asset() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([70u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Do NOT register "dataset://ns/raw" — it's missing from registry
@@ -1892,7 +1908,8 @@ fn materialize_fails_on_invalid_input_fingerprint_hex() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([71u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source, then intentionally corrupt fingerprint.
@@ -1960,7 +1977,8 @@ fn lineage_uses_pre_mutation_input_fingerprint_for_in_place_transform() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([72u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2034,7 +2052,8 @@ fn materialize_rejects_output_not_declared_in_node() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([73u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2096,7 +2115,8 @@ fn materialize_rejects_missing_declared_node_output() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([74u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2161,7 +2181,8 @@ fn materialize_rejects_duplicate_output_asset_keys() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([75u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2227,7 +2248,8 @@ fn materialize_rejects_duplicate_declared_node_outputs() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([76u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2297,7 +2319,8 @@ fn predict_err_on_missing_input() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([80u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let session = DataOpsSession::new(Arc::clone(&sink));
 
     // Node has an input that isn't registered
@@ -2333,7 +2356,8 @@ fn predict_err_on_output_contract_violation() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([83u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2398,7 +2422,8 @@ fn schema_aware_prediction_matches_materialization() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([81u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2488,7 +2513,8 @@ fn cache_hit_is_asset_key_scoped() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([82u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     // Register source
@@ -2558,7 +2584,8 @@ fn materialization_v2_includes_input_provenance() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([90u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -2638,7 +2665,8 @@ fn cache_hit_is_derived_from_cache_decision() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([91u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -2755,7 +2783,8 @@ fn registry_updates_log_replays_to_snapshot_equivalence() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([101u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session =
         DataOpsSession::with_profile(Arc::clone(&sink), SnapshotProfile::streaming(2));
 
@@ -2865,7 +2894,8 @@ fn lineage_updates_log_replays_to_snapshot_equivalence() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([102u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session =
         DataOpsSession::with_profile(Arc::clone(&sink), SnapshotProfile::streaming(3));
 
@@ -2978,7 +3008,8 @@ fn streaming_profile_defers_snapshot_rewrite_until_interval() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([103u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session =
         DataOpsSession::with_profile(Arc::clone(&sink), SnapshotProfile::streaming(2));
 
@@ -3069,7 +3100,10 @@ fn strict_profile_updates_manifest_on_each_write() {
         snapshot_profile: SnapshotProfile::strict(),
         manifest_policy: ManifestRefreshPolicy::Always,
     };
-    let sink = Arc::new(RunArtifactSink::with_profile(bundle, profile));
+    let sink = Arc::new(
+        RunArtifactSink::with_profile_locked(bundle, profile, LockAcquisitionPolicy::FailFast)
+            .unwrap(),
+    );
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -3134,7 +3168,9 @@ fn manifest_interval_policy_refreshes_after_n_writes() {
         snapshot_profile: SnapshotProfile::strict(),
         manifest_policy: ManifestRefreshPolicy::IntervalN(2),
     };
-    let sink = RunArtifactSink::with_profile(bundle, profile);
+    let sink =
+        RunArtifactSink::with_profile_locked(bundle, profile, LockAcquisitionPolicy::FailFast)
+            .unwrap();
 
     let event = EventRecord {
         schema_version: 1,
@@ -3174,7 +3210,8 @@ fn artifact_pipeline_smoke_after_artifacts_module_split() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([106u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {
@@ -3236,7 +3273,8 @@ fn materialization_schema_stable_after_artifacts_module_split() {
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([107u8; 16]);
     let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    let sink = Arc::new(RunArtifactSink::new(bundle));
+    let sink =
+        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
 
     let source = SourceDescriptorV0 {

@@ -5760,13 +5760,13 @@ fn m06_tagent_writer_self_check_rejects_oversized_manifest_before_any_write() {
     let manifest_path = run_dir.join("manifest.json");
     let committed = fs::read(&manifest_path).unwrap();
 
-    // ~1 KiB relative paths (valid: <= 1024 bytes) so a few thousand empty files push the
-    // pretty-printed manifest past MAX_MANIFEST_BYTES.
-    let seg = "s".repeat(240);
-    let deep = run_dir.join("artifacts").join(&seg).join(&seg).join(&seg);
+    // ~500 B relative paths (valid: <= 1024 B and total absolute path < macOS PATH_MAX = 1024 B)
+    // so ~6,800 empty files push the pretty-printed manifest cleanly past MAX_MANIFEST_BYTES (4 MiB).
+    let seg = "s".repeat(160);
+    let deep = run_dir.join("artifacts").join(&seg).join(&seg);
     fs::create_dir_all(&deep).unwrap();
-    for i in 0..3_900u32 {
-        fs::write(deep.join(format!("{i:0>240}")), b"").unwrap();
+    for i in 0..6_800u32 {
+        fs::write(deep.join(format!("{i:0>160}")), b"").unwrap();
     }
 
     for signed in [true, false] {

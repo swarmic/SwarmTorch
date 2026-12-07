@@ -1042,6 +1042,17 @@ fn paths_overlap(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    let expected_target = match path.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(path).is_ok_and(|target| target == Path::new(expected_target))
+}
+
 fn reject_symlink_chain(path: &Path) -> io::Result<()> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -1051,6 +1062,10 @@ fn reject_symlink_chain(path: &Path) -> io::Result<()> {
     let mut cur = PathBuf::new();
     for comp in abs.components() {
         cur.push(comp.as_os_str());
+        #[cfg(target_os = "macos")]
+        if is_macos_system_root_symlink(&cur) {
+            continue;
+        }
         // Always probe with `symlink_metadata` (not `.exists()`) so dangling symlinks are caught too.
         reject_if_symlink(&cur)?;
     }

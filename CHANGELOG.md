@@ -5,7 +5,11 @@ All notable changes to SwarmTorch are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 2026-12-07 (Wave 17 `17A`–`17B-4a-2` & `ADR-0026` — Permanent `RUSTSEC-2026-0620` Retirement, Unified DP Authority & `STDPENC2`, Artifact Schema & Sink Lock/Signature Hardening)
+## [Unreleased] - 2026-12-07 (Wave 17 `17A`–`17B-4a-3` & `ADR-0026` — Permanent `RUSTSEC-2026-0620` Retirement, Unified DP Authority & `STDPENC2`, Artifact Schema, Lock/Signature, & Path Confinement Hardening)
+
+### Bundle Path Confinement, Confined Lock Open, & Portable Manifest Path Rules (`17B-4a-3` / `H-01` / `AUD-H07`)
+- Added component-by-component confined bundle-root traversal, directory creation (`ensure_dir_confined`), and non-following kernel handle opens (`O_NOFOLLOW` on Unix via `libc`, `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_ATTRIBUTE_REPARSE_POINT` handle verification on Windows under `#![forbid(unsafe_code)]`) across `BundleLockGuard::acquire`, `RunArtifactBundle`, `cas`, `dp_ledger`, `DataOpsSession`, `RunArtifactSink`, `coordinator`, and `native_runner` — rejecting ancestor and leaf symlinks and Windows NTFS directory junctions/reparse points before locking, truncating, reading, or writing (and eliminating double-open read TOCTOU).
+- Hardened `validate_manifest_path` and manifest entry validation (`finalize_manifest`, `verify_and_load`, `verify_committed_head`) identically on Unix and Windows to reject Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`/`COM¹²³`, `LPT0..9`/`LPT¹²³`, `CONIN$`, `CONOUT$`, with or without extensions), trailing dots/spaces, forbidden portable filename characters (`< > " | ? *`), root `manifest.json` aliases (`MANIFEST.JSON`, `manifest.json.`), case-folded duplicate paths, conflicting directory casing, and file-vs-directory prefix collisions, while keeping nested `.../manifest.json` hashed and failing closed on symlinks/reparse points or non-UTF-8 paths during bundle finalization.
 
 ### Artifact Sink Lock Ownership, Overflow Ordering, & Manifest Signature Preservation (`17B-4a-2` / `H-03`)
 - Added `RunArtifactSink::new_locked` and `RunArtifactSink::with_profile_locked` (acquiring and owning `.bundle.lock` from construction until `seal` / `seal_and_finalize` / `Drop`) and deprecated unlocked `RunArtifactSink::new` and `RunArtifactSink::with_profile` (which now acquire `.bundle.lock` around each mutation plus any manifest refresh).

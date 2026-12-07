@@ -623,6 +623,7 @@ dependencies = [
  "fs4",
  "ghash",
  "hkdf",
+ "libc",
  "polyval",
  "regex",
  "serde",

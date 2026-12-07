@@ -1,11 +1,20 @@
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
 use super::lock::BUNDLE_LOCK_FILE_NAME;
+
+/// Win32 `FILE_ATTRIBUTE_REPARSE_POINT` (covers symlinks, NTFS directory junctions, mount points).
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+/// Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (open the reparse point itself rather than following it).
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Maximum permitted byte size for `manifest.json` (`4 MiB`).
 pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -20,11 +29,112 @@ pub const MAX_NDJSON_LINES: usize = 250_000;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn reject_if_symlink(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+/// Return `true` if `meta` describes a symlink or (on Windows) any reparse point such as an
+/// NTFS directory junction or mount point (`H-01` / `AUD-H07`).
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn apply_no_follow_flags(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = opts;
+    }
+}
+
+fn is_unix_nofollow_symlink_err(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(code) = err.raw_os_error() else {
+            return false;
+        };
+        #[cfg(target_os = "freebsd")]
+        {
+            code == libc::ELOOP || code == libc::EMLINK
+        }
+        #[cfg(target_os = "netbsd")]
+        {
+            code == libc::ELOOP || code == libc::EFTYPE
+        }
+        #[cfg(not(any(target_os = "freebsd", target_os = "netbsd")))]
+        {
+            code == libc::ELOOP
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn open_no_follow(opts: &OpenOptions, path: &Path) -> io::Result<File> {
+    opts.open(path).map_err(|err| {
+        if is_unix_nofollow_symlink_err(&err) {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing to follow symlink at {}", path.display()),
+            )
+        } else {
+            err
+        }
+    })
+}
+
+fn verify_opened_regular_handle(file: &File, path: &Path) -> io::Result<u64> {
+    let opened_meta = file.metadata()?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("refusing to follow symlink at {}", path.display()),
+            format!(
+                "refusing to follow symlink or reparse point at {}",
+                path.display()
+            ),
+        ));
+    }
+    if !opened_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("opened path {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(opened_meta.len())
+}
+
+/// Strip any trailing path separators so `fs::symlink_metadata` inspects a symlink/reparse leaf
+/// itself rather than following it via POSIX `lstat("link/")` directory resolution (`H-01`).
+fn strip_trailing_sep(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+pub(crate) fn reject_if_symlink(path: &Path) -> io::Result<()> {
+    let probe = strip_trailing_sep(path);
+    match fs::symlink_metadata(&probe) {
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to follow symlink or reparse point at {}",
+                path.display()
+            ),
         )),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -33,10 +143,14 @@ pub(crate) fn reject_if_symlink(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn path_is_present_no_symlink(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+    let probe = strip_trailing_sep(path);
+    match fs::symlink_metadata(&probe) {
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("refusing to follow symlink at {}", path.display()),
+            format!(
+                "refusing to follow symlink or reparse point at {}",
+                path.display()
+            ),
         )),
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -58,12 +172,203 @@ pub(crate) fn reject_path_or_parent_symlink(path: &Path) -> io::Result<()> {
     reject_if_symlink(path)
 }
 
-pub(crate) fn open_regular_no_symlink(path: &Path) -> io::Result<(File, u64)> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+/// Verify that `root` exists, is a real directory, and is neither a symlink nor a Windows reparse
+/// point (`H-01` / `AUD-H07`). Does not inspect OS-level parent links above `root` (e.g., macOS
+/// `/var -> /private/var`).
+pub(crate) fn validate_bundle_root(root: &Path) -> io::Result<()> {
+    let probe = strip_trailing_sep(root);
+    let meta = fs::symlink_metadata(&probe)?;
+    if is_symlink_or_reparse(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("refusing to follow symlink at {}", path.display()),
+            format!(
+                "refusing symlink or reparse point at bundle root {}",
+                root.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected directory at bundle root {}", root.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Return `true` if `root` or any existing component along `root/rel` is a symlink or Windows
+/// reparse point (`H-01`).
+pub(crate) fn has_symlink_or_reparse_along(root: &Path, rel: &Path) -> bool {
+    let root_probe = strip_trailing_sep(root);
+    if fs::symlink_metadata(&root_probe)
+        .map(|m| is_symlink_or_reparse(&m))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let Ok(comps) = collect_normal_rel_components(rel) else {
+        return false;
+    };
+    let mut cur = root_probe;
+    for comp in comps {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if is_symlink_or_reparse(&meta) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn collect_normal_rel_components(rel: &Path) -> io::Result<Vec<&OsStr>> {
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => comps.push(c),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "bundle-relative path contains non-normal component: {}",
+                        rel.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if comps.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bundle-relative path must not be empty",
+        ));
+    }
+    Ok(comps)
+}
+
+/// Walk `rel_dir` component-by-component under `root`, creating missing subdirectories with
+/// `create_dir` and failing closed if `root` or any existing component is a symlink, Windows
+/// reparse point / junction, or non-directory (`H-01` / `AUD-H07`).
+pub(crate) fn ensure_dir_confined(root: &Path, rel_dir: &Path) -> io::Result<PathBuf> {
+    validate_bundle_root(root)?;
+    let comps = collect_normal_rel_components(rel_dir)?;
+    let mut cur = root.to_path_buf();
+    for comp in comps {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing symlink or reparse point ancestor at {}",
+                            cur.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected directory ancestor at {}", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "refusing symlink, reparse point, or non-directory ancestor at {}",
+                                cur.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(create_err) => return Err(create_err),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cur)
+}
+
+/// Validate `root` and every existing ancestor and leaf component of `rel` under `root` (`H-01` /
+/// `AUD-H07`), rejecting symlinks, Windows reparse points / junctions, and non-directory
+/// ancestors.
+fn resolve_confined_path(root: &Path, rel: &Path) -> io::Result<PathBuf> {
+    validate_bundle_root(root)?;
+    let comps = collect_normal_rel_components(rel)?;
+    let mut cur = strip_trailing_sep(root);
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let is_leaf = idx + 1 == comps.len();
+        let meta = fs::symlink_metadata(&cur)?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to follow symlink or reparse point at {}",
+                    cur.display()
+                ),
+            ));
+        }
+        if !is_leaf && !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected directory ancestor at {}", cur.display()),
+            ));
+        }
+    }
+    Ok(cur)
+}
+
+/// Check whether `root/rel` exists without following symlinks or Windows reparse points along
+/// `root`, any ancestor component, or the leaf (`H-01` / `AUD-H07`).
+pub(crate) fn path_is_present_confined(root: &Path, rel: &Path) -> io::Result<bool> {
+    validate_bundle_root(root)?;
+    let comps = collect_normal_rel_components(rel)?;
+    let mut cur = root.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let is_leaf = idx + 1 == comps.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to follow symlink or reparse point at {}",
+                            cur.display()
+                        ),
+                    ));
+                }
+                if !is_leaf && !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected directory ancestor at {}", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn open_regular_no_symlink(path: &Path) -> io::Result<(File, u64)> {
+    let probe = strip_trailing_sep(path);
+    let meta = fs::symlink_metadata(&probe)?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to follow symlink or reparse point at {}",
+                path.display()
+            ),
         ));
     }
     if !meta.is_file() {
@@ -72,21 +377,123 @@ pub(crate) fn open_regular_no_symlink(path: &Path) -> io::Result<(File, u64)> {
             format!("expected regular file at {}", path.display()),
         ));
     }
-    let file = File::open(path)?;
-    let opened_meta = file.metadata()?;
-    if !opened_meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("opened path {} is not a regular file", path.display()),
-        ));
-    }
-    Ok((file, opened_meta.len()))
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_no_follow_flags(&mut opts);
+    let file = open_no_follow(&opts, &probe)?;
+    let opened_len = verify_opened_regular_handle(&file, &probe)?;
+    Ok((file, opened_len))
 }
 
-pub(crate) fn ensure_file(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
+/// Open a regular file at `root/rel` for reading after component-by-component ancestor & leaf
+/// symlink/reparse verification, kernel non-following open (`O_NOFOLLOW` /
+/// `FILE_FLAG_OPEN_REPARSE_POINT`), handle regular-file verification, and canonical root
+/// containment verification (`H-01` / `AUD-H07`).
+pub(crate) fn open_confined_regular_read(
+    root: &Path,
+    rel: &Path,
+    canonical_root: Option<&Path>,
+) -> io::Result<(File, u64, PathBuf)> {
+    let full = resolve_confined_path(root, rel)?;
+    let (file, opened_len) = open_regular_no_symlink(&full)?;
+    let canon_root: Cow<'_, Path> = match canonical_root {
+        Some(c) => Cow::Borrowed(c),
+        None => Cow::Owned(root.canonicalize()?),
+    };
+    let canonical = full.canonicalize()?;
+    if !canonical.starts_with(canon_root.as_ref()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest path escapes bundle root: {}", rel.display()),
+        ));
+    }
+    Ok((file, opened_len, full))
+}
+
+/// Open (or create without truncation) the bundle lockfile `root/lock_name` without following
+/// symlinks or Windows reparse points on `root` or the lockfile leaf (`H-01` / `AUD-H07`).
+pub(crate) fn open_confined_lock_file(root: &Path, lock_name: &str) -> io::Result<(File, PathBuf)> {
+    validate_bundle_root(root)?;
+    let comps = collect_normal_rel_components(Path::new(lock_name))?;
+    if comps.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lockfile name must be a single path component",
+        ));
+    }
+    let lock_path = root.join(comps[0]);
+    match fs::symlink_metadata(&lock_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing to follow symlink or reparse point at {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected regular lockfile at {}", lock_path.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    // Never pass `.truncate(true)` here: truncation before holding the kernel lock (or before
+    // verifying the opened handle is a non-reparse regular file) would clobber active metadata
+    // or a symlink target.
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    apply_no_follow_flags(&mut opts);
+    let file = open_no_follow(&opts, &lock_path)?;
+    let _ = verify_opened_regular_handle(&file, &lock_path)?;
+    Ok((file, lock_path))
+}
+
+/// Open an existing regular file at `root/rel` with write permission solely for `File::sync_all()`,
+/// enforcing ancestor & leaf confinement and non-following open flags (`H-01` / `AUD-H07`).
+pub(crate) fn open_confined_sync_handle(root: &Path, rel: &Path) -> io::Result<File> {
+    let full = resolve_confined_path(root, rel)?;
+    let meta = fs::symlink_metadata(&full)?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing symlink or non-regular file at {}", full.display()),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    apply_no_follow_flags(&mut opts);
+    let file = open_no_follow(&opts, &full)?;
+    let _ = verify_opened_regular_handle(&file, &full)?;
+    Ok(file)
+}
+
+fn ensure_parent_dir_confined(root: &Path, rel: &Path) -> io::Result<PathBuf> {
+    let comps = collect_normal_rel_components(rel)?;
+    if comps.len() > 1 {
+        let mut parent_rel = PathBuf::new();
+        for c in &comps[..comps.len() - 1] {
+            parent_rel.push(c);
+        }
+        let parent_dir = ensure_dir_confined(root, &parent_rel)?;
+        Ok(parent_dir.join(comps[comps.len() - 1]))
+    } else {
+        validate_bundle_root(root)?;
+        Ok(root.join(comps[0]))
+    }
+}
+
+pub(crate) fn ensure_file_confined(root: &Path, rel: &Path) -> io::Result<()> {
+    let path = ensure_parent_dir_confined(root, rel)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("refusing symlink or non-regular file at {}", path.display()),
@@ -97,12 +504,13 @@ pub(crate) fn ensure_file(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let f = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    apply_no_follow_flags(&mut opts);
+    let f = open_no_follow(&opts, &path)?;
+    let _ = verify_opened_regular_handle(&f, &path)?;
     f.sync_all()?;
-    sync_parent_dir(path)?;
+    sync_parent_dir(&path)?;
     Ok(())
 }
 
@@ -114,8 +522,26 @@ pub(crate) fn write_json_pretty_atomic<T: serde::Serialize>(
     atomic_write(path, &json)
 }
 
+pub(crate) fn write_json_pretty_atomic_confined<T: serde::Serialize>(
+    root: &Path,
+    rel: &Path,
+    value: &T,
+) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    atomic_write_confined(root, rel, &json)
+}
+
+#[cfg(test)]
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let bytes = read_bytes_bounded(path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    parse_json_slice(&bytes)
+}
+
+pub(crate) fn read_json_confined<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    rel: &Path,
+) -> io::Result<T> {
+    let bytes = read_bytes_bounded_confined(root, rel, MAX_SINGLE_ARTIFACT_BYTES)?;
     parse_json_slice(&bytes)
 }
 
@@ -261,9 +687,13 @@ pub(crate) fn parse_ndjson_slice_bounded<T: serde::de::DeserializeOwned>(
     Ok(out)
 }
 
-/// Read a file into memory enforcing a hard pre-allocation and streaming byte cap (`max_bytes`).
-pub(crate) fn read_bytes_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let (file, meta_len) = open_regular_no_symlink(path)?;
+/// Read an already-opened verified regular file handle into memory enforcing `max_bytes`.
+pub(crate) fn read_bytes_bounded_from_file(
+    file: File,
+    meta_len: u64,
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
     if meta_len > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -292,8 +722,27 @@ pub(crate) fn read_bytes_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<
     Ok(out)
 }
 
-/// Read a file in a single streaming pass while verifying `expected_bytes` and computing SHA-256.
-pub(crate) fn read_and_hash_bounded(
+/// Read a file into memory enforcing a hard pre-allocation and streaming byte cap (`max_bytes`).
+pub(crate) fn read_bytes_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let (file, meta_len) = open_regular_no_symlink(path)?;
+    read_bytes_bounded_from_file(file, meta_len, path, max_bytes)
+}
+
+/// Read `root/rel` via a single confined non-following handle enforcing `max_bytes` (`H-01`).
+pub(crate) fn read_bytes_bounded_confined(
+    root: &Path,
+    rel: &Path,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    let (file, meta_len, full) = open_confined_regular_read(root, rel, None)?;
+    read_bytes_bounded_from_file(file, meta_len, &full, max_bytes)
+}
+
+/// Read an already-opened verified regular file handle in one streaming pass while checking
+/// `expected_bytes` and computing SHA-256.
+pub(crate) fn read_and_hash_bounded_from_file(
+    file: File,
+    meta_len: u64,
     path: &Path,
     expected_bytes: u64,
     max_bytes: u64,
@@ -309,7 +758,6 @@ pub(crate) fn read_and_hash_bounded(
             ),
         ));
     }
-    let (file, meta_len) = open_regular_no_symlink(path)?;
     if meta_len != expected_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -378,19 +826,42 @@ pub enum DurabilityPolicyV1 {
     SyncAtCommit,
 }
 
-pub(crate) fn append_ndjson_with_policy<T: serde::Serialize>(
+fn append_ndjson_at_checked_path<T: serde::Serialize>(
     path: &Path,
     record: &T,
     policy: DurabilityPolicyV1,
 ) -> io::Result<()> {
-    reject_existing_parent_symlink(path)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_symlink_or_reparse(&meta) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to follow symlink or reparse point at {}",
+                    path.display()
+                ),
+            ));
         }
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing append: path is a directory at {}", path.display()),
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing non-regular file at {}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    reject_if_symlink(path)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    apply_no_follow_flags(&mut opts);
+    let mut file = open_no_follow(&opts, path)?;
+    let _ = verify_opened_regular_handle(&file, path)?;
     let line = serde_json::to_string(record).map_err(io::Error::other)?;
     let mut buf = line.into_bytes();
     buf.push(b'\n');
@@ -403,6 +874,30 @@ pub(crate) fn append_ndjson_with_policy<T: serde::Serialize>(
     Ok(())
 }
 
+pub(crate) fn append_ndjson_with_policy<T: serde::Serialize>(
+    path: &Path,
+    record: &T,
+    policy: DurabilityPolicyV1,
+) -> io::Result<()> {
+    reject_existing_parent_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    append_ndjson_at_checked_path(path, record, policy)
+}
+
+pub(crate) fn append_ndjson_confined<T: serde::Serialize>(
+    root: &Path,
+    rel: &Path,
+    record: &T,
+    policy: DurabilityPolicyV1,
+) -> io::Result<()> {
+    let path = ensure_parent_dir_confined(root, rel)?;
+    append_ndjson_at_checked_path(&path, record, policy)
+}
+
 pub(crate) fn is_transient_or_lock_file_name(file_name: &str) -> bool {
     file_name == BUNDLE_LOCK_FILE_NAME
         || file_name.ends_with(".tmp")
@@ -413,10 +908,19 @@ pub(crate) fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> io:
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing symlink or reparse point inside bundle at {}",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
             collect_files_recursive(&path, out)?;
-        } else if ty.is_file() {
+        } else if meta.is_file() {
             if path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -426,6 +930,14 @@ pub(crate) fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> io:
                 continue;
             }
             out.push(path);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing non-regular file inside bundle at {}",
+                    path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -441,26 +953,57 @@ pub(crate) fn rel_path_string(path: &Path, base: &Path) -> io::Result<String> {
 
     let mut parts = Vec::new();
     for c in rel.components() {
-        parts.push(c.as_os_str().to_string_lossy().to_string());
+        let Component::Normal(seg) = c else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bundle path contains non-normal component",
+            ));
+        };
+        let seg_str = seg.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bundle path contains non-UTF-8 bytes",
+            )
+        })?;
+        parts.push(seg_str);
     }
     Ok(parts.join("/"))
 }
 
-pub(crate) fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
-    let (mut file, _len) = open_regular_no_symlink(path)?;
+/// Stream-hash `root/rel` via a single confined non-following handle and return `(sha256, bytes)`,
+/// failing closed if the file changes length during hashing (`H-01`).
+pub(crate) fn sha256_and_len_confined(
+    root: &Path,
+    rel: &Path,
+    canonical_root: Option<&Path>,
+) -> io::Result<([u8; 32], u64)> {
+    let (mut file, meta_len, full) = open_confined_regular_read(root, rel, canonical_root)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
+    let mut hashed_len: u64 = 0;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        hashed_len = hashed_len.checked_add(n as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "file byte count overflow")
+        })?;
+    }
+    if hashed_len != meta_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file {} changed size during hashing ({meta_len} -> {hashed_len})",
+                full.display()
+            ),
+        ));
     }
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest[..]);
-    Ok(out)
+    Ok((out, hashed_len))
 }
 
 /// Sync the parent directory of `path` on Unix/POSIX (`File::open(parent)?.sync_all()`).
@@ -476,7 +1019,11 @@ pub(crate) fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
 pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let dir = File::open(parent)?;
+            let parent_probe = strip_trailing_sep(parent);
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            apply_no_follow_flags(&mut opts);
+            let dir = open_no_follow(&opts, &parent_probe)?;
             dir.sync_all()?;
         }
     }
@@ -503,21 +1050,15 @@ fn next_unique_staging_path(target_path: &Path) -> io::Result<PathBuf> {
     Ok(target_path.with_file_name(tmp_name))
 }
 
-/// Write `bytes` to a unique staging file, check `sync_all()`, rename to `path`, and sync parent dir.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    reject_path_or_parent_symlink(path)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
+fn atomic_write_at_checked_path(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    reject_if_symlink(path)?;
     let tmp_path = next_unique_staging_path(path)?;
     let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        apply_no_follow_flags(&mut opts);
+        let mut f = open_no_follow(&opts, &tmp_path)?;
+        let _ = verify_opened_regular_handle(&f, &tmp_path)?;
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
@@ -525,6 +1066,11 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })();
 
     if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = reject_if_symlink(path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -538,21 +1084,36 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Write `bytes` to a unique staging file, check `sync_all()`, rename to `path`, and sync parent dir.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    reject_path_or_parent_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    atomic_write_at_checked_path(path, bytes)
+}
+
+/// Write `bytes` atomically to `root/rel` after component-by-component ancestor & leaf
+/// confinement checks (`H-01` / `AUD-H07`).
+pub(crate) fn atomic_write_confined(root: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
+    let path = ensure_parent_dir_confined(root, rel)?;
+    atomic_write_at_checked_path(&path, bytes)
+}
+
 fn verify_existing_cas_blob(
-    blob_path: &Path,
+    run_dir: &Path,
+    blob_rel: &Path,
     expected_len: u64,
     expected_sha256: &[u8; 32],
     hex_digest: &str,
 ) -> io::Result<()> {
-    let meta = fs::symlink_metadata(blob_path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("existing CAS entry {hex_digest} is not a regular file"),
-        ));
-    }
-    let (_, disk_sha) = read_and_hash_bounded(
-        blob_path,
+    let (file, meta_len, full) = open_confined_regular_read(run_dir, blob_rel, None)?;
+    let (_, disk_sha) = read_and_hash_bounded_from_file(
+        file,
+        meta_len,
+        &full,
         expected_len,
         expected_len.max(MAX_SINGLE_ARTIFACT_BYTES),
     )?;
@@ -569,6 +1130,8 @@ fn verify_existing_cas_blob(
 /// (`ADR-0023` §2.2, `ST-05`).
 ///
 /// - Verifies `SHA-256(bytes) == expected_sha256`.
+/// - Confines `run_dir`, `blobs/`, and `blobs/sha256/` component-by-component against symlinks
+///   and Windows reparse points (`H-01` / `AUD-H07`).
 /// - If the target CAS object already exists on disk (either prior to staging or via concurrent
 ///   collision), verifies that it is a regular non-symlink file with exact byte length and
 ///   SHA-256 digest before returning `Ok(blob_path)` (never overwriting an existing CAS object,
@@ -590,13 +1153,19 @@ pub(crate) fn write_once_cas_blob(
 
     let hex_digest = hex_lower(expected_sha256);
     let expected_len = bytes.len() as u64;
-    let cas_dir = run_dir.join("blobs").join("sha256");
-    fs::create_dir_all(&cas_dir)?;
+    let cas_dir = ensure_dir_confined(run_dir, Path::new("blobs/sha256"))?;
+    let blob_rel = Path::new("blobs").join("sha256").join(&hex_digest);
     let blob_path = cas_dir.join(&hex_digest);
 
     match fs::symlink_metadata(&blob_path) {
         Ok(_) => {
-            verify_existing_cas_blob(&blob_path, expected_len, expected_sha256, &hex_digest)?;
+            verify_existing_cas_blob(
+                run_dir,
+                &blob_rel,
+                expected_len,
+                expected_sha256,
+                &hex_digest,
+            )?;
             return Ok(blob_path);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -605,10 +1174,11 @@ pub(crate) fn write_once_cas_blob(
 
     let tmp_path = next_unique_staging_path(&blob_path)?;
     let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        apply_no_follow_flags(&mut opts);
+        let mut f = open_no_follow(&opts, &tmp_path)?;
+        let _ = verify_opened_regular_handle(&f, &tmp_path)?;
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
@@ -627,7 +1197,13 @@ pub(crate) fn write_once_cas_blob(
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let _ = fs::remove_file(&tmp_path);
-            verify_existing_cas_blob(&blob_path, expected_len, expected_sha256, &hex_digest)?;
+            verify_existing_cas_blob(
+                run_dir,
+                &blob_rel,
+                expected_len,
+                expected_sha256,
+                &hex_digest,
+            )?;
             return Ok(blob_path);
         }
         Err(link_err) => {
@@ -636,7 +1212,13 @@ pub(crate) fn write_once_cas_blob(
             // `Unsupported` on FAT/overlay mounts).
             if fs::symlink_metadata(&blob_path).is_ok() {
                 let _ = fs::remove_file(&tmp_path);
-                verify_existing_cas_blob(&blob_path, expected_len, expected_sha256, &hex_digest)?;
+                verify_existing_cas_blob(
+                    run_dir,
+                    &blob_rel,
+                    expected_len,
+                    expected_sha256,
+                    &hex_digest,
+                )?;
                 return Ok(blob_path);
             }
             if link_err.kind() == io::ErrorKind::Unsupported {
@@ -644,7 +1226,8 @@ pub(crate) fn write_once_cas_blob(
                     let _ = fs::remove_file(&tmp_path);
                     if fs::symlink_metadata(&blob_path).is_ok() {
                         verify_existing_cas_blob(
-                            &blob_path,
+                            run_dir,
+                            &blob_rel,
                             expected_len,
                             expected_sha256,
                             &hex_digest,

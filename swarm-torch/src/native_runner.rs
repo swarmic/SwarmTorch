@@ -32,8 +32,8 @@ use crate::artifacts::schema_check::{
 };
 use crate::artifacts::{
     cmp_json_numbers, hex_lower, parse_cas_uri_digest, parse_finite_json_number_str,
-    read_bytes_bounded, write_once_cas_blob, OutputSpec, MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES,
-    MAX_SINGLE_ARTIFACT_BYTES,
+    read_bytes_bounded_confined, write_once_cas_blob, OutputSpec, MAX_NDJSON_LINES,
+    MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES,
 };
 
 /// Maximum number of rows permitted in a validated [`ColumnarTableV1`] (`ST-15`).
@@ -1155,11 +1155,10 @@ fn read_verified_cas_input(run_dir: &Path, instance: &AssetInstanceV1) -> io::Re
             ),
         )
     })?;
-    let blob_path = run_dir
-        .join("blobs")
+    let blob_rel = Path::new("blobs")
         .join("sha256")
         .join(hex_lower(&expected_sha));
-    let bytes = read_bytes_bounded(&blob_path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let bytes = read_bytes_bounded_confined(run_dir, &blob_rel, MAX_SINGLE_ARTIFACT_BYTES)?;
     let actual_digest = Sha256::digest(&bytes);
     if actual_digest.as_slice() != expected_sha {
         return Err(io::Error::new(

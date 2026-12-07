@@ -66,8 +66,9 @@ pub(crate) use io::read_json;
 pub(crate) use io::{
     append_ndjson_with_policy, cmp_json_numbers, decode_hex_exact, hex_lower,
     open_regular_no_symlink, parse_finite_json_number_str, parse_json_slice,
-    parse_ndjson_slice_bounded, path_is_present_no_symlink, read_bytes_bounded, reject_if_symlink,
-    reject_path_or_parent_symlink, sync_parent_dir, write_json_pretty_atomic, write_once_cas_blob,
+    parse_ndjson_slice_bounded, path_is_present_confined, read_bytes_bounded,
+    read_bytes_bounded_confined, reject_if_symlink, reject_path_or_parent_symlink, sync_parent_dir,
+    write_json_pretty_atomic, write_once_cas_blob,
 };
 
 pub(crate) fn record_validation_error_to_io<E: core::fmt::Display>(e: E) -> std::io::Error {

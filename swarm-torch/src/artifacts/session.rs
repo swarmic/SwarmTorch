@@ -27,8 +27,9 @@ use super::cas::{
 };
 use super::io::{
     decode_hex_exact, hex_lower, parse_json_slice, parse_ndjson_slice_bounded,
-    path_is_present_no_symlink, read_bytes_bounded, sha256_file, write_json_pretty_atomic,
-    MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES,
+    path_is_present_confined, read_bytes_bounded_confined, sha256_and_len_confined,
+    write_json_pretty_atomic_confined, MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES,
+    MAX_SINGLE_ARTIFACT_BYTES,
 };
 use super::lock::{BundleLockGuard, LockAcquisitionPolicy};
 use super::{ArtifactWriteProfile, RunArtifactBundle, RunArtifactSink, SnapshotProfile};
@@ -86,14 +87,22 @@ impl SnapshotPairWrite {
     fn write(&self, bundle: &RunArtifactBundle) -> io::Result<()> {
         bundle.write_dataset_registry(&self.registry)?;
         bundle.write_dataset_lineage(&self.lineage)?;
-        let datasets_dir = bundle.run_dir().join("datasets");
+        let run_dir = bundle.run_dir();
+        let (reg_sha, _) =
+            sha256_and_len_confined(run_dir, Path::new("datasets/registry.json"), None)?;
+        let (lin_sha, _) =
+            sha256_and_len_confined(run_dir, Path::new("datasets/lineage.json"), None)?;
         let marker = SnapshotPairCommitV1 {
             schema_version: SNAPSHOT_PAIR_SCHEMA_V1,
             pair_seq: self.pair_seq,
-            registry_sha256: hex_lower(&sha256_file(&datasets_dir.join("registry.json"))?),
-            lineage_sha256: hex_lower(&sha256_file(&datasets_dir.join("lineage.json"))?),
+            registry_sha256: hex_lower(&reg_sha),
+            lineage_sha256: hex_lower(&lin_sha),
         };
-        write_json_pretty_atomic(&datasets_dir.join("snapshot_pair_commit.json"), &marker)
+        write_json_pretty_atomic_confined(
+            run_dir,
+            Path::new("datasets/snapshot_pair_commit.json"),
+            &marker,
+        )
     }
 }
 
@@ -202,20 +211,25 @@ impl DataOpsSession {
         let bundle = RunArtifactBundle::open(run_dir)?;
         let snapshot_profile = profile.snapshot_profile;
 
-        let datasets_dir = run_dir.join("datasets");
-        let reg_snap_bytes = read_bytes_bounded(
-            &datasets_dir.join("registry.json"),
+        let reg_snap_bytes = read_bytes_bounded_confined(
+            run_dir,
+            Path::new("datasets/registry.json"),
             MAX_SINGLE_ARTIFACT_BYTES,
         )?;
         let reg_snap: DatasetRegistryV1 = parse_json_slice(&reg_snap_bytes)?;
 
-        let reg_updates_path = datasets_dir.join("registry_updates.ndjson");
-        let reg_updates: Vec<DatasetEntryV1> = if path_is_present_no_symlink(&reg_updates_path)? {
-            let bytes = read_bytes_bounded(&reg_updates_path, MAX_SINGLE_ARTIFACT_BYTES)?;
-            parse_ndjson_slice_bounded(&bytes, MAX_NDJSON_LINE_BYTES, MAX_NDJSON_LINES)?
-        } else {
-            Vec::new()
-        };
+        let reg_updates_rel = Path::new("datasets/registry_updates.ndjson");
+        let reg_updates: Vec<DatasetEntryV1> =
+            if path_is_present_confined(run_dir, reg_updates_rel)? {
+                let bytes = read_bytes_bounded_confined(
+                    run_dir,
+                    reg_updates_rel,
+                    MAX_SINGLE_ARTIFACT_BYTES,
+                )?;
+                parse_ndjson_slice_bounded(&bytes, MAX_NDJSON_LINE_BYTES, MAX_NDJSON_LINES)?
+            } else {
+                Vec::new()
+            };
 
         let mut registry = BTreeMap::new();
         for entry in reg_snap.datasets {
@@ -225,15 +239,18 @@ impl DataOpsSession {
             registry.insert(entry.asset_key.clone(), entry);
         }
 
-        let lin_snap_bytes = read_bytes_bounded(
-            &datasets_dir.join("lineage.json"),
+        let lin_snap_bytes = read_bytes_bounded_confined(
+            run_dir,
+            Path::new("datasets/lineage.json"),
             MAX_SINGLE_ARTIFACT_BYTES,
         )?;
         let lin_snap: DatasetLineageV1 = parse_json_slice(&lin_snap_bytes)?;
 
-        let lin_updates_path = datasets_dir.join("lineage_edges.ndjson");
-        let lin_updates: Vec<LineageEdgeV1> = if path_is_present_no_symlink(&lin_updates_path)? {
-            let bytes = read_bytes_bounded(&lin_updates_path, MAX_SINGLE_ARTIFACT_BYTES)?;
+        let lin_updates_rel = Path::new("datasets/lineage_edges.ndjson");
+        let lin_updates: Vec<LineageEdgeV1> = if path_is_present_confined(run_dir, lin_updates_rel)?
+        {
+            let bytes =
+                read_bytes_bounded_confined(run_dir, lin_updates_rel, MAX_SINGLE_ARTIFACT_BYTES)?;
             parse_ndjson_slice_bounded(&bytes, MAX_NDJSON_LINE_BYTES, MAX_NDJSON_LINES)?
         } else {
             Vec::new()
@@ -249,12 +266,12 @@ impl DataOpsSession {
             lineage.insert(key, edge);
         }
 
-        let mat_path = datasets_dir.join("materializations.ndjson");
+        let mat_rel = Path::new("datasets/materializations.ndjson");
         let mut max_seq = 0u64;
         let mut cached_output_metrics = BTreeMap::new();
         let mut cached_cache_keys = BTreeMap::new();
-        if path_is_present_no_symlink(&mat_path)? {
-            let bytes = read_bytes_bounded(&mat_path, MAX_SINGLE_ARTIFACT_BYTES)?;
+        if path_is_present_confined(run_dir, mat_rel)? {
+            let bytes = read_bytes_bounded_confined(run_dir, mat_rel, MAX_SINGLE_ARTIFACT_BYTES)?;
             let rows: Vec<MaterializationRecordCompat> =
                 parse_ndjson_slice_bounded(&bytes, MAX_NDJSON_LINE_BYTES, MAX_NDJSON_LINES)?;
             for (idx, row) in rows.into_iter().enumerate() {
@@ -285,9 +302,10 @@ impl DataOpsSession {
             }
         }
 
-        let pair_marker_path = datasets_dir.join("snapshot_pair_commit.json");
-        let next_snapshot_pair_seq = if path_is_present_no_symlink(&pair_marker_path)? {
-            let bytes = read_bytes_bounded(&pair_marker_path, MAX_SINGLE_ARTIFACT_BYTES)?;
+        let pair_marker_rel = Path::new("datasets/snapshot_pair_commit.json");
+        let next_snapshot_pair_seq = if path_is_present_confined(run_dir, pair_marker_rel)? {
+            let bytes =
+                read_bytes_bounded_confined(run_dir, pair_marker_rel, MAX_SINGLE_ARTIFACT_BYTES)?;
             let marker: SnapshotPairCommitV1 = parse_json_slice(&bytes)?;
             marker.pair_seq.checked_add(1).ok_or_else(|| {
                 io::Error::new(

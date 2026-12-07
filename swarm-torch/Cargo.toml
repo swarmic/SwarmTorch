@@ -43,6 +43,7 @@ std = [
     "dep:polyval",
     "dep:hkdf",
     "dep:fs4",
+    "dep:libc",
     "dep:regex",
 ]
 alloc = [
@@ -89,6 +90,10 @@ polyval = { workspace = true, optional = true }
 hkdf = { workspace = true, optional = true }
 fs4 = { workspace = true, optional = true }
 regex = { version = "1.12", optional = true }
+
+# Unix `O_NOFOLLOW` open-flag constant (`H-01` / `AUD-H07`) under `#![forbid(unsafe_code)]`.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

@@ -53,7 +53,7 @@ use swarm_torch_net::gossip::{
 use crate::artifacts::{
     get_verified_cclip_center_v1, get_verified_checkpoint_model,
     get_verified_historical_anchors_v1, get_verified_optimizer_state_snapshot_v1,
-    path_is_present_no_symlink, pre_release_debit_dp_accountant,
+    path_is_present_confined, pre_release_debit_dp_accountant,
     pre_release_debit_verified_dp_accountant, project_dp_debit_authorization_v2_durable,
     put_cclip_center_v1, put_checkpoint_model, put_coordinator_resume_state_v2,
     put_historical_anchors_v1, put_optimizer_state_snapshot_v1, read_committed_head_v1,
@@ -2554,7 +2554,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             || resume_v2.dp_authority_binding_mode
                 == DpAuthorityBindingModeV1::PrivateAuthorityBound
             || dp_ledger_in_manifest
-            || path_is_present_no_symlink(&run_dir.join(DP_LEDGER_REL_PATH))?
+            || path_is_present_confined(run_dir, std::path::Path::new(DP_LEDGER_REL_PATH))?
         {
             return Err(RoundError::ResumeStateMismatch(
                 "restore_weights_only cannot reset dp_accountant on a run with DP budget history; start a fresh run_id bundle or use resume_exact_training_state".to_string(),
@@ -2816,7 +2816,8 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .entries
             .iter()
             .any(|e| e.path == DP_LEDGER_REL_PATH);
-        let dp_ledger_on_disk = path_is_present_no_symlink(&run_dir.join(DP_LEDGER_REL_PATH))?;
+        let dp_ledger_on_disk =
+            path_is_present_confined(run_dir, std::path::Path::new(DP_LEDGER_REL_PATH))?;
         let (restored_dp_accountant, restored_dp_certified_q) = match resume_v2.dp_profile {
             Some(profile) => {
                 if let Some((exp_prof, exp_q)) = expected_dp_profile {
@@ -5198,7 +5199,10 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
     ) -> Result<Option<crate::artifacts::DpLedgerEntryV2>, RoundError> {
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
         let Some(acc) = self.dp_accountant.as_mut() else {
-            if path_is_present_no_symlink(&run_dir.join(crate::artifacts::DP_LEDGER_REL_PATH))? {
+            if path_is_present_confined(
+                &run_dir,
+                std::path::Path::new(crate::artifacts::DP_LEDGER_REL_PATH),
+            )? {
                 return Err(RoundError::ResumeStateMismatch(
                     "dp/ledger.ndjson exists in bundle but dp_accountant is not configured"
                         .to_string(),

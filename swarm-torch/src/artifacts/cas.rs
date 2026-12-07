@@ -19,9 +19,9 @@ use swarm_torch_core::observe::RunId;
 use swarm_torch_core::traits::{OptimizerStateSnapshotV1, PeerId, SwarmModel};
 
 use super::io::{
-    atomic_write, decode_hex_exact, hex_lower, open_regular_no_symlink, parse_json_slice,
-    read_and_hash_bounded, read_json, write_json_pretty_atomic, write_once_cas_blob,
-    MAX_SINGLE_ARTIFACT_BYTES,
+    atomic_write_confined, decode_hex_exact, hex_lower, open_confined_regular_read,
+    parse_json_slice, read_and_hash_bounded_from_file, read_bytes_bounded_from_file,
+    write_json_pretty_atomic_confined, write_once_cas_blob, MAX_SINGLE_ARTIFACT_BYTES,
 };
 
 /// Domain tag for deterministic checkpoint recipe keys (`ADR-0023` §2.2).
@@ -353,20 +353,22 @@ fn read_cas_blob_verified(
     expected_bytes: Option<u64>,
     label: &str,
 ) -> io::Result<Vec<u8>> {
-    let blob_path = run_dir
-        .join("blobs")
-        .join("sha256")
-        .join(expected_digest.to_hex());
-    let (_file, meta_len) = open_regular_no_symlink(&blob_path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{label} CAS blob not found: {}", blob_path.display()),
-            )
-        } else {
-            e
-        }
-    })?;
+    let hex_str = expected_digest.to_hex();
+    let blob_rel = Path::new("blobs").join("sha256").join(&hex_str);
+    let (file, meta_len, blob_path) = open_confined_regular_read(run_dir, &blob_rel, None)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{label} CAS blob not found: {}",
+                        run_dir.join(&blob_rel).display()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
     if let Some(exp_bytes) = expected_bytes {
         if meta_len != exp_bytes {
             return Err(io::Error::new(
@@ -377,8 +379,13 @@ fn read_cas_blob_verified(
             ));
         }
     }
-    let (bytes, actual_sha) =
-        read_and_hash_bounded(&blob_path, meta_len, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let (bytes, actual_sha) = read_and_hash_bounded_from_file(
+        file,
+        meta_len,
+        &blob_path,
+        meta_len,
+        MAX_SINGLE_ARTIFACT_BYTES,
+    )?;
     if &actual_sha != expected_digest.as_bytes() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -454,22 +461,32 @@ pub fn verify_cas_uri_exists(
         )
     })?;
     let hex_str = hex_lower(&expected_sha);
-    let blob_path = run_dir.join("blobs").join("sha256").join(&hex_str);
-    let (_file, meta_len) = open_regular_no_symlink(&blob_path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("CAS blob missing on disk: {}", blob_path.display()),
-            )
-        } else {
-            e
-        }
-    })?;
+    let blob_rel = Path::new("blobs").join("sha256").join(&hex_str);
+    let (file, meta_len, blob_path) = open_confined_regular_read(run_dir, &blob_rel, None)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "CAS blob missing on disk: {}",
+                        run_dir.join(&blob_rel).display()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
     let len = match expected_bytes {
         Some(b) => b,
         None => meta_len,
     };
-    let (_, actual_sha) = read_and_hash_bounded(&blob_path, len, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let (_, actual_sha) = read_and_hash_bounded_from_file(
+        file,
+        meta_len,
+        &blob_path,
+        len,
+        MAX_SINGLE_ARTIFACT_BYTES,
+    )?;
     if actual_sha != expected_sha {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -481,20 +498,20 @@ pub fn verify_cas_uri_exists(
 
 /// Atomically persist [`RoundResumeStateV1`] under `checkpoints/round_resume_state.json`.
 pub fn write_round_resume_state(run_dir: &Path, state: &RoundResumeStateV1) -> io::Result<()> {
-    let path = run_dir.join(ROUND_RESUME_STATE_REL_PATH);
-    write_json_pretty_atomic(&path, state)
+    write_json_pretty_atomic_confined(run_dir, Path::new(ROUND_RESUME_STATE_REL_PATH), state)
 }
 
 /// Load [`RoundResumeStateV1`] from `checkpoints/round_resume_state.json` if present,
 /// verifying that its referenced physical CAS blob exists and matches `state.content_digest`.
 pub fn read_verified_round_resume_state(run_dir: &Path) -> io::Result<Option<RoundResumeStateV1>> {
-    let path = run_dir.join(ROUND_RESUME_STATE_REL_PATH);
-    match open_regular_no_symlink(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let state: RoundResumeStateV1 = read_json(&path)?;
+    let (file, meta_len, path) =
+        match open_confined_regular_read(run_dir, Path::new(ROUND_RESUME_STATE_REL_PATH), None) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+    let bytes = read_bytes_bounded_from_file(file, meta_len, &path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let state: RoundResumeStateV1 = parse_json_slice(&bytes)?;
     if state.schema_version != ROUND_RESUME_STATE_SCHEMA_V1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -725,8 +742,7 @@ pub fn get_verified_coordinator_resume_state_v2(
 
 /// Atomically persist [`CommittedHeadV1`] under `checkpoints/committed_head.json` (`ST-04`).
 pub fn write_committed_head_v1(run_dir: &Path, head: &CommittedHeadV1) -> io::Result<()> {
-    let path = run_dir.join(COMMITTED_HEAD_REL_PATH);
-    write_json_pretty_atomic(&path, head)
+    write_json_pretty_atomic_confined(run_dir, Path::new(COMMITTED_HEAD_REL_PATH), head)
 }
 
 /// Archive raw bytes of a generation's finalized `manifest.json` outside manifest entry hashing
@@ -737,24 +753,28 @@ pub(crate) fn write_archived_generation_manifest_bytes(
     manifest_bytes: &[u8],
 ) -> io::Result<()> {
     let rel = committed_manifest_archive_rel_path(generation);
-    atomic_write(&run_dir.join(rel), manifest_bytes)
+    atomic_write_confined(run_dir, Path::new(&rel), manifest_bytes)
 }
 
 /// Read and structurally validate [`CommittedHeadV1`] from `checkpoints/committed_head.json`
 /// (`ST-04`), returning `NotFound` if absent.
 pub fn read_committed_head_v1(run_dir: &Path) -> io::Result<CommittedHeadV1> {
-    let path = run_dir.join(COMMITTED_HEAD_REL_PATH);
-    let (_file, _len) = open_regular_no_symlink(&path).map_err(|e| {
+    let rel = Path::new(COMMITTED_HEAD_REL_PATH);
+    let (file, meta_len, path) = open_confined_regular_read(run_dir, rel, None).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("committed head pointer not found: {}", path.display()),
+                format!(
+                    "committed head pointer not found: {}",
+                    run_dir.join(rel).display()
+                ),
             )
         } else {
             e
         }
     })?;
-    let head: CommittedHeadV1 = read_json(&path)?;
+    let bytes = read_bytes_bounded_from_file(file, meta_len, &path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let head: CommittedHeadV1 = parse_json_slice(&bytes)?;
     if head.schema_version != COMMITTED_HEAD_SCHEMA_V1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

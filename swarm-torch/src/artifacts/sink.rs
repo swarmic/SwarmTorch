@@ -22,8 +22,8 @@ use super::cas::{
 };
 use super::lock::{BundleLockGuard, LockAcquisitionPolicy};
 use super::{
-    hex_lower, path_is_present_no_symlink, read_bytes_bounded, record_validation_error_to_io,
-    RunArtifactBundle, MAX_MANIFEST_BYTES,
+    hex_lower, path_is_present_confined, read_bytes_bounded_confined,
+    record_validation_error_to_io, RunArtifactBundle, MAX_MANIFEST_BYTES,
 };
 
 /// Snapshot persistence policy for DataOps state.
@@ -393,7 +393,7 @@ impl RunArtifactSink {
         let run_dir = self.bundle.run_dir();
         let unsigned = signer.is_none();
         let head = if unsigned || matches!(archive, ArchiveRewrite::CommittedHead) {
-            if path_is_present_no_symlink(&run_dir.join(COMMITTED_HEAD_REL_PATH))? {
+            if path_is_present_confined(run_dir, Path::new(COMMITTED_HEAD_REL_PATH))? {
                 Some(read_committed_head_v1(run_dir)?)
             } else {
                 None
@@ -601,7 +601,7 @@ fn next_sink_generation(current: u64) -> io::Result<u64> {
 /// Read `run_dir/rel` through the canonical bounded manifest parser, returning the parsed
 /// manifest and the SHA-256 of its original bytes, or `None` if the file is absent (`H-03`).
 fn read_manifest_if_present(run_dir: &Path, rel: &str) -> io::Result<Option<(ManifestV1, String)>> {
-    let bytes = match read_bytes_bounded(&run_dir.join(rel), MAX_MANIFEST_BYTES) {
+    let bytes = match read_bytes_bounded_confined(run_dir, Path::new(rel), MAX_MANIFEST_BYTES) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),

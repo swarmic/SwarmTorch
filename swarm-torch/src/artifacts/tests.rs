@@ -6276,3 +6276,778 @@ fn m06_tagent_shipped_schemas_never_exceed_the_scaled_step_budget() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// Create a directory symlink (Unix / privileged Windows) or an unprivileged NTFS directory
+/// junction (`mklink /J` on Windows), which sets `FILE_ATTRIBUTE_REPARSE_POINT` without requiring
+/// Administrator or Developer Mode (`H-01` / `AUD-H07`).
+fn create_test_dir_link_or_junction(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+            .expect("unix directory symlink creation should succeed");
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return;
+        }
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().expect("utf-8 link path"),
+                target.to_str().expect("utf-8 target path"),
+            ])
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(
+            status.status.success(),
+            "NTFS junction creation failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+}
+
+fn remove_test_dir_link(link: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(link);
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_dir(link);
+    }
+}
+
+#[test]
+fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
+    use super::cas::{
+        write_archived_generation_manifest_bytes, CheckpointRecipeKeyV1, CommittedHeadV1,
+        RoundResumeStateV1, COMMITTED_HEAD_SCHEMA_V1, ROUND_RESUME_STATE_SCHEMA_V1,
+    };
+    use super::dp_ledger::{read_validated_dp_ledger_v2, DP_LEDGER_REL_PATH};
+    use super::io::{path_is_present_confined, read_bytes_bounded_confined};
+    use super::lock::{BundleLockError, BundleLockGuard, BUNDLE_LOCK_FILE_NAME};
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    let base = temp_dir("h01_lock_and_ancestor_confinement");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // 1. `.bundle.lock` symlink / reparse point MUST fail closed before `try_lock` or truncation.
+    {
+        let run_id = RunId::from_bytes([0xE1; 16]);
+        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let lock_path = bundle.run_dir().join(BUNDLE_LOCK_FILE_NAME);
+        let outside_victim = base.join("lock_victim.txt");
+        let sentinel = b"SENSITIVE_VICTIM_BYTES_DO_NOT_TRUNCATE";
+        fs::write(&outside_victim, sentinel).unwrap();
+
+        // 1a. File symlink at `.bundle.lock` (always runs on Unix; runs on Windows when enabled).
+        let _ = fs::remove_file(&lock_path);
+        #[cfg(unix)]
+        let file_sym_ok = {
+            std::os::unix::fs::symlink(&outside_victim, &lock_path).unwrap();
+            true
+        };
+        #[cfg(windows)]
+        let file_sym_ok = std::os::windows::fs::symlink_file(&outside_victim, &lock_path).is_ok();
+        if file_sym_ok {
+            let err = BundleLockGuard::acquire(bundle.run_dir(), LockAcquisitionPolicy::FailFast)
+                .expect_err("symlinked .bundle.lock must fail closed");
+            assert!(
+                matches!(err, BundleLockError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
+                "expected InvalidData on symlinked .bundle.lock, got {err:?}"
+            );
+            assert_eq!(
+                fs::read(&outside_victim).unwrap(),
+                sentinel,
+                ".bundle.lock symlink clobbered or truncated outside victim"
+            );
+            let _ = fs::remove_file(&lock_path);
+        }
+
+        // 1b. Directory junction / symlink at `.bundle.lock` (runs unconditionally on BOTH Unix
+        //     and unprivileged Windows!).
+        let outside_lock_dir = base.join("outside_lock_dir");
+        fs::create_dir_all(&outside_lock_dir).unwrap();
+        create_test_dir_link_or_junction(&outside_lock_dir, &lock_path);
+        let err = BundleLockGuard::acquire(bundle.run_dir(), LockAcquisitionPolicy::FailFast)
+            .expect_err("dir symlink/junction at .bundle.lock must fail closed");
+        assert!(
+            matches!(err, BundleLockError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
+            "expected InvalidData on reparse/dir .bundle.lock, got {err:?}"
+        );
+        remove_test_dir_link(&lock_path);
+        assert_eq!(fs::read(&outside_victim).unwrap(), sentinel);
+    }
+
+    // 2. Bundle root symlink/junction (including trailing separator `alias/`) MUST fail closed on
+    //    `RunArtifactBundle::open`, `BundleLockGuard::acquire`, and `DataOpsSession::open`.
+    {
+        let run_id = RunId::from_bytes([0xE2; 16]);
+        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let alias_root = base.join("runs").join("symlink_run_root");
+        create_test_dir_link_or_junction(bundle.run_dir(), &alias_root);
+        let alias_with_trailing_slash = PathBuf::from(format!("{}/", alias_root.display()));
+        #[cfg(windows)]
+        let alias_with_trailing_backslash = PathBuf::from(format!("{}\\", alias_root.display()));
+
+        #[cfg(windows)]
+        let root_probes = [
+            &alias_root,
+            &alias_with_trailing_slash,
+            &alias_with_trailing_backslash,
+        ];
+        #[cfg(not(windows))]
+        let root_probes = [&alias_root, &alias_with_trailing_slash];
+
+        for probe in root_probes {
+            let err = RunArtifactBundle::open(probe)
+                .expect_err("RunArtifactBundle::open must reject symlink/junction root");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+            let lock_err = BundleLockGuard::acquire(probe, LockAcquisitionPolicy::FailFast)
+                .expect_err("BundleLockGuard::acquire must reject symlink/junction root");
+            assert!(
+                matches!(lock_err, BundleLockError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
+                "{lock_err:?}"
+            );
+            let sess_err = DataOpsSession::open(
+                probe,
+                ArtifactWriteProfile::strict_final_only(),
+                LockAcquisitionPolicy::FailFast,
+            )
+            .expect_err("DataOpsSession::open must reject symlink/junction root");
+            assert_eq!(sess_err.kind(), io::ErrorKind::InvalidData, "{sess_err}");
+        }
+        remove_test_dir_link(&alias_root);
+    }
+
+    // 3. `base/runs` symlink/junction during `RunArtifactBundle::create` MUST fail closed with
+    //    zero files written inside the outside target.
+    {
+        let create_base = base.join("create_runs_escape");
+        let outside_runs = base.join("outside_runs_target");
+        fs::create_dir_all(&create_base).unwrap();
+        fs::create_dir_all(&outside_runs).unwrap();
+        let runs_link = create_base.join("runs");
+        create_test_dir_link_or_junction(&outside_runs, &runs_link);
+        let err = RunArtifactBundle::create(&create_base, RunId::from_bytes([0xE3; 16]))
+            .expect_err("create must reject symlinked/junctioned base/runs");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(
+            fs::read_dir(&outside_runs).unwrap().next().is_none(),
+            "create wrote files into symlinked/junctioned outside_runs"
+        );
+        remove_test_dir_link(&runs_link);
+    }
+
+    // 4. Multi-level CAS ancestor symlink/junction (`blobs/` AND `blobs/sha256/`) MUST fail closed
+    //    on write (`write_once_cas_blob`), read (`verify_cas_uri_exists`,
+    //    `read_bytes_bounded_confined`), and `finalize_manifest`.
+    {
+        let run_id = RunId::from_bytes([0xE4; 16]);
+        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let payload = b"cas-ancestor-escape-payload";
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        let hex_digest = hex_lower(&digest);
+        let uri = format!("cas://sha256/{hex_digest}");
+        let rel = Path::new("blobs").join("sha256").join(&hex_digest);
+
+        // 4a. Replace `blobs/` with symlink/junction to outside dir containing real `sha256/<hex>`.
+        let outside_blobs = base.join("outside_blobs");
+        fs::create_dir_all(outside_blobs.join("sha256")).unwrap();
+        fs::write(outside_blobs.join("sha256").join(&hex_digest), payload).unwrap();
+        let blobs_dir = bundle.run_dir().join("blobs");
+        fs::remove_dir_all(&blobs_dir).unwrap();
+        create_test_dir_link_or_junction(&outside_blobs, &blobs_dir);
+
+        let w_err = write_once_cas_blob(bundle.run_dir(), &digest, payload)
+            .expect_err("write_once_cas_blob must reject symlinked/junctioned blobs/");
+        assert_eq!(w_err.kind(), io::ErrorKind::InvalidData, "{w_err}");
+        let r_err = verify_cas_uri_exists(bundle.run_dir(), &uri, Some(payload.len() as u64))
+            .expect_err("verify_cas_uri_exists must reject symlinked/junctioned blobs/");
+        assert_eq!(r_err.kind(), io::ErrorKind::InvalidData, "{r_err}");
+        let b_err = read_bytes_bounded_confined(bundle.run_dir(), &rel, MAX_SINGLE_ARTIFACT_BYTES)
+            .expect_err("read_bytes_bounded_confined must reject symlinked/junctioned blobs/");
+        assert_eq!(b_err.kind(), io::ErrorKind::InvalidData, "{b_err}");
+        let f_err = bundle
+            .finalize_manifest()
+            .expect_err("finalize_manifest must fail closed on symlinked/junctioned blobs/");
+        assert_eq!(f_err.kind(), io::ErrorKind::InvalidData, "{f_err}");
+        remove_test_dir_link(&blobs_dir);
+
+        // 4b. Real `blobs/` directory, but `blobs/sha256/` is a symlink/junction to outside dir.
+        let outside_sha256 = base.join("outside_sha256");
+        fs::create_dir_all(&outside_sha256).unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        let sha_dir = blobs_dir.join("sha256");
+        create_test_dir_link_or_junction(&outside_sha256, &sha_dir);
+
+        let w2_err = write_once_cas_blob(bundle.run_dir(), &digest, payload)
+            .expect_err("write_once_cas_blob must reject symlinked/junctioned blobs/sha256/");
+        assert_eq!(w2_err.kind(), io::ErrorKind::InvalidData, "{w2_err}");
+        assert!(
+            fs::read_dir(&outside_sha256).unwrap().next().is_none(),
+            "write_once_cas_blob wrote into outside_sha256"
+        );
+        fs::write(outside_sha256.join(&hex_digest), payload).unwrap();
+        let r2_err = verify_cas_uri_exists(bundle.run_dir(), &uri, Some(payload.len() as u64))
+            .expect_err("verify_cas_uri_exists must reject symlinked/junctioned blobs/sha256/");
+        assert_eq!(r2_err.kind(), io::ErrorKind::InvalidData, "{r2_err}");
+        remove_test_dir_link(&sha_dir);
+    }
+
+    // 5. `datasets/`, `checkpoints/`, and `dp/` ancestor symlink/junction escapes fail closed
+    //    across DataOps, checkpoints, DP ledger, and manifest verification.
+    {
+        let run_id = RunId::from_bytes([0xE5; 16]);
+        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+
+        // 5a. `checkpoints/` replaced by symlink/junction.
+        let outside_ckpt = base.join("outside_checkpoints");
+        fs::create_dir_all(&outside_ckpt).unwrap();
+        let ckpt_dir = bundle.run_dir().join("checkpoints");
+        create_test_dir_link_or_junction(&outside_ckpt, &ckpt_dir);
+
+        let head = CommittedHeadV1 {
+            schema_version: COMMITTED_HEAD_SCHEMA_V1,
+            run_id,
+            generation: 1,
+            round_id: 0,
+            manifest_sha256: "a".repeat(64),
+            resume_state_cas_uri: format!("cas://sha256/{}", "b".repeat(64)),
+            committed_unix_nanos: 1,
+        };
+        assert_eq!(
+            write_committed_head_v1(bundle.run_dir(), &head)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            write_archived_generation_manifest_bytes(bundle.run_dir(), 1, b"{}")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let rstate = RoundResumeStateV1 {
+            schema_version: ROUND_RESUME_STATE_SCHEMA_V1,
+            run_id,
+            round_id: 0,
+            checkpoint_asset_key: "checkpoint://round/0".to_string(),
+            recipe_key: CheckpointRecipeKeyV1::genesis(run_id),
+            content_digest: CheckpointContentDigestV1::from_bytes_slice(b"x"),
+            blob_uri: format!("cas://sha256/{}", "c".repeat(64)),
+            blob_bytes: 1,
+            parameter_count: 1,
+            committed_unix_nanos: 1,
+        };
+        assert_eq!(
+            write_round_resume_state(bundle.run_dir(), &rstate)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_committed_head_v1(bundle.run_dir()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_verified_round_resume_state(bundle.run_dir())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(fs::read_dir(&outside_ckpt).unwrap().next().is_none());
+        remove_test_dir_link(&ckpt_dir);
+
+        // 5a-2. Real `checkpoints/` dir with valid `committed_head.json`, missing active
+        //       `manifest.json`, and `checkpoints/manifests/` replaced by a symlink/junction ->
+        //       `verify_committed_head` MUST fail closed with `InvalidData`!
+        {
+            let outside_arch = base.join("outside_ckpt_manifests");
+            fs::create_dir_all(&outside_arch).unwrap();
+            let valid_manifest_bytes = fs::read(bundle.run_dir().join("manifest.json")).unwrap();
+            let valid_manifest_sha = hex_lower(&Sha256::digest(&valid_manifest_bytes));
+            fs::write(
+                outside_arch.join("gen_00000000000000000001.manifest.json"),
+                &valid_manifest_bytes,
+            )
+            .unwrap();
+            let head_arch = CommittedHeadV1 {
+                schema_version: COMMITTED_HEAD_SCHEMA_V1,
+                run_id,
+                generation: 1,
+                round_id: 0,
+                manifest_sha256: valid_manifest_sha,
+                resume_state_cas_uri: format!("cas://sha256/{}", "b".repeat(64)),
+                committed_unix_nanos: 1,
+            };
+            write_committed_head_v1(bundle.run_dir(), &head_arch).unwrap();
+            let arch_dir = bundle.run_dir().join("checkpoints").join("manifests");
+            create_test_dir_link_or_junction(&outside_arch, &arch_dir);
+            let orig_manifest_backup = valid_manifest_bytes;
+            fs::remove_file(bundle.run_dir().join("manifest.json")).unwrap();
+            let err = bundle
+                .verify_committed_head(&TrustPolicy::LegacyPermissive)
+                .expect_err(
+                    "verify_committed_head must reject symlinked/junctioned checkpoints/manifests/",
+                );
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+            remove_test_dir_link(&arch_dir);
+            fs::remove_dir_all(bundle.run_dir().join("checkpoints")).unwrap();
+            fs::write(
+                bundle.run_dir().join("manifest.json"),
+                &orig_manifest_backup,
+            )
+            .unwrap();
+        }
+
+        // 5b. `dp/` replaced by symlink/junction.
+        let outside_dp = base.join("outside_dp");
+        fs::create_dir_all(&outside_dp).unwrap();
+        let dp_dir = bundle.run_dir().join("dp");
+        create_test_dir_link_or_junction(&outside_dp, &dp_dir);
+        assert_eq!(
+            path_is_present_confined(bundle.run_dir(), Path::new(DP_LEDGER_REL_PATH))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_validated_dp_ledger_v2(bundle.run_dir())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        remove_test_dir_link(&dp_dir);
+
+        // 5c. `datasets/` replaced by symlink/junction -> `verify_and_load` fails with
+        //     `InvalidData` mentioning `"escapes bundle root"`, and `DataOpsSession::open` /
+        //     `sync_required_v1` / `write_dataset_registry` all fail closed.
+        let outside_ds = base.join("outside_datasets");
+        fs::create_dir_all(&outside_ds).unwrap();
+        for name in [
+            "registry.json",
+            "lineage.json",
+            "materializations.ndjson",
+            "registry_updates.ndjson",
+            "lineage_edges.ndjson",
+        ] {
+            fs::copy(
+                bundle.run_dir().join("datasets").join(name),
+                outside_ds.join(name),
+            )
+            .unwrap();
+        }
+        let ds_dir = bundle.run_dir().join("datasets");
+        fs::remove_dir_all(&ds_dir).unwrap();
+        create_test_dir_link_or_junction(&outside_ds, &ds_dir);
+
+        let verify_err = bundle
+            .verify_and_load(&TrustPolicy::LegacyPermissive)
+            .expect_err("verify_and_load must reject symlinked/junctioned datasets/");
+        assert_eq!(verify_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            verify_err.to_string().contains("escapes bundle root"),
+            "ancestor escape should report bundle root escape: {verify_err}"
+        );
+        assert_eq!(
+            bundle.sync_required_v1().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            bundle
+                .write_dataset_registry(&DatasetRegistryV1::default())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            DataOpsSession::open(
+                bundle.run_dir(),
+                ArtifactWriteProfile::strict_final_only(),
+                LockAcquisitionPolicy::FailFast,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        remove_test_dir_link(&ds_dir);
+    }
+
+    // 6. Regular-file ancestor (non-symlink) reports non-directory ancestor error, NOT symlink.
+    {
+        let run_id = RunId::from_bytes([0xE6; 16]);
+        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        fs::write(
+            bundle
+                .run_dir()
+                .join("artifacts")
+                .join("regular_file_not_a_dir"),
+            b"not-a-directory",
+        )
+        .unwrap();
+        let manifest_path = bundle.run_dir().join("manifest.json");
+        let mut manifest: ManifestV1 = read_json(&manifest_path).unwrap();
+        manifest.entries.push(ManifestEntryV1 {
+            path: "artifacts/regular_file_not_a_dir/child.txt".to_string(),
+            sha256: "0".repeat(64),
+            bytes: 1,
+            required: false,
+        });
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = bundle
+            .validate_manifest()
+            .expect_err("file ancestor must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("expected directory ancestor")
+                && !err.to_string().contains("dangling symlink"),
+            "unexpected error for regular-file ancestor: {err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_collisions() {
+    use super::bundle::validate_manifest_path;
+
+    // 1. Root `manifest.json` aliases and directory-prefix children rejected identically on Unix
+    //    and Windows; nested `sub/manifest.json` allowed.
+    for bad_root_alias in [
+        "manifest.json",
+        "MANIFEST.JSON",
+        "Manifest.Json",
+        "manifest.json.",
+        "manifest.json ",
+        "MANIFEST.JSON.",
+        "Manifest.Json ",
+        "manifest.json/child.txt",
+        "MANIFEST.JSON/child.txt",
+        "Manifest.Json/nested/file.json",
+    ] {
+        let err = validate_manifest_path(bad_root_alias).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected root alias rejection for {bad_root_alias:?}: {err}"
+        );
+    }
+    validate_manifest_path("sub/manifest.json").expect("nested sub/manifest.json must be allowed");
+
+    // 2. Windows reserved DOS device names (root + nested, with/without extension, spaces before
+    //    dot, superscript digits) rejected identically on Unix and Windows.
+    for bad_device in [
+        "CON",
+        "con",
+        "CON.txt",
+        "con .json",
+        "PRN",
+        "prn.log",
+        "AUX",
+        "aux.bin",
+        "NUL",
+        "nul.ndjson",
+        "COM0",
+        "COM1",
+        "com9.txt",
+        "COM\u{00B9}",
+        "com\u{00B2}.bin",
+        "COM\u{00B3}",
+        "LPT0",
+        "LPT1",
+        "lpt9.json",
+        "LPT\u{00B9}",
+        "lpt\u{00B2}.txt",
+        "LPT\u{00B3}",
+        "CONIN$",
+        "conout$.txt",
+        "datasets/NUL",
+        "sub/COM1.bin/x.json",
+        "sub/aux/file.json",
+    ] {
+        let err = validate_manifest_path(bad_device).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected reserved device rejection for {bad_device:?}: {err}"
+        );
+    }
+
+    // 3. Trailing dots, trailing spaces, and Windows forbidden portable characters rejected.
+    for bad_portable in [
+        "foo.",
+        "foo..",
+        "foo ",
+        "sub./file.json",
+        "sub /file.json",
+        "a<b.txt",
+        "a>b.txt",
+        "a\"b.txt",
+        "a|b.txt",
+        "a?b.txt",
+        "a*b.txt",
+        "sub/file.txt:ads",
+    ] {
+        let err = validate_manifest_path(bad_portable).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected portable path rejection for {bad_portable:?}: {err}"
+        );
+    }
+
+    // 4. Valid neighboring names accepted.
+    for good in [
+        "console.json",
+        "null.json",
+        "com10.bin",
+        "lpt10.log",
+        "common/file.json",
+        "sub/.hidden",
+        "sub/my file.json",
+        "sub/..hidden",
+        "sub/manifest.json",
+    ] {
+        validate_manifest_path(good)
+            .unwrap_or_else(|e| panic!("valid path {good:?} should pass: {e}"));
+    }
+
+    // 5. Manifest-level case-folded path duplicates, directory casing conflicts, and file-vs-dir
+    //    prefix collisions rejected identically on Unix & Windows by `verify_and_load` AND
+    //    `verify_committed_head`.
+    let base = temp_dir("h01_portable_manifest_collisions");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_id = RunId::from_bytes([0xE7; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let manifest_path = bundle.run_dir().join("manifest.json");
+    let baseline: ManifestV1 = read_json(&manifest_path).unwrap();
+
+    let collision_pairs: &[(&str, &str, &str)] = &[
+        (
+            "ascii_file_case",
+            "artifacts/Foo.json",
+            "artifacts/foo.json",
+        ),
+        (
+            "unicode_file_case",
+            "artifacts/Caf\u{00E9}.json",
+            "artifacts/caf\u{00E9}.json",
+        ),
+        (
+            "unicode_greek_sigma_case",
+            "artifacts/a\u{03A3}.json",
+            "artifacts/a\u{03C3}.json",
+        ),
+        (
+            "unicode_long_s_case",
+            "artifacts/\u{017F}.json",
+            "artifacts/S.json",
+        ),
+        ("dir_case_conflict", "Sub/a.json", "sub/b.json"),
+        (
+            "file_dir_exact",
+            "artifacts/node",
+            "artifacts/node/child.json",
+        ),
+        (
+            "file_dir_folded",
+            "artifacts/Node",
+            "artifacts/node/child.json",
+        ),
+        (
+            "dir_file_folded_reverse",
+            "artifacts/node/child.json",
+            "artifacts/Node",
+        ),
+    ];
+
+    for (label, p1, p2) in collision_pairs {
+        let mut m = baseline.clone();
+        m.entries.push(ManifestEntryV1 {
+            path: (*p1).to_string(),
+            sha256: "a".repeat(64),
+            bytes: 1,
+            required: false,
+        });
+        m.entries.push(ManifestEntryV1 {
+            path: (*p2).to_string(),
+            sha256: "b".repeat(64),
+            bytes: 1,
+            required: false,
+        });
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        let err = bundle
+            .verify_and_load(&TrustPolicy::LegacyPermissive)
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "{label} must fail verify_and_load: {err}"
+        );
+    }
+
+    // Also prove root alias `MANIFEST.JSON` and reserved `datasets/NUL` fail `verify_and_load`.
+    for bad_entry in [
+        "MANIFEST.JSON",
+        "manifest.json.",
+        "manifest.json/child.txt",
+        "MANIFEST.JSON/child.txt",
+        "datasets/NUL",
+        "artifacts/foo.",
+    ] {
+        let mut m = baseline.clone();
+        m.entries.push(ManifestEntryV1 {
+            path: bad_entry.to_string(),
+            sha256: "c".repeat(64),
+            bytes: 1,
+            required: false,
+        });
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        let err = bundle
+            .verify_and_load(&TrustPolicy::LegacyPermissive)
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "{bad_entry} must fail verify_and_load: {err}"
+        );
+    }
+
+    // Also prove root alias `MANIFEST.JSON`, reserved `datasets/NUL`, trailing dot, and
+    // case-folded collisions fail `verify_committed_head` (same `validate_manifest_entries_well_formed`
+    // gate) as well as `verify_and_load` and `read_verified_ndjson_committed_prefix`.
+    {
+        use super::cas::{CommittedHeadV1, COMMITTED_HEAD_SCHEMA_V1};
+        use sha2::{Digest, Sha256};
+
+        for bad_rel in [
+            "MANIFEST.JSON",
+            "manifest.json/child.txt",
+            "MANIFEST.JSON/child.txt",
+            "datasets/NUL",
+            "artifacts/foo.",
+        ] {
+            let err = bundle
+                .read_verified_ndjson_committed_prefix(&baseline, bad_rel)
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "read_verified_ndjson_committed_prefix must reject {bad_rel}: {err}"
+            );
+        }
+
+        let mut dup_manifest = baseline.clone();
+        dup_manifest.entries.push(ManifestEntryV1 {
+            path: "artifacts/CaseDup.json".to_string(),
+            sha256: "a".repeat(64),
+            bytes: 1,
+            required: false,
+        });
+        dup_manifest.entries.push(ManifestEntryV1 {
+            path: "artifacts/casedup.json".to_string(),
+            sha256: "b".repeat(64),
+            bytes: 1,
+            required: false,
+        });
+        let raw = serde_json::to_vec_pretty(&dup_manifest).unwrap();
+        let sha = hex_lower(&Sha256::digest(&raw));
+        fs::write(&manifest_path, &raw).unwrap();
+        let head = CommittedHeadV1 {
+            schema_version: COMMITTED_HEAD_SCHEMA_V1,
+            run_id,
+            generation: 0,
+            round_id: 0,
+            manifest_sha256: sha,
+            resume_state_cas_uri: format!("cas://sha256/{}", "d".repeat(64)),
+            committed_unix_nanos: 1,
+        };
+        write_committed_head_v1(bundle.run_dir(), &head).unwrap();
+        let err = bundle
+            .verify_committed_head(&TrustPolicy::LegacyPermissive)
+            .expect_err("verify_committed_head must reject case-folded duplicate entries");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    }
+
+    // 6. On-disk `MANIFEST.JSON` (after removing lowercase `manifest.json`, works on all
+    //    case-preserving filesystems: Linux, macOS APFS, AND Windows NTFS) MUST fail
+    //    `finalize_manifest` rather than silently skipping or signing an alias.
+    {
+        let b_id = RunId::from_bytes([0xE8; 16]);
+        let case_base = base.join("finalize_uppercase_manifest_alias");
+        let b = RunArtifactBundle::create(&case_base, b_id).unwrap();
+        fs::remove_file(b.run_dir().join("manifest.json")).unwrap();
+        fs::write(b.run_dir().join("MANIFEST.JSON"), b"{}").unwrap();
+        let err = b.finalize_manifest().unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "finalize_manifest must reject on-disk MANIFEST.JSON: {err}"
+        );
+    }
+
+    // 7. On Unix filesystems, `finalize_manifest` rejects on-disk reserved device names,
+    //    trailing dots, and (when the mount is case-sensitive, e.g. Linux ext4) `MANIFEST.JSON/`
+    //    prefix directories and case-folded sibling files before writing `manifest.json`.
+    #[cfg(unix)]
+    {
+        for bad_name in ["CON.txt", "trailing."] {
+            let b_id = RunId::from_bytes([0xE9; 16]);
+            let case_base = base.join(format!("unix_finalize_{}", bad_name.replace('.', "_")));
+            let b = RunArtifactBundle::create(&case_base, b_id).unwrap();
+            fs::write(b.run_dir().join(bad_name), b"bad").unwrap();
+            let err = b.finalize_manifest().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "finalize_manifest must reject {bad_name}: {err}"
+            );
+        }
+        // Probe case sensitivity dynamically so Linux ext4 enforces both cases while case-
+        // insensitive macOS APFS does not falsely panic.
+        let b_id = RunId::from_bytes([0xEA; 16]);
+        let case_base = base.join("unix_finalize_case_dup");
+        let b = RunArtifactBundle::create(&case_base, b_id).unwrap();
+        let artifacts_dir = b.run_dir().join("artifacts");
+        fs::write(artifacts_dir.join("Foo.txt"), b"1").unwrap();
+        fs::write(artifacts_dir.join("foo.txt"), b"2").unwrap();
+        let distinct_count = fs::read_dir(&artifacts_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        if distinct_count == 2 {
+            let err = b
+                .finalize_manifest()
+                .expect_err("finalize_manifest must reject case-folded duplicate files");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+            let b2 = RunArtifactBundle::create(
+                base.join("unix_finalize_manifest_dir_prefix"),
+                RunId::from_bytes([0xEB; 16]),
+            )
+            .unwrap();
+            fs::create_dir_all(b2.run_dir().join("MANIFEST.JSON")).unwrap();
+            fs::write(b2.run_dir().join("MANIFEST.JSON").join("evil.txt"), b"x").unwrap();
+            let err2 = b2
+                .finalize_manifest()
+                .expect_err("finalize_manifest must reject MANIFEST.JSON/ prefix dir");
+            assert_eq!(err2.kind(), io::ErrorKind::InvalidData, "{err2}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

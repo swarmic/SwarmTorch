@@ -47,9 +47,12 @@ PY
 
 seed_sandbox() {
   local dst="$1"
-  mkdir -p "$dst/.github/workflows" "$dst/supply-chain" "$dst/swarm-torch-core"
+  mkdir -p "$dst/.github/workflows" "$dst/supply-chain" "$dst/swarm-torch-core" "$dst/swarm-torch/src/artifacts"
   cp "$REPO_ROOT/Cargo.toml" "$dst/Cargo.toml"
+  cp "$REPO_ROOT/clippy.toml" "$dst/clippy.toml"
   cp "$REPO_ROOT/swarm-torch-core/Cargo.toml" "$dst/swarm-torch-core/Cargo.toml"
+  cp "$REPO_ROOT/swarm-torch/Cargo.toml" "$dst/swarm-torch/Cargo.toml"
+  cp "$REPO_ROOT/swarm-torch/src/artifacts/io.rs" "$dst/swarm-torch/src/artifacts/io.rs"
   cp "$REPO_ROOT/deny.toml" "$dst/deny.toml"
   cp "$REPO_ROOT/Cargo.lock" "$dst/Cargo.lock"
   cp "$REPO_ROOT/.github/workflows/rust.yml" "$dst/.github/workflows/rust.yml"
@@ -409,6 +412,244 @@ rustflags = ["--cfg", "nightly"]
 EOF
 expect_fail "Case 6l: workspace member .cargo/config.toml --cfg nightly" "UNSUPPORTED BUILD OVERRIDE: swarm-torch-core/.cargo/config.toml [build].rustflags" \
   env SWARMTORCH_POLICY_ROOT="$sb_member_cfg" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Case 7: REV-03 winapi-util confinement (`HandleRef` / non-io.rs / alias / missing clippy.toml ban) -> MUST FAIL
+sb_wu_other="$TMP_BASE/winapi_other_file"
+seed_sandbox "$sb_wu_other"
+cat >"$sb_wu_other/swarm-torch/src/artifacts/evil.rs" <<'EOF'
+pub fn leak(f: &std::fs::File) {
+    let _ = winapi_util::HandleRef::from_file(f);
+}
+EOF
+expect_fail "Case 7a: winapi_util reference outside artifacts/io.rs" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_other" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_alias="$TMP_BASE/winapi_alias_io"
+seed_sandbox "$sb_wu_alias"
+cat >>"$sb_wu_alias/swarm-torch/src/artifacts/io.rs" <<'EOF'
+#[allow(unused)]
+fn bad_alias() {
+    use winapi_util as wu;
+    let _ = std::any::type_name::<wu::HandleRef>();
+}
+EOF
+expect_fail "Case 7b: winapi_util import/alias inside artifacts/io.rs" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: winapi_util import/alias forbidden" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_alias" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_clippy="$TMP_BASE/winapi_clippy_dropped"
+seed_sandbox "$sb_wu_clippy"
+py_replace "$sb_wu_clippy/clippy.toml" 'winapi_util::HandleRef::as_file_mut' 'winapi_util::Other::noop'
+expect_fail "Case 7c: clippy.toml missing HandleRef::as_file_mut ban" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: clippy.toml disallowed-methods missing" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_clippy" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Case 7d (T-Agent HIGH-1): char-literal `('"', "/*")` and `('"', "//")` desync evasion -> MUST FAIL
+sb_wu_char_block="$TMP_BASE/winapi_char_block_evasion"
+seed_sandbox "$sb_wu_char_block"
+cat >"$sb_wu_char_block/swarm-torch/src/artifacts/evil_char_block.rs" <<'EOF'
+pub fn bypass_block(f: &std::fs::File) {
+    let _ = ('"', "/*");
+    let _ = winapi_util::HandleRef::from_file(f);
+    let _ = ("*/", '"');
+}
+EOF
+expect_fail "Case 7d-1: char-literal block-comment desync evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil_char_block.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_char_block" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_char_line="$TMP_BASE/winapi_char_line_evasion"
+seed_sandbox "$sb_wu_char_line"
+cat >"$sb_wu_char_line/swarm-torch/src/artifacts/evil_char_line.rs" <<'EOF'
+pub fn bypass_line(f: &std::fs::File) {
+    let _ = (b'"', "//"); let _ = winapi_util::HandleRef::from_file(f);
+}
+EOF
+expect_fail "Case 7d-2: byte-char-literal line-comment desync evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil_char_line.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_char_line" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Case 7e (T-Agent HIGH-2): Cargo dependency rename `wu = { package = "winapi-util" }` -> MUST FAIL
+sb_wu_rename_other="$TMP_BASE/winapi_rename_other"
+seed_sandbox "$sb_wu_rename_other"
+cat >>"$sb_wu_rename_other/swarm-torch-core/Cargo.toml" <<'EOF'
+
+[target.'cfg(windows)'.dependencies]
+wu = { package = "winapi-util", version = "0.1.11" }
+EOF
+expect_fail "Case 7e-1: Cargo rename package='winapi-util' in another crate" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: winapi-util dependency" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_rename_other" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_rename_self="$TMP_BASE/winapi_rename_self"
+seed_sandbox "$sb_wu_rename_self"
+py_replace "$sb_wu_rename_self/swarm-torch/Cargo.toml" \
+  'winapi-util = { version = "0.1.11", optional = true }' \
+  'wu = { package = "winapi-util", version = "0.1.11", optional = true }'
+expect_fail "Case 7e-2: Cargo rename package='winapi-util' inside swarm-torch/Cargo.toml" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: swarm-torch/Cargo.toml must declare winapi-util" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_rename_self" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Case 7e-3 (Round 2 T-Agent BLOCKING-1): Edition 2021 underscore `[target.'cfg(windows)'.dev_dependencies]` -> MUST FAIL
+sb_wu_dev_underscore="$TMP_BASE/winapi_dev_underscore"
+seed_sandbox "$sb_wu_dev_underscore"
+cat >>"$sb_wu_dev_underscore/swarm-torch-core/Cargo.toml" <<'EOF'
+
+[target.'cfg(windows)'.dev_dependencies]
+wu = { package = "winapi-util", version = "0.1.11" }
+EOF
+expect_fail "Case 7e-3: Edition 2021 underscore dev_dependencies rename" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: winapi-util dependency" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_dev_underscore" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Cases 7d-3..7d-5 (Round 2 T-Agent BLOCKING-2): Rust literal suffix, raw ident, & lifetime desync -> MUST FAIL
+sb_wu_suffix="$TMP_BASE/winapi_lit_suffix"
+seed_sandbox "$sb_wu_suffix"
+cat >"$sb_wu_suffix/swarm-torch/src/artifacts/evil_suffix.rs" <<'EOF'
+macro_rules! m { ($($t:tt)*) => {}; }
+pub fn leak(f: &std::fs::File) {
+    m!(""r"\"//"); let _ = winapi_util::HandleRef::from_file(f);
+}
+EOF
+expect_fail "Case 7d-3: string literal suffix desync evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil_suffix.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_suffix" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_char_suffix="$TMP_BASE/winapi_char_suffix"
+seed_sandbox "$sb_wu_char_suffix"
+cat >"$sb_wu_char_suffix/swarm-torch/src/artifacts/evil_char_suffix.rs" <<'EOF'
+macro_rules! m { ($($t:tt)*) => {}; }
+pub fn leak(f: &std::fs::File) {
+    m!('a'r"\"/*"); let _ = winapi_util::HandleRef::from_file(f); m!("*/");
+}
+EOF
+expect_fail "Case 7d-4: char literal suffix block-comment desync evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil_char_suffix.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_char_suffix" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_rawident="$TMP_BASE/winapi_rawident_lifetime"
+seed_sandbox "$sb_wu_rawident"
+cat >"$sb_wu_rawident/swarm-torch/src/artifacts/evil_rawident.rs" <<'EOF'
+macro_rules! m { ($($t:tt)*) => {}; }
+pub fn leak(f: &std::fs::File) {
+    m!(r#r"\"//"); let _ = winapi_util::HandleRef::from_file(f);
+}
+EOF
+expect_fail "Case 7d-5: raw identifier r#r desync evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil_rawident.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_rawident" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Case 7d-6 (Round 3 T-Agent BLOCKING-2): Unicode UAX #31 XID_Continue (`U+0301` combining accent, `U+203F` undertie) suffix/raw-ident desync -> MUST FAIL
+sb_wu_uax31="$TMP_BASE/winapi_uax31_xid"
+seed_sandbox "$sb_wu_uax31"
+"$PYTHON_BIN" - "$sb_wu_uax31/swarm-torch/src/artifacts/evil_uax31.rs" <<'PY'
+import pathlib, sys
+src = (
+    'macro_rules! m { ($($t:tt)*) => {}; }\n'
+    'pub fn leak(f: &std::fs::File) {\n'
+    '    m!(""a\u0301r"\\"//"); let _ = winapi_util::HandleRef::from_file(f);\n'
+    '}\n'
+)
+pathlib.Path(sys.argv[1]).write_text(src, encoding="utf-8", newline="\n")
+PY
+expect_fail "Case 7d-6a: UAX #31 U+0301 combining-mark suffix desync evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil_uax31.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_uax31" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_undertie="$TMP_BASE/winapi_uax31_undertie"
+seed_sandbox "$sb_wu_undertie"
+"$PYTHON_BIN" - "$sb_wu_undertie/swarm-torch/src/artifacts/evil_undertie.rs" <<'PY'
+import pathlib, sys
+src = (
+    'macro_rules! m { ($($t:tt)*) => {}; }\n'
+    'pub fn leak(f: &std::fs::File) {\n'
+    '    m!(r#a\u203fr"\\"//"); let _ = winapi_util::HandleRef::from_file(f);\n'
+    '}\n'
+)
+pathlib.Path(sys.argv[1]).write_text(src, encoding="utf-8", newline="\n")
+PY
+expect_fail "Case 7d-6b: UAX #31 U+203F undertie raw-ident desync evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in swarm-torch/src/artifacts/evil_undertie.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_undertie" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Case 7f (Round 2/3 T-Agent): commented-out Windows Clippy step, weakened `-F` flag, & nested shadowing clippy.toml -> MUST FAIL
+sb_wu_wf_comment="$TMP_BASE/winapi_wf_commented"
+seed_sandbox "$sb_wu_wf_comment"
+py_replace "$sb_wu_wf_comment/.github/workflows/rust.yml" \
+  'run: cargo clippy -p swarm-torch --all-targets --all-features --locked -- -D warnings -F clippy::disallowed_types -F clippy::disallowed_methods' \
+  '# run: cargo clippy -p swarm-torch --all-targets --all-features --locked -- -D warnings -F clippy::disallowed_types -F clippy::disallowed_methods'
+expect_fail "Case 7f-1: commented-out Windows Clippy step in rust.yml" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: .github/workflows/rust.yml must run an active" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_wf_comment" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_shadow="$TMP_BASE/winapi_shadow_clippy"
+seed_sandbox "$sb_wu_shadow"
+cat >"$sb_wu_shadow/swarm-torch/clippy.toml" <<'EOF'
+disallowed-types = []
+EOF
+expect_fail "Case 7f-2: nested shadowing swarm-torch/clippy.toml" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: shadowing Clippy config swarm-torch/clippy.toml is forbidden" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_shadow" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+# Case 7g (Round 3 T-Agent BLOCKING-1): dot-prefixed mirrored & unmirrored directories (`.swarm-torch/`, `.hidden/`) -> MUST FAIL cleanly (no bypass, no FileNotFoundError)
+sb_wu_dot_mirror="$TMP_BASE/winapi_dot_mirror"
+seed_sandbox "$sb_wu_dot_mirror"
+mkdir -p "$sb_wu_dot_mirror/.swarm-torch/src"
+cat >"$sb_wu_dot_mirror/.swarm-torch/src/lib.rs" <<'EOF'
+pub fn leak(f: &std::fs::File) {
+    let _ = winapi_util::HandleRef::from_file(f);
+}
+EOF
+expect_fail "Case 7g-1: dot-prefixed mirrored .swarm-torch/src/lib.rs evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in .swarm-torch/src/lib.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_dot_mirror" \
+      SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
+      SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
+      bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"
+
+sb_wu_dot_hidden="$TMP_BASE/winapi_dot_hidden"
+seed_sandbox "$sb_wu_dot_hidden"
+mkdir -p "$sb_wu_dot_hidden/.hidden"
+cat >"$sb_wu_dot_hidden/.hidden/evil.rs" <<'EOF'
+pub fn leak(f: &std::fs::File) {
+    let _ = winapi_util::HandleRef::from_file(f);
+}
+EOF
+expect_fail "Case 7g-2: dot-prefixed unmirrored .hidden/evil.rs evasion" "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in .hidden/evil.rs" \
+  env SWARMTORCH_POLICY_ROOT="$sb_wu_dot_hidden" \
       SWARMTORCH_POLICY_NOW_UTC="2026-12-05T00:00:00Z" \
       SWARMTORCH_POLICY_SKIP_CARGO_DENY_FIXTURES=1 \
       bash "$REPO_ROOT/.github/scripts/check-supply-chain-policy.sh"

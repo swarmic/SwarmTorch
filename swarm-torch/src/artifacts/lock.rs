@@ -17,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs4::{FileExt, TryLockError};
 
-use super::io::open_confined_lock_file;
+use super::io::{
+    open_confined_lock_file, verify_opened_regular_handle_with_policy, HardLinkPolicy,
+};
 
 /// Canonical lockfile name inside `runs/<run_id>/`.
 pub const BUNDLE_LOCK_FILE_NAME: &str = ".bundle.lock";
@@ -161,6 +163,17 @@ impl BundleLockGuard {
                 return Err(BundleLockError::BundleBusy { lock_path });
             }
             Err(TryLockError::Error(e)) => return Err(BundleLockError::Io(e)),
+        }
+
+        // Revalidate single-link regular-file ownership strictly UNDER the exclusive kernel lock
+        // before calling `set_len(0)` (`REV-03`).
+        if let Err(e) = verify_opened_regular_handle_with_policy(
+            &file,
+            &lock_path,
+            HardLinkPolicy::RequireSingleLink,
+        ) {
+            let _ = FileExt::unlock(&file);
+            return Err(BundleLockError::Io(e));
         }
 
         let now = SystemTime::now()

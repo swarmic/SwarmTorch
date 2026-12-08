@@ -929,6 +929,389 @@ else:
             f"ok   100% of supply-chain/config.toml exemptions are rationed in {rationale_path}"
         )
 
+# ---------------------------------------------------------------------------
+# Phase 6b: REV-03 `winapi-util` confinement (`HandleRef` / `as_file_mut` / `AsHandleRef` banned;
+#           only synchronous `winapi_util::file::information(` allowed in `artifacts/io.rs`;
+#           TOML-accurate Cargo.toml rename ban; Windows Clippy CI enforcement check)
+# ---------------------------------------------------------------------------
+CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\r\n])'"
+)
+
+
+def _is_ident_start(ch: str) -> bool:
+    # Python PEP 3131 `str.isidentifier()` matches Unicode UAX #31 `XID_Start | '_'`,
+    # matching Rust 2021 identifier / raw-identifier / lifetime / suffix lexing.
+    return ch.isidentifier()
+
+
+def _is_ident_continue(ch: str) -> bool:
+    # Matches Unicode UAX #31 `XID_Continue` (including Mn/Mc combining marks like U+0301
+    # and Pc connector punctuation like U+203F).
+    return ("a" + ch).isidentifier()
+
+
+def _prev_is_ident_char(src: str, idx: int) -> bool:
+    return idx > 0 and _is_ident_continue(src[idx - 1])
+
+
+def _consume_ident_tail(src: str, idx: int) -> int:
+    n = len(src)
+    while idx < n and _is_ident_continue(src[idx]):
+        idx += 1
+    return idx
+
+
+def strip_rust_comments(src: str) -> str:
+    """Strip Rust `//` line comments and nested `/* ... */` block comments while accurately
+    lexing Rust 2021 tokens that interact with quotes/comments:
+    - char/byte-char literals (`'\"'`, `b'\"'`, `'\\''`, `'\\u{...}'`) + optional literal suffixes,
+    - lifetimes (`'a`, `'r`) and raw lifetimes (`'r#r`),
+    - raw identifiers (`r#r`, `r#br`, `r#cr`),
+    - raw strings (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) + optional literal suffixes, and
+    - normal/byte/C string literals (`"..."`, `b"..."`, `c"..."`) + optional literal suffixes."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    block_depth = 0
+    while i < n:
+        if block_depth > 0:
+            if src[i : i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif src[i : i + 2] == "*/":
+                block_depth -= 1
+                out.append(" ")
+                i += 2
+            else:
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+
+        ch = src[i]
+        # Line comment
+        if src[i : i + 2] == "//":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # Block comment
+        if src[i : i + 2] == "/*":
+            block_depth = 1
+            i += 2
+            continue
+
+        # Byte-char literal `b'...'` + optional literal suffix (only outside an identifier)
+        if ch == "b" and not _prev_is_ident_char(src, i) and i + 1 < n and src[i + 1] == "'":
+            m_bchar = CHAR_LITERAL_RE.match(src, i + 1)
+            if m_bchar:
+                end = _consume_ident_tail(src, m_bchar.end())
+                out.append(src[i:end])
+                i = end
+                continue
+
+        # Char literal `'...'` (+ optional suffix), raw lifetime `'r#<ident>`, or lifetime `'<ident>`
+        if ch == "'":
+            m_char = CHAR_LITERAL_RE.match(src, i)
+            if m_char:
+                end = _consume_ident_tail(src, m_char.end())
+                out.append(src[i:end])
+                i = end
+                continue
+            if src[i : i + 3] == "'r#" and i + 3 < n and _is_ident_start(src[i + 3]):
+                end = _consume_ident_tail(src, i + 4)
+                out.append(src[i:end])
+                i = end
+                continue
+            if i + 1 < n and _is_ident_start(src[i + 1]):
+                end = _consume_ident_tail(src, i + 2)
+                out.append(src[i:end])
+                i = end
+                continue
+
+        # Raw identifier `r#<ident>` (must run BEFORE raw-string `r#"..."#` detection!)
+        if (
+            ch == "r"
+            and not _prev_is_ident_char(src, i)
+            and i + 2 < n
+            and src[i + 1] == "#"
+            and _is_ident_start(src[i + 2])
+        ):
+            end = _consume_ident_tail(src, i + 3)
+            out.append(src[i:end])
+            i = end
+            continue
+
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."# + suffix
+        raw_prefix = 0
+        if not _prev_is_ident_char(src, i):
+            if ch == "r":
+                raw_prefix = 1
+            elif ch in ("b", "c") and i + 1 < n and src[i + 1] == "r":
+                raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                end_marker = '"' + ("#" * hashes)
+                end_idx = src.find(end_marker, j + 1)
+                if end_idx == -1:
+                    out.append(src[i:])
+                    break
+                end = _consume_ident_tail(src, end_idx + len(end_marker))
+                out.append(src[i:end])
+                i = end
+                continue
+
+        # Normal / byte / C string literal + optional literal suffix
+        is_prefixed_str = (
+            ch in ("b", "c")
+            and not _prev_is_ident_char(src, i)
+            and i + 1 < n
+            and src[i + 1] == '"'
+        )
+        if ch == '"' or is_prefixed_str:
+            start = i
+            i += 1 if ch == '"' else 2
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            end = _consume_ident_tail(src, i)
+            out.append(src[start:end])
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def walk_repo_files(filename_pred) -> list[str]:
+    """Walk the repository pruning `.git` and Cargo build `target/` directories in place."""
+    found: list[str] = []
+    for root, dirs, files in os.walk("."):
+        rel_root = pathlib.Path(root).as_posix()
+        rel_root = "" if rel_root == "." else rel_root.removeprefix("./")
+        pruned: list[str] = []
+        for d in sorted(dirs):
+            if d == ".git":
+                continue
+            child_rel = f"{rel_root}/{d}" if rel_root else d
+            # Prune root `target/` and standalone adapter `adapters/<name>/target/`.
+            if child_rel == "target" or (
+                d == "target" and rel_root.startswith("adapters/") and rel_root.count("/") == 1
+            ):
+                continue
+            pruned.append(d)
+        dirs[:] = pruned
+        for fname in sorted(files):
+            if filename_pred(fname):
+                found.append(f"{rel_root}/{fname}" if rel_root else fname)
+    return sorted(found)
+
+
+clippy_cfg_path = pathlib.Path("clippy.toml")
+REQUIRED_WINAPI_DISALLOWED_TYPES = {"winapi_util::HandleRef"}
+REQUIRED_WINAPI_DISALLOWED_METHODS = {
+    "winapi_util::HandleRef::from_file",
+    "winapi_util::HandleRef::from_raw_handle",
+    "winapi_util::HandleRef::as_file_mut",
+    "winapi_util::HandleRef::stdin",
+    "winapi_util::HandleRef::stdout",
+    "winapi_util::HandleRef::stderr",
+    "winapi_util::Handle::as_file_mut",
+    "winapi_util::AsHandleRef::as_handle_ref",
+    "winapi_util::AsHandleRef::as_raw",
+}
+if not clippy_cfg_path.is_file():
+    err("REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: missing repository clippy.toml", "clippy.toml")
+else:
+    try:
+        clippy_cfg = tomllib.loads(clippy_cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        err(f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: failed to parse clippy.toml: {exc}", "clippy.toml")
+        clippy_cfg = {}
+    dt_paths = {
+        (entry.get("path") if isinstance(entry, dict) else entry)
+        for entry in clippy_cfg.get("disallowed-types", [])
+    }
+    dm_paths = {
+        (entry.get("path") if isinstance(entry, dict) else entry)
+        for entry in clippy_cfg.get("disallowed-methods", [])
+    }
+    missing_dt = sorted(REQUIRED_WINAPI_DISALLOWED_TYPES - dt_paths)
+    missing_dm = sorted(REQUIRED_WINAPI_DISALLOWED_METHODS - dm_paths)
+    if missing_dt:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: clippy.toml disallowed-types missing {missing_dt}",
+            "clippy.toml",
+        )
+    if missing_dm:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: clippy.toml disallowed-methods missing {missing_dm}",
+            "clippy.toml",
+        )
+
+# Forbid nested/shadowing `clippy.toml` or `.clippy.toml` files that could override root bans.
+extra_clippy_cfgs = [
+    p for p in walk_repo_files(lambda f: f in ("clippy.toml", ".clippy.toml")) if p != "clippy.toml"
+]
+for shadow_cfg in extra_clippy_cfgs:
+    err(
+        f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: shadowing Clippy config {shadow_cfg} is forbidden; "
+        f"all Clippy safety rules must live in root clippy.toml",
+        shadow_cfg,
+    )
+
+ALLOWED_WINAPI_UTIL_FILE = "swarm-torch/src/artifacts/io.rs"
+rs_files = walk_repo_files(lambda f: f.endswith(".rs"))
+winapi_violations = 0
+for rs_path in rs_files:
+    code = strip_rust_comments(pathlib.Path(rs_path).read_text(encoding="utf-8", errors="replace"))
+    matches = list(re.finditer(r"\bwinapi_util\b", code))
+    if not matches:
+        continue
+    if rs_path != ALLOWED_WINAPI_UTIL_FILE:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in {rs_path} "
+            f"(only synchronous winapi_util::file::information( in {ALLOWED_WINAPI_UTIL_FILE} is allowed)",
+            rs_path,
+        )
+        winapi_violations += 1
+        continue
+    if re.search(r"\b(?:use|extern\s+crate)\s+[^;]*\bwinapi_util\b", code):
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: winapi_util import/alias forbidden in {rs_path}; "
+            f"invoke fully-qualified winapi_util::file::information(&file) directly",
+            rs_path,
+        )
+        winapi_violations += 1
+    for m in matches:
+        tail = code[m.end() :]
+        if not re.match(r"\s*::\s*file\s*::\s*information\s*\(", tail):
+            snippet = code[m.start() : m.start() + 48].replace("\n", " ")
+            err(
+                f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: unauthorized winapi_util call/type in {rs_path}: {snippet!r}",
+                rs_path,
+            )
+            winapi_violations += 1
+
+
+DEP_TABLE_SECTIONS = (
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+)
+
+
+def iter_manifest_dep_entries(parsed_toml: dict):
+    for section in DEP_TABLE_SECTIONS:
+        tbl = parsed_toml.get(section)
+        if isinstance(tbl, dict):
+            for k, v in tbl.items():
+                yield section, k, v
+    ws_deps = parsed_toml.get("workspace", {}).get("dependencies")
+    if isinstance(ws_deps, dict):
+        for k, v in ws_deps.items():
+            yield "workspace.dependencies", k, v
+    targets = parsed_toml.get("target")
+    if isinstance(targets, dict):
+        for tcfg, ttbl in targets.items():
+            if not isinstance(ttbl, dict):
+                continue
+            for section in DEP_TABLE_SECTIONS:
+                tbl = ttbl.get(section)
+                if isinstance(tbl, dict):
+                    for k, v in tbl.items():
+                        yield f"target.{tcfg}.{section}", k, v
+
+
+cargo_manifests = walk_repo_files(lambda f: f == "Cargo.toml")
+for manifest_path in cargo_manifests:
+    try:
+        parsed_manifest = tomllib.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: failed to parse {manifest_path}: {exc}",
+            manifest_path,
+        )
+        winapi_violations += 1
+        continue
+    for table_path, dep_key, dep_spec in iter_manifest_dep_entries(parsed_manifest):
+        pkg_name = dep_spec.get("package") if isinstance(dep_spec, dict) else None
+        if dep_key != "winapi-util" and pkg_name != "winapi-util":
+            continue
+        if manifest_path != "swarm-torch/Cargo.toml":
+            err(
+                f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: winapi-util dependency (key={dep_key!r}, package={pkg_name!r}) "
+                f"is restricted exclusively to swarm-torch/Cargo.toml, found in {manifest_path} [{table_path}]",
+                manifest_path,
+            )
+            winapi_violations += 1
+            continue
+        if (
+            table_path != "target.cfg(windows).dependencies"
+            or dep_key != "winapi-util"
+            or pkg_name not in (None, "winapi-util")
+            or not isinstance(dep_spec, dict)
+            or dep_spec.get("optional") is not True
+        ):
+            err(
+                f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: swarm-torch/Cargo.toml must declare winapi-util "
+                f"exclusively as an unrenamed optional [target.'cfg(windows)'.dependencies] entry "
+                f"(found [{table_path}] key={dep_key!r}, spec={dep_spec!r})",
+                manifest_path,
+            )
+            winapi_violations += 1
+
+rust_wf_path = pathlib.Path(".github/workflows/rust.yml")
+REQUIRED_WIN_CLIPPY_CMD = (
+    "run: cargo clippy -p swarm-torch --all-targets --all-features --locked -- "
+    "-D warnings -F clippy::disallowed_types -F clippy::disallowed_methods"
+)
+if rust_wf_path.is_file():
+    step_blocks: list[list[str]] = []
+    cur_block: list[str] = []
+    for raw_ln in rust_wf_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- "):
+            if cur_block:
+                step_blocks.append(cur_block)
+            cur_block = [stripped]
+        else:
+            cur_block.append(stripped)
+    if cur_block:
+        step_blocks.append(cur_block)
+    has_win_clippy_step = any(
+        "if: matrix.lane_id == 'windows-x86_64'" in blk and REQUIRED_WIN_CLIPPY_CMD in blk
+        for blk in step_blocks
+    )
+    if not has_win_clippy_step:
+        err(
+            "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: .github/workflows/rust.yml must run an active (uncommented) "
+            "blocking Windows cargo clippy step on swarm-torch with `-F clippy::disallowed_types -F clippy::disallowed_methods` "
+            "so clippy.toml rules cannot be bypassed via #[allow(...)] on #[cfg(windows)] code",
+            ".github/workflows/rust.yml",
+        )
+        winapi_violations += 1
+
+if winapi_violations == 0 and clippy_cfg_path.is_file() and not extra_clippy_cfgs:
+    print(
+        f"ok   REV-03 winapi-util confinement verified across clippy.toml, Windows CI clippy step, {len(rs_files)} .rs file(s), and {len(cargo_manifests)} Cargo.toml manifest(s)"
+    )
+
 sys.exit(1 if errors else 0)
 PYEOF
 py_rc=$?

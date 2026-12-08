@@ -1,0 +1,23 @@
+# Repository-wide Clippy safety guardrails (enforced under `-D warnings` in CI).
+#
+# `REV-03` (`winapi-util 0.1.11` qualification): `winapi_util::HandleRef` lacks a lifetime
+# parameter and exposes `as_file_mut()` (`win.rs:95-174`). SwarmTorch confines `winapi-util`
+# exclusively to synchronous `winapi_util::file::information(&File)` inside
+# `swarm-torch/src/artifacts/io.rs` and statically forbids constructing or retaining `HandleRef`
+# or calling `as_file_mut()`.
+
+disallowed-types = [
+    { path = "winapi_util::HandleRef", reason = "REV-03 qualification: HandleRef lacks a lifetime bound; use only winapi_util::file::information(&File) inside swarm-torch/src/artifacts/io.rs" },
+]
+
+disallowed-methods = [
+    { path = "winapi_util::HandleRef::from_file", reason = "REV-03 qualification: HandleRef lacks a lifetime bound; use only winapi_util::file::information(&File)" },
+    { path = "winapi_util::HandleRef::from_raw_handle", reason = "REV-03 qualification: HandleRef lacks a lifetime bound; use only winapi_util::file::information(&File)" },
+    { path = "winapi_util::HandleRef::as_file_mut", reason = "REV-03 qualification: HandleRef::as_file_mut aliases &File; forbidden" },
+    { path = "winapi_util::HandleRef::stdin", reason = "REV-03 qualification: HandleRef construction is forbidden; use only winapi_util::file::information(&File)" },
+    { path = "winapi_util::HandleRef::stdout", reason = "REV-03 qualification: HandleRef construction is forbidden; use only winapi_util::file::information(&File)" },
+    { path = "winapi_util::HandleRef::stderr", reason = "REV-03 qualification: HandleRef construction is forbidden; use only winapi_util::file::information(&File)" },
+    { path = "winapi_util::Handle::as_file_mut", reason = "REV-03 qualification: only read-only handle metadata queries via winapi_util::file::information(&File) are permitted" },
+    { path = "winapi_util::AsHandleRef::as_handle_ref", reason = "REV-03 qualification: constructing HandleRef via AsHandleRef is forbidden" },
+    { path = "winapi_util::AsHandleRef::as_raw", reason = "REV-03 qualification: constructing HandleRef via AsHandleRef is forbidden" },
+]

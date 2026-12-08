@@ -6785,13 +6785,15 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
         );
     }
 
-    // 3. Trailing dots, trailing spaces, and Windows forbidden portable characters rejected.
+    // 3. Trailing dots, trailing spaces, spaces, tilde, non-ASCII, and Windows forbidden portable
+    //    characters rejected under strict portable ASCII grammar (`REV-08`, Amendment G `A3`).
     for bad_portable in [
         "foo.",
         "foo..",
         "foo ",
         "sub./file.json",
         "sub /file.json",
+        "sub/my file.json",
         "a<b.txt",
         "a>b.txt",
         "a\"b.txt",
@@ -6799,6 +6801,8 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
         "a?b.txt",
         "a*b.txt",
         "sub/file.txt:ads",
+        "MANIFE~1.JSO",
+        "manife\u{017F}t.json",
     ] {
         let err = validate_manifest_path(bad_portable).unwrap_err();
         assert_eq!(
@@ -6816,7 +6820,7 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
         "lpt10.log",
         "common/file.json",
         "sub/.hidden",
-        "sub/my file.json",
+        "sub/my_file.json",
         "sub/..hidden",
         "sub/manifest.json",
     ] {
@@ -7048,6 +7052,1028 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
             assert_eq!(err2.kind(), io::ErrorKind::InvalidData, "{err2}");
         }
     }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `F4-C` Cases 1 & 4: concurrent identical CAS writers via `tempfile = "=3.24.0"`
+/// `persist_noclobber` and atomic reader visibility.
+///
+/// NOTE (honest claim scope): This test verifies non-clobbering publication and atomic reader
+/// visibility across threads in a live OS process; it does NOT claim hardware power-loss
+/// durability on Windows (where `sync_parent_dir` is a documented no-op and `tempfile 3.24.0`
+/// invokes `MoveFileExW(..., 0)` without `MOVEFILE_WRITE_THROUGH`).
+#[test]
+fn t_f4c_cas_concurrent_identical_writers_and_reader_visibility() {
+    use sha2::{Digest, Sha256};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    };
+    use std::thread;
+
+    let base = temp_dir("f4c_cas_concurrent_writers_reader");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_id = RunId::from_bytes([0xF1; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let run_dir = Arc::new(bundle.run_dir().to_path_buf());
+
+    for round in 0..8u8 {
+        let mut payload = vec![round.wrapping_mul(37).wrapping_add(11); 65_536];
+        payload[0] = round;
+        payload[65_535] = !round;
+        let payload = Arc::new(payload);
+        let digest: [u8; 32] = Sha256::digest(&*payload).into();
+        let expected_path = run_dir
+            .join("blobs")
+            .join("sha256")
+            .join(hex_lower(&digest));
+
+        let writers = 8usize;
+        let barrier = Arc::new(Barrier::new(writers + 1));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let reader_path = expected_path.clone();
+        let reader_payload = Arc::clone(&payload);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader_done = Arc::clone(&done);
+        let reader = thread::spawn(move || {
+            let mut observed_complete = 0usize;
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                match fs::read(&reader_path) {
+                    Ok(bytes) => {
+                        assert_eq!(
+                            bytes.as_slice(),
+                            reader_payload.as_slice(),
+                            "concurrent CAS reader observed partial or torn bytes"
+                        );
+                        observed_complete += 1;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("unexpected concurrent CAS read error: {e}"),
+                }
+            }
+            let final_bytes = fs::read(&reader_path).expect("published CAS blob must be readable");
+            assert_eq!(final_bytes.as_slice(), reader_payload.as_slice());
+            observed_complete
+        });
+
+        let mut handles = Vec::with_capacity(writers);
+        for _ in 0..writers {
+            let rd = Arc::clone(&run_dir);
+            let pl = Arc::clone(&payload);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                write_once_cas_blob(&rd, &digest, &pl)
+            }));
+        }
+
+        for h in handles {
+            let published = h
+                .join()
+                .expect("writer thread panicked")
+                .expect("concurrent identical CAS writer must succeed");
+            assert_eq!(published, expected_path);
+        }
+        done.store(true, Ordering::Release);
+        let _ = reader.join().expect("reader thread panicked");
+
+        let cas_dir = run_dir.join("blobs").join("sha256");
+        let leftovers: Vec<_> = fs::read_dir(&cas_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".staging."))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover staging files after concurrent CAS writes: {leftovers:?}"
+        );
+    }
+
+    bundle.finalize_manifest().unwrap();
+    bundle
+        .verify_and_load(&TrustPolicy::LegacyPermissive)
+        .unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `F4-C` Cases 2 & 3: corrupt target untouched and `Unsupported`/`PermissionDenied`
+/// publication errors fail closed with ZERO replacing-rename fallback and clean staging removal.
+#[test]
+fn t_f4c_cas_corrupt_target_untouched_and_fault_no_rename_fallback() {
+    use super::io::cas_test_hooks;
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("f4c_cas_corrupt_and_no_rename");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_id = RunId::from_bytes([0xF2; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let cas_dir = bundle.run_dir().join("blobs").join("sha256");
+
+    for (idx, fault_kind) in [io::ErrorKind::Unsupported, io::ErrorKind::PermissionDenied]
+        .into_iter()
+        .enumerate()
+    {
+        let payload = format!("f4c-no-rename-payload-{idx}").into_bytes();
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let target = cas_dir.join(hex_lower(&digest));
+
+        let _guard = cas_test_hooks::arm_next_publish_fault(fault_kind);
+        let err = write_once_cas_blob(bundle.run_dir(), &digest, &payload)
+            .expect_err("injected publish fault must fail closed without rename fallback");
+        assert_eq!(err.kind(), fault_kind, "unexpected error kind: {err}");
+        assert!(
+            !target.exists(),
+            "destination CAS blob must not exist after failed persist_noclobber"
+        );
+        let staging_leftovers: Vec<_> = fs::read_dir(&cas_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".staging."))
+            })
+            .collect();
+        assert!(
+            staging_leftovers.is_empty(),
+            "staging file must be cleaned up on publish fault: {staging_leftovers:?}"
+        );
+    }
+
+    let payload = b"authentic-immutable-cas-object-v2";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let target = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
+
+    let mut corrupt = payload.to_vec();
+    corrupt[0] ^= 0xAA;
+    fs::write(&target, &corrupt).unwrap();
+    // Fast-path pre-check:
+    let err = write_once_cas_blob(bundle.run_dir(), &digest, payload)
+        .expect_err("corrupt existing CAS object must fail SHA-256 verification");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+    // Post-staging `persist_noclobber` race path (bypassing pre-check so `tempfile` stages,
+    // calls `persist_noclobber`, hits `AlreadyExists`, cleans up staging, and rejects corrupt
+    // target without overwriting):
+    {
+        let _bypass = cas_test_hooks::arm_next_bypass_existence_fast_path();
+        let err_race = write_once_cas_blob(bundle.run_dir(), &digest, payload).expect_err(
+            "post-staging persist_noclobber collision on corrupt target must fail closed",
+        );
+        assert_eq!(err_race.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&target).unwrap(), corrupt);
+    }
+    let race_leftovers: Vec<_> = fs::read_dir(&cas_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".staging."))
+        })
+        .collect();
+    assert!(
+        race_leftovers.is_empty(),
+        "staging file must be cleaned up after post-staging AlreadyExists on corrupt target: {race_leftovers:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `F4-C` Cases 7, 8, 9 + `REV-05`: newly created ancestor-directory sync in
+/// `ensure_dir_confined`, post-publication dir-sync failure retaining published blob (no rollback
+/// deletion), and idempotent retry routing through verified-existing file + dir durability sync.
+#[test]
+fn t_f4c_cas_post_publish_dir_sync_failure_retains_blob_and_retry_succeeds() {
+    use super::io::cas_test_hooks;
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("f4c_cas_dir_sync_and_rev05");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_id = RunId::from_bytes([0xF3; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    fs::remove_dir_all(bundle.run_dir().join("blobs")).unwrap();
+
+    let payload = b"rev05-durability-and-post-publish-sync-payload";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let expected_path = bundle
+        .run_dir()
+        .join("blobs")
+        .join("sha256")
+        .join(hex_lower(&digest));
+
+    let _ = cas_test_hooks::reset_and_get_ensure_dir_sync_count();
+    let _ = cas_test_hooks::reset_and_get_existing_sync_count();
+    {
+        let _fault = cas_test_hooks::arm_next_dir_sync_fault();
+        let err = write_once_cas_blob(bundle.run_dir(), &digest, payload)
+            .expect_err("post-publication dir-sync error must propagate");
+        assert!(
+            err.to_string().contains("injected post-publication"),
+            "unexpected error: {err}"
+        );
+    }
+    assert!(
+        cas_test_hooks::ensure_dir_sync_count() >= 2,
+        "ensure_dir_confined must sync newly created ancestor entries (blobs and blobs/sha256), got {}",
+        cas_test_hooks::ensure_dir_sync_count()
+    );
+    assert!(
+        expected_path.is_file(),
+        "published CAS blob must be retained on disk when post-publication dir sync fails"
+    );
+    assert_eq!(fs::read(&expected_path).unwrap(), payload);
+
+    let retried = write_once_cas_blob(bundle.run_dir(), &digest, payload)
+        .expect("idempotent retry after dir-sync failure must succeed");
+    assert_eq!(retried, expected_path);
+    assert_eq!(
+        cas_test_hooks::existing_sync_count(),
+        1,
+        "verified-existing CAS path must execute durability sync completion"
+    );
+
+    let retried_again = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
+    assert_eq!(retried_again, expected_path);
+    assert_eq!(cas_test_hooks::existing_sync_count(), 2);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `REV-06`: ownership-safe staging cleanup on BOTH mutable `atomic_write` and CAS
+/// `write_once_cas_blob` — pre-existing files at colliding or sibling staging names are NEVER
+/// unlinked by a caller that did not create them.
+#[test]
+fn t_rev06_staging_collision_preserves_unowned_file_on_atomic_write_and_cas() {
+    use super::io::atomic_write_at_checked_path_with_staging;
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("rev06_staging_ownership");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let target = base.join("control.json");
+    fs::write(&target, b"original-control").unwrap();
+    let colliding_staging = base.join(".staging.control.json.colliding.tmp");
+    let unowned_sentinel = b"pre-existing-unowned-staging-sentinel";
+    fs::write(&colliding_staging, unowned_sentinel).unwrap();
+
+    let err = atomic_write_at_checked_path_with_staging(&target, &colliding_staging, b"new-data")
+        .expect_err("colliding staging path must fail with AlreadyExists");
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        fs::read(&colliding_staging).expect("unowned colliding staging file must not be deleted"),
+        unowned_sentinel
+    );
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"original-control",
+        "target file must remain untouched on staging collision"
+    );
+
+    let run_id = RunId::from_bytes([0xF4; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let cas_dir = bundle.run_dir().join("blobs").join("sha256");
+    let foreign_staging = cas_dir.join(".staging.foreign_owner.tmp");
+    fs::write(&foreign_staging, unowned_sentinel).unwrap();
+
+    let payload = b"rev06-cas-payload";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let blob_path = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
+    assert_eq!(fs::read(&foreign_staging).unwrap(), unowned_sentinel);
+
+    let _ = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
+    assert_eq!(fs::read(&foreign_staging).unwrap(), unowned_sentinel);
+
+    fs::write(&blob_path, b"corrupted").unwrap();
+    let _ = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap_err();
+    assert_eq!(fs::read(&foreign_staging).unwrap(), unowned_sentinel);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `F4-C` Case 5 + `REV-03` + `REV-08`: simulated orphaned F4-C hard-link staging
+/// in `blobs/sha256/` remains readable and excluded ONLY in authorized reserved staging
+/// directories, while arbitrary `*.tmp` and non-authorized `.staging.*.tmp` files are hashed into
+/// the manifest and never silently evade coverage.
+#[test]
+fn t_f4c_orphaned_hard_link_staging_readable_and_strictly_scoped() {
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("f4c_orphan_staging_scope");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_id = RunId::from_bytes([0xF5; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let cas_dir = bundle.run_dir().join("blobs").join("sha256");
+
+    let payload = b"immutable-cas-with-orphaned-f4c-hardlink";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let blob_path = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
+    let blob_rel = format!("blobs/sha256/{}", hex_lower(&digest));
+
+    let orphan_staging = cas_dir.join(".staging.orphaned99.tmp");
+    fs::hard_link(&blob_path, &orphan_staging).unwrap();
+
+    let _ = write_once_cas_blob(bundle.run_dir(), &digest, payload)
+        .expect("idempotent write_once_cas_blob must accept nlink==2 CAS blob with valid SHA-256");
+
+    fs::write(bundle.run_dir().join("foo.tmp"), b"root-tmp-must-hash").unwrap();
+    fs::write(
+        bundle.run_dir().join("artifacts").join("bar.tmp"),
+        b"art-tmp",
+    )
+    .unwrap();
+    fs::write(
+        bundle
+            .run_dir()
+            .join("artifacts")
+            .join(".staging.outside_auth_dir.tmp"),
+        b"unauthorized-staging-dir-must-hash",
+    )
+    .unwrap();
+    fs::write(cas_dir.join("evade.tmp"), b"cas-tmp-must-hash").unwrap();
+    fs::write(cas_dir.join(".staging.badext.txt"), b"wrong-ext-must-hash").unwrap();
+    fs::create_dir_all(bundle.run_dir().join("sub")).unwrap();
+    fs::write(
+        bundle.run_dir().join("sub").join(".bundle.lock"),
+        b"nested-lock-must-hash",
+    )
+    .unwrap();
+
+    bundle.finalize_manifest().unwrap();
+    let verified = bundle
+        .verify_and_load(&TrustPolicy::LegacyPermissive)
+        .unwrap();
+    assert_eq!(
+        verified.files().get(&blob_rel).map(Vec::as_slice),
+        Some(payload.as_slice())
+    );
+    assert!(
+        !verified
+            .files()
+            .contains_key("blobs/sha256/.staging.orphaned99.tmp"),
+        "authorized orphaned CAS staging file must be excluded from manifest"
+    );
+    for must_be_hashed in [
+        "foo.tmp",
+        "artifacts/bar.tmp",
+        "artifacts/.staging.outside_auth_dir.tmp",
+        "blobs/sha256/evade.tmp",
+        "blobs/sha256/.staging.badext.txt",
+        "sub/.bundle.lock",
+    ] {
+        assert!(
+            verified.files().contains_key(must_be_hashed),
+            "non-reserved file {must_be_hashed:?} must NOT silently evade manifest coverage"
+        );
+    }
+
+    let manifest_path = bundle.run_dir().join("manifest.json");
+    let baseline: ManifestV1 = read_json(&manifest_path).unwrap();
+    for bad_reserved in [
+        ".bundle.lock",
+        ".BUNDLE.LOCK",
+        ".bundle.lock/child.txt",
+        ".staging.run.tmp",
+        ".STAGING.RUN.TMP",
+        "blobs/sha256/.staging.orphaned99.tmp",
+        "BLOBS/SHA256/.STAGING.ORPHANED99.TMP",
+        "datasets/.staging.reg.tmp",
+        "datasets/.staging.reg.tmp/child.json",
+        "publications/v1/.staging.pub.tmp",
+    ] {
+        let mut m = baseline.clone();
+        m.entries.push(ManifestEntryV1 {
+            path: bad_reserved.to_string(),
+            sha256: "d".repeat(64),
+            bytes: 1,
+            required: false,
+        });
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        let err = bundle
+            .verify_and_load(&TrustPolicy::LegacyPermissive)
+            .expect_err("reserved staging/lock path must be rejected in manifest");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData for {bad_reserved:?}, got {err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `F4-C` Case 10 (Unix): newly published CAS blobs use creation-time mode `0o666`
+/// filtered by process umask (matching `OpenOptions::create_new` rather than `tempfile`'s `0o600`
+/// default, with zero post-creation `chmod`).
+#[cfg(unix)]
+#[test]
+fn t_f4c_unix_creation_mode_respects_umask() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = temp_dir("f4c_unix_mode_umask");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_id = RunId::from_bytes([0xF6; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let payload = b"unix-umask-mode-check-payload";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let blob_path = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
+
+    let ref_path = base.join("ref_create_new.bin");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ref_path)
+        .unwrap();
+
+    let cas_mode = fs::metadata(&blob_path).unwrap().permissions().mode() & 0o777;
+    let ref_mode = fs::metadata(&ref_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        cas_mode, ref_mode,
+        "CAS blob mode {cas_mode:#o} must match OpenOptions::create_new mode {ref_mode:#o} (0o666 & !umask)"
+    );
+    assert_eq!(
+        cas_mode & !0o666,
+        0,
+        "CAS blob must never gain execute or special bits: {cas_mode:#o}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `F4-C` Case 11 (Windows): restricted/read-only existing CAS target fails closed
+/// without clobbering (corrupt target -> `InvalidData` untouched; read-only valid target where
+/// Windows `FlushFileBuffers` cannot open `GENERIC_WRITE` -> `PermissionDenied` fail-closed
+/// `REV-05` durability honesty).
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+#[test]
+fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
+    use super::io::cas_test_hooks;
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("f4c_win_readonly_acl");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_id = RunId::from_bytes([0xF7; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let cas_dir = bundle.run_dir().join("blobs").join("sha256");
+
+    // 1. Corrupt read-only existing CAS target (both pre-check AND live `MoveFileExW(..., 0)`
+    //    `persist_noclobber` collision path) -> fails closed with `InvalidData`, bytes untouched.
+    let payload_bad = b"windows-restricted-corrupt-cas-payload";
+    let digest_bad: [u8; 32] = Sha256::digest(payload_bad).into();
+    let bad_path = cas_dir.join(hex_lower(&digest_bad));
+    let corrupt_bytes = b"corrupt-readonly-target";
+    fs::write(&bad_path, corrupt_bytes).unwrap();
+    let mut perms_ro = fs::metadata(&bad_path).unwrap().permissions();
+    perms_ro.set_readonly(true);
+    fs::set_permissions(&bad_path, perms_ro).unwrap();
+
+    let err_bad = write_once_cas_blob(bundle.run_dir(), &digest_bad, payload_bad)
+        .expect_err("corrupt read-only CAS target must fail SHA-256 verification");
+    assert_eq!(err_bad.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&bad_path).unwrap(), corrupt_bytes);
+
+    {
+        let _bypass = cas_test_hooks::arm_next_bypass_existence_fast_path();
+        let err_bad_race = write_once_cas_blob(bundle.run_dir(), &digest_bad, payload_bad)
+            .expect_err(
+                "persist_noclobber MoveFileExW must never clobber corrupt read-only target",
+            );
+        assert_eq!(err_bad_race.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&bad_path).unwrap(), corrupt_bytes);
+    }
+
+    let mut perms_rw = fs::metadata(&bad_path).unwrap().permissions();
+    perms_rw.set_readonly(false);
+    fs::set_permissions(&bad_path, perms_rw).unwrap();
+
+    // 2. Valid read-only existing CAS target (both pre-check AND live `persist_noclobber`
+    //    collision path) -> Windows `FlushFileBuffers` requires `GENERIC_WRITE`, so
+    //    `verify_and_sync_existing_cas_blob` fails closed (`PermissionDenied`) rather than falsely
+    //    claiming durability (`REV-05`).
+    let payload_ok = b"windows-restricted-valid-cas-payload";
+    let digest_ok: [u8; 32] = Sha256::digest(payload_ok).into();
+    let ok_path = write_once_cas_blob(bundle.run_dir(), &digest_ok, payload_ok).unwrap();
+    let mut ro = fs::metadata(&ok_path).unwrap().permissions();
+    ro.set_readonly(true);
+    fs::set_permissions(&ok_path, ro).unwrap();
+
+    let err_ro = write_once_cas_blob(bundle.run_dir(), &digest_ok, payload_ok).expect_err(
+        "read-only existing CAS blob cannot establish Windows FlushFileBuffers durability",
+    );
+    assert_eq!(err_ro.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&ok_path).unwrap(), payload_ok);
+
+    {
+        let _bypass = cas_test_hooks::arm_next_bypass_existence_fast_path();
+        let err_ro_race = write_once_cas_blob(bundle.run_dir(), &digest_ok, payload_ok).expect_err(
+            "persist_noclobber collision on read-only valid CAS blob must fail closed on FlushFileBuffers",
+        );
+        assert_eq!(err_ro_race.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&ok_path).unwrap(), payload_ok);
+    }
+
+    let mut rw = fs::metadata(&ok_path).unwrap().permissions();
+    rw.set_readonly(false);
+    fs::set_permissions(&ok_path, rw).unwrap();
+
+    // 3. Real least-privilege read-only NTFS DACL (`/inheritance:r /grant:r *<SID>:(R)`) without
+    //    `FILE_ATTRIBUTE_READONLY`, exercising BOTH corrupt (`InvalidData`) and valid
+    //    (`PermissionDenied` on `REV-05` `FlushFileBuffers`) targets across live
+    //    `persist_noclobber` (`MoveFileExW(..., 0)`). Hard assertions — zero silent skips.
+    let whoami_out = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .expect("whoami.exe must be available on Windows");
+    assert!(
+        whoami_out.status.success(),
+        "whoami /user failed: {}",
+        String::from_utf8_lossy(&whoami_out.stderr)
+    );
+    let line = String::from_utf8_lossy(&whoami_out.stdout);
+    let sid = line
+        .trim()
+        .rsplit(',')
+        .next()
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| s.starts_with("S-1-"))
+        .expect("whoami /user output must contain a Windows SID (S-1-...)");
+
+    struct DaclResetGuard {
+        path: std::path::PathBuf,
+        sid: String,
+    }
+    impl Drop for DaclResetGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.path)
+                .args(["/inheritance:e", "/grant:r", &format!("*{}:(F)", self.sid)])
+                .output();
+        }
+    }
+
+    let grant_spec = format!("*{sid}:(R)");
+
+    // 3a. Corrupt DACL `(R)` target via live `persist_noclobber`:
+    let payload_dacl = b"windows-real-ntfs-dacl-corrupt-cas-payload";
+    let digest_dacl: [u8; 32] = Sha256::digest(payload_dacl).into();
+    let dacl_path = cas_dir.join(hex_lower(&digest_dacl));
+    let dacl_corrupt = b"corrupt-dacl-protected-target";
+    fs::write(&dacl_path, dacl_corrupt).unwrap();
+    let status = std::process::Command::new("icacls")
+        .arg(&dacl_path)
+        .args(["/inheritance:r", "/grant:r", &grant_spec])
+        .output()
+        .expect("icacls must be available on Windows");
+    assert!(
+        status.status.success(),
+        "icacls /inheritance:r /grant:r failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let _dacl_guard_bad = DaclResetGuard {
+        path: dacl_path.clone(),
+        sid: sid.to_string(),
+    };
+    assert_eq!(
+        fs::read(&dacl_path).expect("DACL must still permit reading the CAS file"),
+        dacl_corrupt
+    );
+    assert_eq!(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&dacl_path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied,
+        "DACL must deny write access on the CAS file"
+    );
+    {
+        let _bypass = cas_test_hooks::arm_next_bypass_existence_fast_path();
+        let err_dacl = write_once_cas_blob(bundle.run_dir(), &digest_dacl, payload_dacl)
+            .expect_err(
+                "DACL-protected corrupt CAS target must fail SHA-256 via persist_noclobber",
+            );
+        assert_eq!(err_dacl.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&dacl_path).unwrap(), dacl_corrupt);
+    }
+
+    // 3b. Valid DACL `(R)` target via live `persist_noclobber` -> fails closed `PermissionDenied`:
+    let payload_dacl_ok = b"windows-real-ntfs-dacl-valid-cas-payload";
+    let digest_dacl_ok: [u8; 32] = Sha256::digest(payload_dacl_ok).into();
+    let dacl_ok_path =
+        write_once_cas_blob(bundle.run_dir(), &digest_dacl_ok, payload_dacl_ok).unwrap();
+    let status_ok = std::process::Command::new("icacls")
+        .arg(&dacl_ok_path)
+        .args(["/inheritance:r", "/grant:r", &grant_spec])
+        .output()
+        .expect("icacls must be available on Windows");
+    assert!(
+        status_ok.status.success(),
+        "icacls /inheritance:r /grant:r failed on valid blob: {}",
+        String::from_utf8_lossy(&status_ok.stderr)
+    );
+    let _dacl_guard_ok = DaclResetGuard {
+        path: dacl_ok_path.clone(),
+        sid: sid.to_string(),
+    };
+    {
+        let _bypass = cas_test_hooks::arm_next_bypass_existence_fast_path();
+        let err_dacl_ok = write_once_cas_blob(bundle.run_dir(), &digest_dacl_ok, payload_dacl_ok)
+            .expect_err(
+                "DACL-protected valid CAS target must fail closed on Windows FlushFileBuffers",
+            );
+        assert_eq!(err_dacl_ok.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&dacl_ok_path).unwrap(), payload_dacl_ok);
+    }
+
+    let leftovers: Vec<_> = fs::read_dir(&cas_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".staging."))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging files: {leftovers:?}"
+    );
+
+    drop(_dacl_guard_bad);
+    drop(_dacl_guard_ok);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `REV-03` + Amendment G `A2` RTOS scaffold: targets lacking handle link-count or
+/// object-identity capabilities fail closed with `ErrorKind::Unsupported`, while compiled host
+/// targets report exact honest capability profiles.
+#[test]
+fn t_rev03_rtos_unsupported_capability_fails_closed() {
+    use super::io::{
+        enforce_hard_link_policy_with_caps, platform_fs_capabilities, HardLinkPolicy,
+        PlatformFsCapabilities,
+    };
+    use std::path::Path;
+
+    let rtos_caps = PlatformFsCapabilities {
+        supports_handle_link_count: false,
+        supports_file_object_identity: false,
+        supports_parent_dir_fsync: false,
+        supports_write_through_cas_rename: false,
+        supports_open_nofollow: false,
+        identity_width_bits: 0,
+    };
+
+    let err_single = enforce_hard_link_policy_with_caps(
+        rtos_caps,
+        None,
+        HardLinkPolicy::RequireSingleLink,
+        Path::new(".bundle.lock"),
+    )
+    .expect_err("RTOS without handle link-count support must fail closed on RequireSingleLink");
+    assert_eq!(err_single.kind(), io::ErrorKind::Unsupported);
+
+    let err_cas = enforce_hard_link_policy_with_caps(
+        rtos_caps,
+        None,
+        HardLinkPolicy::AllowF4cCasLifecycle,
+        Path::new("blobs/sha256/00"),
+    )
+    .expect_err("RTOS without handle link-count support must fail closed on AllowF4cCasLifecycle");
+    assert_eq!(err_cas.kind(), io::ErrorKind::Unsupported);
+
+    let host_caps = platform_fs_capabilities();
+    assert!(host_caps.supports_handle_link_count);
+    assert!(host_caps.supports_file_object_identity);
+    assert!(host_caps.supports_open_nofollow);
+    assert_eq!(host_caps.identity_width_bits, 64);
+    assert_eq!(host_caps.supports_parent_dir_fsync, cfg!(unix));
+    assert!(!host_caps.supports_write_through_cas_rename);
+}
+
+/// `17B-4a-4` / `REV-03` Cross-OS hard-link & object-identity enforcement (runs natively on Linux,
+/// macOS, and Windows NTFS).
+#[test]
+fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias() {
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("rev03_cross_os_hard_links");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // 1. `.bundle.lock` hard-linked to external file -> rejected BEFORE truncation (`set_len(0)`).
+    {
+        let b_dir = base.join("lock_case");
+        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD1; 16])).unwrap();
+        let outside_secret = base.join("outside_secret.txt");
+        let secret_bytes = b"external-secret-must-never-be-truncated-by-bundle-lock";
+        fs::write(&outside_secret, secret_bytes).unwrap();
+        let lock_path = bundle.run_dir().join(BUNDLE_LOCK_FILE_NAME);
+        if lock_path.exists() {
+            fs::remove_file(&lock_path).unwrap();
+        }
+        fs::hard_link(&outside_secret, &lock_path).unwrap();
+
+        let err = bundle
+            .acquire_lock(LockAcquisitionPolicy::FailFast)
+            .expect_err("hard-linked .bundle.lock must be rejected before set_len(0)");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData on hard-linked lock, got {err}"
+        );
+        assert_eq!(
+            fs::read(&outside_secret).unwrap(),
+            secret_bytes,
+            "external hard-linked file must never be truncated or modified by lock acquisition"
+        );
+    }
+
+    // 2. Mutable NDJSON (`events.ndjson`) hard-linked -> rejected before append.
+    {
+        let b_dir = base.join("ndjson_case");
+        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD2; 16])).unwrap();
+        let outside_ndjson = base.join("outside_events_alias.ndjson");
+        let orig = b"{\"sentinel\":true}\n";
+        fs::write(&outside_ndjson, orig).unwrap();
+        let events_path = bundle.run_dir().join("events.ndjson");
+        fs::remove_file(&events_path).unwrap();
+        fs::hard_link(&outside_ndjson, &events_path).unwrap();
+
+        let err = bundle
+            .append_event(&EventRecord {
+                schema_version: 1,
+                ts_unix_nanos: 1,
+                trace_id: TraceId::from_bytes([0xD2; 16]),
+                span_id: None,
+                name: "hardlink_probe".to_string(),
+                attrs: AttrMap::new(),
+            })
+            .expect_err("hard-linked events.ndjson must be rejected before append");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&outside_ndjson).unwrap(), orig);
+    }
+
+    // 3. Mutable control file (`datasets/registry.json`) hard-linked -> rejected before replace.
+    {
+        let b_dir = base.join("control_case");
+        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD3; 16])).unwrap();
+        let outside_reg = base.join("outside_reg_alias.json");
+        let reg_path = bundle.run_dir().join("datasets").join("registry.json");
+        fs::hard_link(&reg_path, &outside_reg).unwrap();
+
+        let err = bundle
+            .write_dataset_registry(&DatasetRegistryV1::default())
+            .expect_err("hard-linked datasets/registry.json must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // 4. Two distinct manifest paths aliasing the same filesystem object (both ordinary artifacts
+    //    AND two distinct `blobs/sha256/*` entries!) rejected on finalize AND verify.
+    {
+        let b_dir = base.join("alias_artifact_case");
+        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD4; 16])).unwrap();
+        let a_path = bundle.run_dir().join("artifacts").join("a.json");
+        let b_path = bundle.run_dir().join("artifacts").join("b.json");
+        fs::write(&a_path, b"{}").unwrap();
+        fs::hard_link(&a_path, &b_path).unwrap();
+
+        let err = bundle
+            .finalize_manifest()
+            .expect_err("hard-linked artifact pair must fail finalize_manifest");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+    {
+        let b_dir = base.join("alias_cas_case");
+        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD5; 16])).unwrap();
+        let payload = b"cas-alias-payload";
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        let hex_a = hex_lower(&digest);
+        let hex_b = "b".repeat(64);
+        assert_ne!(hex_a, hex_b);
+
+        let blob_a = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
+        let blob_b = bundle.run_dir().join("blobs").join("sha256").join(&hex_b);
+        fs::hard_link(&blob_a, &blob_b).unwrap();
+
+        let err_fin = bundle.finalize_manifest().expect_err(
+            "two distinct CAS paths sharing one file object must fail finalize_manifest",
+        );
+        assert_eq!(err_fin.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err_fin
+                .to_string()
+                .contains("alias the same filesystem object"),
+            "unexpected finalize error: {err_fin}"
+        );
+
+        let manifest_path = bundle.run_dir().join("manifest.json");
+        let mut m: ManifestV1 = read_json(&manifest_path).unwrap();
+        m.entries.push(ManifestEntryV1 {
+            path: format!("blobs/sha256/{hex_a}"),
+            sha256: hex_a.clone(),
+            bytes: payload.len() as u64,
+            required: false,
+        });
+        m.entries.push(ManifestEntryV1 {
+            path: format!("blobs/sha256/{hex_b}"),
+            sha256: hex_a.clone(),
+            bytes: payload.len() as u64,
+            required: false,
+        });
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        let err_ver = bundle
+            .verify_and_load(&TrustPolicy::LegacyPermissive)
+            .expect_err(
+            "verify_and_load must reject distinct manifest entries aliasing one inode/file_index",
+        );
+        assert_eq!(err_ver.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err_ver
+                .to_string()
+                .contains("alias the same filesystem object"),
+            "unexpected verify_and_load error: {err_ver}"
+        );
+
+        // Also assert `verify_committed_head` rejects the same aliased manifest entries!
+        let manifest_raw = fs::read(&manifest_path).unwrap();
+        let manifest_sha = hex_lower(&Sha256::digest(&manifest_raw));
+        let head = CommittedHeadV1 {
+            schema_version: COMMITTED_HEAD_SCHEMA_V1,
+            run_id: bundle.run_id(),
+            generation: 1,
+            round_id: 1,
+            manifest_sha256: manifest_sha,
+            resume_state_cas_uri: format!("cas://sha256/{hex_a}"),
+            committed_unix_nanos: 1,
+        };
+        write_committed_head_v1(bundle.run_dir(), &head).unwrap();
+        let err_head = bundle
+            .verify_committed_head(&TrustPolicy::LegacyPermissive)
+            .expect_err(
+                "verify_committed_head must reject distinct manifest entries aliasing one inode/file_index",
+            );
+        assert_eq!(err_head.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err_head
+                .to_string()
+                .contains("alias the same filesystem object"),
+            "unexpected verify_committed_head error: {err_head}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `17B-4a-4` / `REV-08` (Amendment G `A3`): strict portable ASCII physical manifest path grammar,
+/// segment/total length boundaries, Unicode ambiguity rejection (`manifeſt.json`, NFC/NFD, `Å`/`Å`,
+/// Greek sigma, `MANIFE~1.JSO`), while preserving Unicode in logical dataset metadata and
+/// administrator-selected bundle roots.
+#[test]
+fn t_rev08_strict_portable_ascii_paths_and_unicode_logical_metadata() {
+    use super::bundle::validate_manifest_path;
+    use swarm_torch_core::dataops::{
+        AuthModeMarker, DatasetEntryV1, DatasetRegistryV1, SourceDescriptorV0, TrustClass,
+    };
+
+    let seg_256 = "a".repeat(256);
+    let total_1025 = format!(
+        "{}/{}/{}/{}/{}",
+        "a".repeat(255),
+        "b".repeat(255),
+        "c".repeat(255),
+        "d".repeat(255),
+        "e"
+    );
+    assert_eq!(total_1025.len(), 1025);
+
+    for bad in [
+        "",
+        "/leading.json",
+        "trailing/",
+        "double//slash.json",
+        ".",
+        "..",
+        "sub/./a.json",
+        "sub/../a.json",
+        "trailing_dot.",
+        "sub/my file.json",
+        "MANIFE~1.JSO",
+        "sub/file~1.txt",
+        "manife\u{017F}t.json",
+        "artifacts/caf\u{00E9}.json",
+        "artifacts/cafe\u{0301}.json",
+        "artifacts/\u{212B}.json",
+        "artifacts/\u{00C5}.json",
+        "artifacts/\u{03A3}.json",
+        "artifacts/\u{03C3}.json",
+        "artifacts/\u{03C2}.json",
+        "CON.txt",
+        "nul.ndjson",
+        "sub/com1.bin",
+        "sub/LPT9.log",
+        ".bundle.lock",
+        ".BUNDLE.LOCK",
+        "blobs/sha256/.staging.abc123.tmp",
+        "BLOBS/SHA256/.STAGING.ABC123.TMP",
+        "datasets/.staging.reg.tmp",
+        seg_256.as_str(),
+        total_1025.as_str(),
+    ] {
+        let err = validate_manifest_path(bad)
+            .expect_err("non-portable or reserved manifest path must fail");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData for {bad:?}, got {err}"
+        );
+    }
+
+    let seg_255 = "z".repeat(255);
+    let total_1024 = format!(
+        "{}/{}/{}/{}/{}",
+        "a".repeat(255),
+        "b".repeat(255),
+        "c".repeat(255),
+        "d".repeat(254),
+        "e"
+    );
+    assert_eq!(total_1024.len(), 1024);
+
+    for good in [
+        seg_255.as_str(),
+        total_1024.as_str(),
+        "sub/manifest.json",
+        "sub/.bundle.lock",
+        "foo.tmp",
+        "artifacts/foo.tmp",
+        "artifacts/.staging.user_file.tmp",
+        "A-z_0.9/sub_1-2.json",
+    ] {
+        validate_manifest_path(good)
+            .unwrap_or_else(|e| panic!("valid portable path {good:?} must pass: {e}"));
+    }
+
+    let base = temp_dir("rev08_unicode_root_and_metadata");
+    let _ = fs::remove_dir_all(&base);
+    let unicode_root = base.join("tenant_caf\u{00E9}_\u{03A3}_root");
+    fs::create_dir_all(&unicode_root).unwrap();
+
+    let run_id = RunId::from_bytes([0xD6; 16]);
+    let bundle = RunArtifactBundle::create(&unicode_root, run_id).unwrap();
+    let mut reg = DatasetRegistryV1::default();
+    reg.datasets.push(DatasetEntryV1 {
+        asset_key: "dataset/caf\u{00E9}_\u{03A3}_v1".to_string(),
+        fingerprint_v0: "a".repeat(64),
+        source_fingerprint_v0: "b".repeat(64),
+        schema_hash_v0: "c".repeat(64),
+        recipe_hash_v0: "d".repeat(64),
+        trust: TrustClass::Trusted,
+        source: Some(SourceDescriptorV0 {
+            uri: "s3://bucket/caf\u{00E9}/data.parquet".to_string(),
+            content_type: "application/parquet".to_string(),
+            auth_mode: AuthModeMarker::None,
+            etag_or_version: Some("v1".to_string()),
+        }),
+        schema: None,
+        license_flags: vec!["Apache-2.0".to_string()],
+        pii_tags: vec![],
+    });
+    bundle.write_dataset_registry(&reg).unwrap();
+    bundle.finalize_manifest().unwrap();
+    let verified = bundle
+        .verify_and_load(&TrustPolicy::LegacyPermissive)
+        .unwrap();
+    let loaded_reg: DatasetRegistryV1 =
+        parse_json_slice(verified.files().get("datasets/registry.json").unwrap()).unwrap();
+    assert_eq!(
+        loaded_reg.datasets[0].asset_key,
+        "dataset/caf\u{00E9}_\u{03A3}_v1"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

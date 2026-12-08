@@ -27,16 +27,18 @@ use super::cas::{
 use super::dp_ledger::DP_LEDGER_REL_PATH;
 use super::io::{
     append_ndjson_confined, atomic_write_confined, collect_files_recursive, decode_hex_exact,
-    ensure_dir_confined, ensure_file_confined, has_symlink_or_reparse_along, hex_lower,
-    open_confined_regular_read, open_confined_sync_handle, parse_json_slice,
-    parse_json_value_unique_keys, parse_ndjson_slice_bounded, path_is_present_confined,
-    path_is_present_no_symlink, read_and_hash_bounded_from_file, read_bytes_bounded_confined,
-    read_bytes_bounded_from_file, read_json_confined, reject_if_symlink, rel_path_string,
-    sha256_and_len_confined, sync_parent_dir, validate_bundle_root,
-    write_json_pretty_atomic_confined, DurabilityPolicyV1, MAX_MANIFEST_BYTES, MAX_NDJSON_LINES,
-    MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
+    ensure_dir_confined, ensure_file_confined, hard_link_policy_for_rel_path,
+    has_symlink_or_reparse_along, hex_lower, is_portable_ascii_segment_byte,
+    is_reserved_staging_folded_segments, open_confined_regular_read_with_stats,
+    open_confined_sync_handle, parse_json_slice, parse_json_value_unique_keys,
+    parse_ndjson_slice_bounded, path_is_present_confined, path_is_present_no_symlink,
+    read_and_hash_bounded_from_file, read_bytes_bounded_confined, read_bytes_bounded_from_file,
+    read_json_confined, reject_if_symlink, rel_path_string, sha256_and_stats_confined,
+    sync_parent_dir, validate_bundle_root, write_json_pretty_atomic_confined, DurabilityPolicyV1,
+    FileObjectIdentityV1, OpenedFileStats, MAX_MANIFEST_BYTES, MAX_MANIFEST_SEGMENT_LEN,
+    MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
 };
-use super::lock::{BundleLockGuard, LockAcquisitionPolicy};
+use super::lock::{BundleLockGuard, LockAcquisitionPolicy, BUNDLE_LOCK_FILE_NAME};
 use super::record_validation_error_to_io;
 use super::schema_check::{validate_json_value_against_schema, MANIFEST_SCHEMA_JSON};
 use super::session::{SnapshotPairCommitV1, SNAPSHOT_PAIR_SCHEMA_V1};
@@ -683,24 +685,40 @@ impl RunArtifactBundle {
         collect_files_recursive(&self.run_dir, &mut files)?;
 
         let mut collision_tracker = ManifestPathCollisionTracker::default();
+        let mut seen_identities: BTreeMap<FileObjectIdentityV1, String> = BTreeMap::new();
         let mut entries = Vec::new();
         for file_path in files {
             let rel = rel_path_string(&file_path, &self.run_dir)?;
             // Only the exact lowercase bundle-root `manifest.json` is self-excluded; nested
             // `.../manifest.json` artifacts are hashed, and root aliases (`MANIFEST.JSON`,
-            // `manifest.json.`) are rejected by `validate_manifest_path` (`M-06`, `H-01`).
+            // `manifest.json.`, `manifeſt.json`) are rejected by `parse_validated_manifest_path`
+            // (`M-06`, `H-01`, `REV-08`).
             if rel == MANIFEST_REL_PATH || is_unhashed_checkpoint_head_rel_path(&rel) {
                 continue;
             }
-            validate_manifest_path(&rel)?;
-            collision_tracker.insert(&rel)?;
-            let (digest, bytes) =
-                sha256_and_len_confined(&self.run_dir, Path::new(&rel), Some(&canonical_root))?;
+            let validated = parse_validated_manifest_path(&rel)?;
+            collision_tracker.insert(&validated)?;
+            let rel_path_ref = Path::new(&rel);
+            let policy = hard_link_policy_for_rel_path(rel_path_ref);
+            let (digest, stats) = sha256_and_stats_confined(
+                &self.run_dir,
+                rel_path_ref,
+                Some(&canonical_root),
+                policy,
+            )?;
+            if let Some(prev) = seen_identities.insert(stats.identity, rel.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "distinct bundle paths alias the same filesystem object: {rel} and {prev}"
+                    ),
+                ));
+            }
             entries.push(ManifestEntryV1 {
                 required: is_required_path_v1(&rel),
                 path: rel,
                 sha256: hex_lower(&digest),
-                bytes,
+                bytes: stats.len,
             });
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -846,17 +864,27 @@ impl RunArtifactBundle {
             }
         }
 
+        let mut seen_identities: BTreeMap<FileObjectIdentityV1, String> = BTreeMap::new();
         for entry in &manifest.entries {
-            let (file, meta_len, path) = open_bundle_entry_confined(
+            let (file, stats, path) = open_bundle_entry_confined(
                 &self.run_dir,
                 &canonical_root,
                 &entry.path,
                 &format!("missing file listed in manifest: {}", entry.path),
             )?;
+            if let Some(prev) = seen_identities.insert(stats.identity, entry.path.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "distinct manifest paths alias the same filesystem object: {} and {prev}",
+                        entry.path
+                    ),
+                ));
+            }
 
             let (bytes, digest) = read_and_hash_bounded_from_file(
                 file,
-                meta_len,
+                stats.len,
                 &path,
                 entry.bytes,
                 MAX_SINGLE_ARTIFACT_BYTES,
@@ -1071,13 +1099,13 @@ impl RunArtifactBundle {
         };
         validate_bundle_root(&self.run_dir)?;
         let canonical_root = self.run_dir.canonicalize()?;
-        let (file, meta_len, file_path) = open_bundle_entry_confined(
+        let (file, stats, file_path) = open_bundle_entry_confined(
             &self.run_dir,
             &canonical_root,
             &entry.path,
             &format!("manifest entry file missing: {}", entry.path),
         )?;
-        read_and_verify_ndjson_prefix_from_file(file, meta_len, &file_path, entry).map(Some)
+        read_and_verify_ndjson_prefix_from_file(file, stats.len, &file_path, entry).map(Some)
     }
 
     fn verify_manifest_entries_for_committed_head(
@@ -1089,6 +1117,7 @@ impl RunArtifactBundle {
         let canonical_root = self.run_dir.canonicalize()?;
         let mut total_bytes: u64 = 0;
         let mut dataops_tail_grew = false;
+        let mut seen_identities: BTreeMap<FileObjectIdentityV1, String> = BTreeMap::new();
 
         // Pass 1: Bound total bundle size and verify every append-only `.ndjson` committed byte
         // prefix `[..entry.bytes]` via confined handles BEFORE validating snapshots.
@@ -1109,14 +1138,23 @@ impl RunArtifactBundle {
             }
 
             if entry.path.ends_with(".ndjson") {
-                let (file, meta_len, file_path) = open_bundle_entry_confined(
+                let (file, stats, file_path) = open_bundle_entry_confined(
                     &self.run_dir,
                     &canonical_root,
                     &entry.path,
                     &format!("manifest entry file missing: {}", entry.path),
                 )?;
+                if let Some(prev) = seen_identities.insert(stats.identity, entry.path.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "distinct manifest paths alias the same filesystem object: {} and {prev}",
+                            entry.path
+                        ),
+                    ));
+                }
                 let (prefix_len, full_bytes) =
-                    read_and_verify_ndjson_prefix_from_file(file, meta_len, &file_path, entry)?;
+                    read_and_verify_ndjson_prefix_from_file(file, stats.len, &file_path, entry)?;
                 let tail = &full_bytes[prefix_len..];
                 if !tail.is_empty() && validate_dataops_ndjson_tail_records(&entry.path, tail)? {
                     dataops_tail_grew = true;
@@ -1134,16 +1172,25 @@ impl RunArtifactBundle {
             if entry.path.ends_with(".ndjson") {
                 continue;
             }
-            let (file, meta_len, file_path) = open_bundle_entry_confined(
+            let (file, stats, file_path) = open_bundle_entry_confined(
                 &self.run_dir,
                 &canonical_root,
                 &entry.path,
                 &format!("manifest entry file missing: {}", entry.path),
             )?;
+            if let Some(prev) = seen_identities.insert(stats.identity, entry.path.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "distinct manifest paths alias the same filesystem object: {} and {prev}",
+                        entry.path
+                    ),
+                ));
+            }
             if allow_snapshot_drift && is_crash_recovery_mutable_snapshot(&entry.path) {
                 let bytes = read_bytes_bounded_from_file(
                     file,
-                    meta_len,
+                    stats.len,
                     &file_path,
                     MAX_SINGLE_ARTIFACT_BYTES,
                 )?;
@@ -1173,7 +1220,7 @@ impl RunArtifactBundle {
             } else {
                 let (_bytes, actual_sha) = read_and_hash_bounded_from_file(
                     file,
-                    meta_len,
+                    stats.len,
                     &file_path,
                     entry.bytes,
                     MAX_SINGLE_ARTIFACT_BYTES,
@@ -1241,8 +1288,8 @@ fn validate_manifest_entries_paths_and_flags(
     let mut collision_tracker = ManifestPathCollisionTracker::default();
     let mut seen_required = BTreeSet::new();
     for entry in &manifest.entries {
-        validate_manifest_path(&entry.path)?;
-        collision_tracker.insert(&entry.path)?;
+        let validated = parse_validated_manifest_path(&entry.path)?;
+        collision_tracker.insert(&validated)?;
         let req = is_required_path_v1(&entry.path);
         if req && !entry.required {
             return Err(io::Error::new(
@@ -1335,47 +1382,184 @@ fn is_required_path_v1(p: &str) -> bool {
 const MAX_MANIFEST_PATH_LEN: usize = 1024;
 
 /// Return `true` if `segment` names a Windows reserved DOS device (case-insensitive, with or
-/// without any `.ext`, spaces before `.`, or superscript digits `¹`/`²`/`³`, per Microsoft Learn
-/// "Naming Files, Paths, and Namespaces") (`H-01` / `AUD-H07`).
+/// without any `.ext`, per Microsoft Learn "Naming Files, Paths, and Namespaces") (`H-01`, `REV-08`).
 fn is_windows_reserved_device_name(segment: &str) -> bool {
-    let stem = segment
-        .split('.')
-        .next()
-        .unwrap_or(segment)
-        .trim_end_matches(' ');
+    let stem = segment.split('.').next().unwrap_or(segment);
     let upper = stem.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
         return true;
     }
     if let Some(rest) = upper
         .strip_prefix("COM")
         .or_else(|| upper.strip_prefix("LPT"))
     {
-        if let Some(ch) = rest.chars().next() {
-            if rest.len() == ch.len_utf8()
-                && matches!(ch, '0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}')
-            {
-                return true;
-            }
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            return true;
         }
     }
     false
 }
 
-/// Case-fold one path segment consistently with NTFS `$UpCase` and APFS case-insensitive
-/// equivalence (normalizing context-sensitive Greek `Σ`/`σ`/`ς`, long-s `ſ`/`S`/`s`, Kelvin
-/// `K`/`K`/`k`, and sharp-s `ß`/`ẞ`/`ss` uniformly across Unix and Windows) (`H-01`).
-fn fold_manifest_segment(seg: &str) -> String {
-    seg.to_lowercase().to_uppercase()
+/// Unified validated representation of a strict portable ASCII physical manifest path (`REV-08`,
+/// Amendment G `A3`, closing `R2-NB-1`).
+///
+/// ABNF:
+/// `portable-path = segment ( "/" segment )*`
+/// `segment       = 1*255(ALPHA / DIGIT / "." / "_" / "-")`
+///
+/// Manifest validation, collision tracking, reserved-namespace classification, and bundle
+/// enumeration all operate over this single validated segment representation so root-alias checks
+/// and collision tracking can never diverge.
+struct ValidatedManifestPath<'a> {
+    raw: &'a str,
+    segments: Vec<&'a str>,
+    folded_segments: Vec<String>,
+}
+
+fn parse_validated_manifest_path(path: &str) -> io::Result<ValidatedManifestPath<'_>> {
+    if path.is_empty() || path.len() > MAX_MANIFEST_PATH_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest path length invalid: {} bytes", path.len()),
+        ));
+    }
+
+    if path.bytes().any(|b| b == b'\0' || b < 0x20 || b == 0x7F) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest path contains forbidden control byte: {path}"),
+        ));
+    }
+
+    let bytes = path.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let parsed = Path::new(path);
+    if parsed.is_absolute() || path.starts_with('/') || path.starts_with('\\') || has_drive_prefix {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest path must be relative: {path}"),
+        ));
+    }
+
+    if path.ends_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest path contains empty or trailing separator: {path}"),
+        ));
+    }
+
+    // Strict portable ASCII grammar (`REV-08` / Amendment G `A3`):
+    // Rejects all non-ASCII (NFC/NFD/Unicode folding ambiguities such as `manifeſt.json`
+    // `U+017F`, `café`, `Å`, Greek sigma), spaces, `\`, `:`, `~`, and Windows forbidden
+    // characters identically on Linux, macOS APFS, and Windows NTFS.
+    for &b in bytes {
+        if b != b'/' && !is_portable_ascii_segment_byte(b) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest path contains character outside portable ASCII grammar: {path}"),
+            ));
+        }
+    }
+
+    let mut segments = Vec::new();
+    let mut folded_segments = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment.len() > MAX_MANIFEST_SEGMENT_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest path segment length invalid ({} bytes): {path}",
+                    segment.len()
+                ),
+            ));
+        }
+        if segment == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest path must not contain '..': {path}"),
+            ));
+        }
+        if segment == "." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest path must not contain '.': {path}"),
+            ));
+        }
+        if segment.ends_with('.') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest path segment has forbidden trailing dot: {path}"),
+            ));
+        }
+        if is_windows_reserved_device_name(segment) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest path contains reserved Windows device name: {path}"),
+            ));
+        }
+        segments.push(segment);
+        folded_segments.push(segment.to_ascii_lowercase());
+    }
+
+    // Unified reserved-namespace rejection over the shared folded segment representation:
+    // 1. Bundle-root `manifest.json` (and case-folded/prefix aliases like `MANIFEST.JSON` or
+    //    `MANIFEST.JSON/child.txt`); nested `sub/manifest.json` remains an ordinary hashed entry.
+    if folded_segments[0] == MANIFEST_REL_PATH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "manifest entry must not list the bundle-root manifest.json",
+        ));
+    }
+    // 2. Bundle-root `.bundle.lock` (and case-folded/prefix aliases); nested `sub/.bundle.lock`
+    //    is treated as an ordinary hashed file.
+    if folded_segments[0] == BUNDLE_LOCK_FILE_NAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "manifest entry must not list the reserved bundle-root .bundle.lock",
+        ));
+    }
+    // 3. Reserved transient `.staging.<stem>.tmp` files (and prefix children) inside authorized
+    //    SwarmTorch writable directories (`REV-06`, `REV-08`, `F4-C`).
+    for depth in 1..=folded_segments.len() {
+        if is_reserved_staging_folded_segments(&folded_segments[..depth]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest entry must not list reserved staging path: {path}"),
+            ));
+        }
+    }
+
+    let mut has_normal_component = false;
+    for component in parsed.components() {
+        match component {
+            Component::Normal(_) => has_normal_component = true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("manifest path contains non-normal component: {path}"),
+                ));
+            }
+        }
+    }
+    if !has_normal_component {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest path is invalid: {path}"),
+        ));
+    }
+
+    Ok(ValidatedManifestPath {
+        raw: path,
+        segments,
+        folded_segments,
+    })
 }
 
 /// Cross-platform collision tracker rejecting exact duplicates, case-folded path duplicates
-/// (`Foo` vs `foo`, `sub/A.json` vs `sub/a.json`, `aΣ.json` vs `aσ.json`), conflicting directory
-/// casing (`Sub/a.json` vs `sub/b.json`), and file-vs-directory prefix collisions (`foo` vs
-/// `foo/bar.json`) identically across Unix and Windows (`H-01` / `AUD-H07`).
+/// (`Foo` vs `foo`, `sub/A.json` vs `sub/a.json`), conflicting directory casing (`Sub/a.json` vs
+/// `sub/b.json`), and file-vs-directory prefix collisions (`foo` vs `foo/bar.json`) identically
+/// across Unix and Windows using the shared [`ValidatedManifestPath`] representation (`H-01`,
+/// `REV-08`).
 #[derive(Default)]
 struct ManifestPathCollisionTracker {
     exact_files: BTreeSet<String>,
@@ -1384,18 +1568,16 @@ struct ManifestPathCollisionTracker {
 }
 
 impl ManifestPathCollisionTracker {
-    fn insert(&mut self, path: &str) -> io::Result<()> {
+    fn insert(&mut self, validated: &ValidatedManifestPath<'_>) -> io::Result<()> {
+        let path = validated.raw;
         if !self.exact_files.insert(path.to_string()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("duplicate manifest path entry: {path}"),
             ));
         }
-        let segments: Vec<&str> = path.split('/').collect();
-        let folded_segments: Vec<String> = segments
-            .iter()
-            .map(|seg| fold_manifest_segment(seg))
-            .collect();
+        let segments = &validated.segments;
+        let folded_segments = &validated.folded_segments;
         let folded = folded_segments.join("/");
         if let Some(prev) = self.folded_files.get(&folded) {
             return Err(io::Error::new(
@@ -1456,146 +1638,21 @@ impl ManifestPathCollisionTracker {
 }
 
 pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
-    if path.is_empty() || path.len() > MAX_MANIFEST_PATH_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("manifest path length invalid: {} bytes", path.len()),
-        ));
-    }
-    if path.bytes().any(|b| b == b'\0' || b < 0x20 || b == 0x7F) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("manifest path contains forbidden control byte: {path}"),
-        ));
-    }
-    // The bundle-root manifest — including any case-folded alias (`MANIFEST.JSON`) or child path
-    // under it (`manifest.json/x`, `MANIFEST.JSON/x`, which collides with the root manifest file
-    // on Windows/macOS) — is never a valid manifest entry; nested `.../manifest.json` artifacts
-    // remain ordinary hashed entries (`M-06`, `H-01`).
-    if path
-        .split(['/', '\\'])
-        .next()
-        .is_some_and(|first| first.eq_ignore_ascii_case(MANIFEST_REL_PATH))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "manifest entry must not list the bundle-root manifest.json",
-        ));
-    }
-
-    let bytes = path.as_bytes();
-    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let parsed = Path::new(path);
-    if parsed.is_absolute() || path.starts_with('/') || path.starts_with('\\') || has_drive_prefix {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("manifest path must be relative: {path}"),
-        ));
-    }
-
-    for segment in path.split(['/', '\\']) {
-        if segment == ".." {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("manifest path must not contain '..': {path}"),
-            ));
-        }
-        if segment == "." {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("manifest path must not contain '.': {path}"),
-            ));
-        }
-        if segment.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("manifest path contains empty or trailing separator: {path}"),
-            ));
-        }
-        if segment.ends_with('.') || segment.ends_with(' ') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("manifest path segment has forbidden trailing dot or space: {path}"),
-            ));
-        }
-        if segment
-            .bytes()
-            .any(|b| matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("manifest path contains forbidden portable filename character: {path}"),
-            ));
-        }
-        if is_windows_reserved_device_name(segment) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("manifest path contains reserved Windows device name: {path}"),
-            ));
-        }
-    }
-
-    if path.contains('\\') || path.contains(':') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("manifest path contains forbidden characters (backslash or colon): {path}"),
-        ));
-    }
-
-    let mut has_normal_component = false;
-    for component in parsed.components() {
-        match component {
-            Component::Normal(_) => {
-                has_normal_component = true;
-            }
-            Component::ParentDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("manifest path must not contain '..': {path}"),
-                ));
-            }
-            Component::CurDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("manifest path must not contain '.': {path}"),
-                ));
-            }
-            Component::RootDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("manifest path must be relative: {path}"),
-                ));
-            }
-            Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("manifest path must be relative: {path}"),
-                ));
-            }
-        }
-    }
-
-    if !has_normal_component {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("manifest path is invalid: {path}"),
-        ));
-    }
-
-    Ok(())
+    parse_validated_manifest_path(path).map(|_| ())
 }
 
-/// Open a manifest entry at `run_dir/rel` in a single confined non-following handle (`H-01`),
-/// rejecting ancestor and leaf symlinks / Windows reparse points without ever dereferencing
-/// them (no `canonicalize()` on rejected links, avoiding Windows SMB/reparse triggers and Unix
-/// target-existence oracles).
+/// Open a manifest entry at `run_dir/rel` in a single confined non-following handle (`H-01`,
+/// `REV-03`), enforcing the role-specific [`HardLinkPolicy`] and returning [`OpenedFileStats`]
+/// without ever dereferencing rejected symlinks / Windows reparse points.
 fn open_bundle_entry_confined(
     run_dir: &Path,
     canonical_root: &Path,
     rel: &str,
     missing_msg: &str,
-) -> io::Result<(fs::File, u64, PathBuf)> {
-    match open_confined_regular_read(run_dir, Path::new(rel), Some(canonical_root)) {
+) -> io::Result<(fs::File, OpenedFileStats, PathBuf)> {
+    let rel_path = Path::new(rel);
+    let policy = hard_link_policy_for_rel_path(rel_path);
+    match open_confined_regular_read_with_stats(run_dir, rel_path, Some(canonical_root), policy) {
         Ok(opened) => Ok(opened),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1603,7 +1660,7 @@ fn open_bundle_entry_confined(
         )),
         Err(e) => {
             if e.kind() == io::ErrorKind::InvalidData
-                && has_symlink_or_reparse_along(run_dir, Path::new(rel))
+                && has_symlink_or_reparse_along(run_dir, rel_path)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

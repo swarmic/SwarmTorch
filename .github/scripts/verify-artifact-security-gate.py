@@ -44,15 +44,25 @@ COMMON_MANDATORY_TESTS = {
     "artifacts::sink::tests::t_sink_mutation_holds_bundle_lock_and_second_writer_cannot_interleave",
     "artifacts::tests::t_schema_check_raw_manifest_and_ref_siblings",
     "artifacts::tests::m06_nested_manifest_json_artifact_is_hashed_and_tamper_detected",
+    "artifacts::tests::t_f4c_cas_concurrent_identical_writers_and_reader_visibility",
+    "artifacts::tests::t_f4c_cas_corrupt_target_untouched_and_fault_no_rename_fallback",
+    "artifacts::tests::t_f4c_cas_post_publish_dir_sync_failure_retains_blob_and_retry_succeeds",
+    "artifacts::tests::t_rev06_staging_collision_preserves_unowned_file_on_atomic_write_and_cas",
+    "artifacts::tests::t_f4c_orphaned_hard_link_staging_readable_and_strictly_scoped",
+    "artifacts::tests::t_rev03_rtos_unsupported_capability_fails_closed",
+    "artifacts::tests::t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias",
+    "artifacts::tests::t_rev08_strict_portable_ascii_paths_and_unicode_logical_metadata",
 }
 
 UNIX_MANDATORY_TESTS = COMMON_MANDATORY_TESTS | {
     "artifacts::tests::validate_manifest_rejects_symlink_escape",
+    "artifacts::tests::t_f4c_unix_creation_mode_respects_umask",
 }
 
 WINDOWS_BASE_MANDATORY_TESTS = COMMON_MANDATORY_TESTS | {
     "artifacts::tests::validate_manifest_rejects_windows_drive_absolute_path",
     "artifacts::tests::validate_manifest_rejects_windows_verbatim_prefix_path",
+    "artifacts::tests::t_f4c_windows_restricted_acl_and_readonly_no_clobber",
 }
 
 REQUIRED_CROSS_LANES = [

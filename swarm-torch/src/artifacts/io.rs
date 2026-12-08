@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -26,8 +28,256 @@ pub const MAX_TOTAL_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_NDJSON_LINE_BYTES: usize = 512 * 1024;
 /// Maximum number of lines accepted in a single NDJSON artifact (`250,000`).
 pub const MAX_NDJSON_LINES: usize = 250_000;
+/// Maximum byte length of a single portable ASCII physical manifest path segment (`REV-08`).
+pub(crate) const MAX_MANIFEST_SEGMENT_LEN: usize = 255;
+
+/// Authorized SwarmTorch bundle-relative writable directories permitted to hold transient
+/// `.staging.<stem>.tmp` files (`REV-06`, `REV-08`, `F4-C`).
+pub(crate) const AUTHORIZED_STAGING_PARENT_DIRS: &[&str] = &[
+    "",
+    "datasets",
+    "checkpoints",
+    "checkpoints/manifests",
+    "dp",
+    "blobs/sha256",
+    "publications/v1",
+];
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CAS_PUBLISH_FAULT: Cell<Option<io::ErrorKind>> = const { Cell::new(None) };
+    static TEST_CAS_DIR_SYNC_FAULT: Cell<bool> = const { Cell::new(false) };
+    static TEST_CAS_BYPASS_EXISTENCE_FAST_PATH: Cell<bool> = const { Cell::new(false) };
+    static TEST_CAS_EXISTING_SYNC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static TEST_ENSURE_DIR_SYNC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Role-specific hard-link enforcement policy (`REV-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HardLinkPolicy {
+    /// Strictly require `nlink == 1` on the opened non-following handle (bundle `.bundle.lock`,
+    /// mutable NDJSON journals, mutable control files, and freshly created staging files;
+    /// `dp_authority.rs` authority/domain lockfiles migrate in `17B-4a-4c`).
+    /// Fails closed (`Unsupported`) if the host filesystem cannot report handle link counts.
+    RequireSingleLink,
+    /// Permit immutable CAS objects (`blobs/sha256/<64_lower_hex>`) that may legitimately retain
+    /// a transient or orphaned F4-C `.staging.*.tmp` hard link (`nlink >= 1`) alongside exact
+    /// content SHA-256 verification and guarded namespace ownership.
+    AllowF4cCasLifecycle,
+}
+
+/// Handle-derived physical filesystem object identity (`REV-03`).
+///
+/// - Unix: `(st_dev, st_ino)` via `std::os::unix::fs::MetadataExt`.
+/// - Windows (NTFS): `(volume_serial_number, file_index)` via synchronous
+///   `winapi_util::file::information(&File)` (`GetFileInformationByHandle`, 64-bit `file_index`;
+///   ReFS 128-bit `GetFileInformationByHandleEx(FileIdInfo)` is explicitly tracked as a future
+///   Windows qualification beyond NTFS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FileObjectIdentityV1 {
+    pub(crate) volume_or_dev: u64,
+    pub(crate) object_id: u64,
+}
+
+/// Handle-derived verified regular-file metadata returned by [`query_opened_file_stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenedFileStats {
+    pub(crate) len: u64,
+    pub(crate) link_count: u64,
+    pub(crate) identity: FileObjectIdentityV1,
+}
+
+/// Explicit host/RTOS filesystem security capability descriptor (`REV-03`, Amendment G `A2`).
+///
+/// Scaffolds POSIX, Windows NTFS, and future `no_std`/RTOS VFS capability reporting so targets
+/// lacking handle link-count or object-identity queries fail closed with `ErrorKind::Unsupported`
+/// instead of silently skipping security invariants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PlatformFsCapabilities {
+    pub(crate) supports_handle_link_count: bool,
+    pub(crate) supports_file_object_identity: bool,
+    pub(crate) supports_parent_dir_fsync: bool,
+    pub(crate) supports_write_through_cas_rename: bool,
+    pub(crate) supports_open_nofollow: bool,
+    pub(crate) identity_width_bits: u8,
+}
+
+/// Return the compiled target's filesystem security capability profile.
+pub(crate) const fn platform_fs_capabilities() -> PlatformFsCapabilities {
+    #[cfg(unix)]
+    {
+        PlatformFsCapabilities {
+            supports_handle_link_count: true,
+            supports_file_object_identity: true,
+            supports_parent_dir_fsync: true,
+            supports_write_through_cas_rename: false,
+            supports_open_nofollow: true,
+            identity_width_bits: 64,
+        }
+    }
+    #[cfg(windows)]
+    {
+        PlatformFsCapabilities {
+            supports_handle_link_count: true,
+            supports_file_object_identity: true,
+            supports_parent_dir_fsync: false,
+            supports_write_through_cas_rename: false,
+            supports_open_nofollow: true,
+            identity_width_bits: 64,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        PlatformFsCapabilities {
+            supports_handle_link_count: false,
+            supports_file_object_identity: false,
+            supports_parent_dir_fsync: false,
+            supports_write_through_cas_rename: false,
+            supports_open_nofollow: false,
+            identity_width_bits: 0,
+        }
+    }
+}
+
+/// Pure capability-gated link-count enforcement helper (`REV-03`, RTOS fail-closed scaffold).
+pub(crate) fn enforce_hard_link_policy_with_caps(
+    caps: PlatformFsCapabilities,
+    link_count: Option<u64>,
+    policy: HardLinkPolicy,
+    path: &Path,
+) -> io::Result<()> {
+    match policy {
+        HardLinkPolicy::RequireSingleLink => {
+            if !caps.supports_handle_link_count {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "platform filesystem does not support mandatory handle link-count verification for {}",
+                        path.display()
+                    ),
+                ));
+            }
+            let nlink = link_count.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("handle link count unavailable for {}", path.display()),
+                )
+            })?;
+            if nlink != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing hard-linked or unlinked file (nlink={nlink}, required=1) at {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        HardLinkPolicy::AllowF4cCasLifecycle => {
+            if !caps.supports_handle_link_count {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "platform filesystem does not support handle metadata verification for CAS object {}",
+                        path.display()
+                    ),
+                ));
+            }
+            let nlink = link_count.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("handle link count unavailable for {}", path.display()),
+                )
+            })?;
+            if nlink == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing unlinked CAS file (nlink=0) at {}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Return `true` if `b` is allowed inside a strict portable ASCII physical manifest path segment
+/// (`REV-08` ABNF: `1*255(ALPHA / DIGIT / "." / "_" / "-")`).
+pub(crate) const fn is_portable_ascii_segment_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// Return `true` if `rel` names a canonical CAS blob path `blobs/sha256/<64_lower_hex>`.
+pub(crate) fn is_cas_blob_rel_path(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    let (
+        Some(Component::Normal(c0)),
+        Some(Component::Normal(c1)),
+        Some(Component::Normal(c2)),
+        None,
+    ) = (comps.next(), comps.next(), comps.next(), comps.next())
+    else {
+        return false;
+    };
+    if c0 != OsStr::new("blobs") || c1 != OsStr::new("sha256") {
+        return false;
+    }
+    c2.to_str()
+        .is_some_and(|hex| decode_hex_exact::<32>(hex).is_ok())
+}
+
+/// Derive the canonical [`HardLinkPolicy`] for a bundle-relative path (`REV-03`).
+pub(crate) fn hard_link_policy_for_rel_path(rel: &Path) -> HardLinkPolicy {
+    if is_cas_blob_rel_path(rel) {
+        HardLinkPolicy::AllowF4cCasLifecycle
+    } else {
+        HardLinkPolicy::RequireSingleLink
+    }
+}
+
+/// Return `true` if `name` strictly matches SwarmTorch's `.staging.<stem>.tmp` staging basename
+/// contract (`REV-06`, `REV-08`, `F4-C`).
+pub(crate) fn is_staging_file_basename(name: &str) -> bool {
+    if name.len() > MAX_MANIFEST_SEGMENT_LEN {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix(".staging.") else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    !stem.is_empty() && stem.bytes().all(is_portable_ascii_segment_byte)
+}
+
+/// Return `true` if `rel_path` (normalized `/`-separated bundle-relative path) is an authorized
+/// SwarmTorch transient staging file or the root `.bundle.lock` file (`REV-06`, `REV-08`, `F4-C`).
+///
+/// Arbitrary `*.tmp` files, `.staging.*` files outside authorized SwarmTorch writable directories,
+/// and non-root `.bundle.lock` files are NEVER excluded from manifest enumeration.
+pub(crate) fn is_excluded_transient_or_lock_rel_path(rel_path: &str) -> bool {
+    if rel_path == BUNDLE_LOCK_FILE_NAME {
+        return true;
+    }
+    let (parent, name) = match rel_path.rsplit_once('/') {
+        Some((p, n)) => (p, n),
+        None => ("", rel_path),
+    };
+    AUTHORIZED_STAGING_PARENT_DIRS.contains(&parent) && is_staging_file_basename(name)
+}
+
+/// Return `true` if `folded_segments` (ASCII-lowercased segments) matches a reserved SwarmTorch
+/// staging path inside an authorized writable directory (`REV-08`).
+pub(crate) fn is_reserved_staging_folded_segments(folded_segments: &[String]) -> bool {
+    let Some((leaf, parent_segs)) = folded_segments.split_last() else {
+        return false;
+    };
+    let parent = parent_segs.join("/");
+    AUTHORIZED_STAGING_PARENT_DIRS.contains(&parent.as_str()) && is_staging_file_basename(leaf)
+}
 
 /// Return `true` if `meta` describes a symlink or (on Windows) any reparse point such as an
 /// NTFS directory junction or mount point (`H-01` / `AUD-H07`).
@@ -100,7 +350,9 @@ fn open_no_follow(opts: &OpenOptions, path: &Path) -> io::Result<File> {
     })
 }
 
-fn verify_opened_regular_handle(file: &File, path: &Path) -> io::Result<u64> {
+/// Query handle-derived regular-file metadata (`len`, `link_count`, `FileObjectIdentityV1`) on an
+/// already-opened non-following [`File`] handle (`H-01`, `REV-03`).
+pub(crate) fn query_opened_file_stats(file: &File, path: &Path) -> io::Result<OpenedFileStats> {
     let opened_meta = file.metadata()?;
     if is_symlink_or_reparse(&opened_meta) {
         return Err(io::Error::new(
@@ -117,7 +369,70 @@ fn verify_opened_regular_handle(file: &File, path: &Path) -> io::Result<u64> {
             format!("opened path {} is not a regular file", path.display()),
         ));
     }
-    Ok(opened_meta.len())
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(OpenedFileStats {
+            len: opened_meta.len(),
+            link_count: opened_meta.nlink(),
+            identity: FileObjectIdentityV1 {
+                volume_or_dev: opened_meta.dev(),
+                object_id: opened_meta.ino(),
+            },
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        // `REV-03`: confined single synchronous query; `HandleRef` & `as_file_mut()` are banned
+        // repository-wide via `clippy.toml` and `.github/scripts/check-supply-chain-policy.sh`.
+        let info = winapi_util::file::information(file)?;
+        if (info.file_attributes() & u64::from(FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to follow symlink or reparse point at {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(OpenedFileStats {
+            len: info.file_size(),
+            link_count: info.number_of_links(),
+            identity: FileObjectIdentityV1 {
+                volume_or_dev: info.volume_serial_number(),
+                object_id: info.file_index(),
+            },
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "handle link-count and object-identity queries are unsupported on this target for {}",
+                path.display()
+            ),
+        ))
+    }
+}
+
+/// Verify an already-opened handle is a regular, non-reparse file satisfying `policy` (`REV-03`).
+pub(crate) fn verify_opened_regular_handle_with_policy(
+    file: &File,
+    path: &Path,
+    policy: HardLinkPolicy,
+) -> io::Result<OpenedFileStats> {
+    let stats = query_opened_file_stats(file, path)?;
+    enforce_hard_link_policy_with_caps(
+        platform_fs_capabilities(),
+        Some(stats.link_count),
+        policy,
+        path,
+    )?;
+    Ok(stats)
 }
 
 /// Strip any trailing path separators so `fs::symlink_metadata` inspects a symlink/reparse leaf
@@ -274,7 +589,9 @@ pub(crate) fn ensure_dir_confined(root: &Path, rel_dir: &Path) -> io::Result<Pat
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
-                Ok(()) => {}
+                Ok(()) => {
+                    sync_parent_dir_for_created_dir(&cur)?;
+                }
                 Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
                     let meta = fs::symlink_metadata(&cur)?;
                     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
@@ -286,6 +603,7 @@ pub(crate) fn ensure_dir_confined(root: &Path, rel_dir: &Path) -> io::Result<Pat
                             ),
                         ));
                     }
+                    sync_parent_dir_for_created_dir(&cur)?;
                 }
                 Err(create_err) => return Err(create_err),
             },
@@ -359,7 +677,10 @@ pub(crate) fn path_is_present_confined(root: &Path, rel: &Path) -> io::Result<bo
     Ok(true)
 }
 
-pub(crate) fn open_regular_no_symlink(path: &Path) -> io::Result<(File, u64)> {
+fn open_regular_no_symlink_with_policy(
+    path: &Path,
+    policy: HardLinkPolicy,
+) -> io::Result<(File, OpenedFileStats)> {
     let probe = strip_trailing_sep(path);
     let meta = fs::symlink_metadata(&probe)?;
     if is_symlink_or_reparse(&meta) {
@@ -381,21 +702,28 @@ pub(crate) fn open_regular_no_symlink(path: &Path) -> io::Result<(File, u64)> {
     opts.read(true);
     apply_no_follow_flags(&mut opts);
     let file = open_no_follow(&opts, &probe)?;
-    let opened_len = verify_opened_regular_handle(&file, &probe)?;
-    Ok((file, opened_len))
+    let stats = verify_opened_regular_handle_with_policy(&file, &probe, policy)?;
+    Ok((file, stats))
+}
+
+pub(crate) fn open_regular_no_symlink(path: &Path) -> io::Result<(File, u64)> {
+    let (file, stats) =
+        open_regular_no_symlink_with_policy(path, HardLinkPolicy::RequireSingleLink)?;
+    Ok((file, stats.len))
 }
 
 /// Open a regular file at `root/rel` for reading after component-by-component ancestor & leaf
 /// symlink/reparse verification, kernel non-following open (`O_NOFOLLOW` /
-/// `FILE_FLAG_OPEN_REPARSE_POINT`), handle regular-file verification, and canonical root
-/// containment verification (`H-01` / `AUD-H07`).
-pub(crate) fn open_confined_regular_read(
+/// `FILE_FLAG_OPEN_REPARSE_POINT`), handle regular-file + [`HardLinkPolicy`] verification, and
+/// canonical root containment verification (`H-01`, `REV-03`).
+pub(crate) fn open_confined_regular_read_with_stats(
     root: &Path,
     rel: &Path,
     canonical_root: Option<&Path>,
-) -> io::Result<(File, u64, PathBuf)> {
+    policy: HardLinkPolicy,
+) -> io::Result<(File, OpenedFileStats, PathBuf)> {
     let full = resolve_confined_path(root, rel)?;
-    let (file, opened_len) = open_regular_no_symlink(&full)?;
+    let (file, stats) = open_regular_no_symlink_with_policy(&full, policy)?;
     let canon_root: Cow<'_, Path> = match canonical_root {
         Some(c) => Cow::Borrowed(c),
         None => Cow::Owned(root.canonicalize()?),
@@ -407,11 +735,26 @@ pub(crate) fn open_confined_regular_read(
             format!("manifest path escapes bundle root: {}", rel.display()),
         ));
     }
-    Ok((file, opened_len, full))
+    Ok((file, stats, full))
+}
+
+/// Open a regular file at `root/rel` for reading using the canonical role-specific
+/// [`HardLinkPolicy`] derived from `rel` (`AllowF4cCasLifecycle` for `blobs/sha256/<64_hex>`,
+/// `RequireSingleLink` for all other bundle files) (`H-01`, `REV-03`).
+pub(crate) fn open_confined_regular_read(
+    root: &Path,
+    rel: &Path,
+    canonical_root: Option<&Path>,
+) -> io::Result<(File, u64, PathBuf)> {
+    let policy = hard_link_policy_for_rel_path(rel);
+    let (file, stats, full) =
+        open_confined_regular_read_with_stats(root, rel, canonical_root, policy)?;
+    Ok((file, stats.len, full))
 }
 
 /// Open (or create without truncation) the bundle lockfile `root/lock_name` without following
-/// symlinks or Windows reparse points on `root` or the lockfile leaf (`H-01` / `AUD-H07`).
+/// symlinks or Windows reparse points on `root` or the lockfile leaf, and verifying `nlink == 1`
+/// before returning the handle for locking/truncation (`H-01`, `REV-03`).
 pub(crate) fn open_confined_lock_file(root: &Path, lock_name: &str) -> io::Result<(File, PathBuf)> {
     validate_bundle_root(root)?;
     let comps = collect_normal_rel_components(Path::new(lock_name))?;
@@ -445,18 +788,23 @@ pub(crate) fn open_confined_lock_file(root: &Path, lock_name: &str) -> io::Resul
     }
 
     // Never pass `.truncate(true)` here: truncation before holding the kernel lock (or before
-    // verifying the opened handle is a non-reparse regular file) would clobber active metadata
-    // or a symlink target.
+    // verifying the opened handle is a single-link non-reparse regular file) would clobber active
+    // metadata, a hard-link alias, or a symlink target.
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     apply_no_follow_flags(&mut opts);
     let file = open_no_follow(&opts, &lock_path)?;
-    let _ = verify_opened_regular_handle(&file, &lock_path)?;
+    let _ = verify_opened_regular_handle_with_policy(
+        &file,
+        &lock_path,
+        HardLinkPolicy::RequireSingleLink,
+    )?;
     Ok((file, lock_path))
 }
 
-/// Open an existing regular file at `root/rel` with write permission solely for `File::sync_all()`,
-/// enforcing ancestor & leaf confinement and non-following open flags (`H-01` / `AUD-H07`).
+/// Open an existing mutable regular file at `root/rel` with write permission solely for
+/// `File::sync_all()`, enforcing ancestor & leaf confinement, non-following open flags, and
+/// `HardLinkPolicy::RequireSingleLink` (`H-01`, `REV-03`).
 pub(crate) fn open_confined_sync_handle(root: &Path, rel: &Path) -> io::Result<File> {
     let full = resolve_confined_path(root, rel)?;
     let meta = fs::symlink_metadata(&full)?;
@@ -470,7 +818,46 @@ pub(crate) fn open_confined_sync_handle(root: &Path, rel: &Path) -> io::Result<F
     opts.write(true);
     apply_no_follow_flags(&mut opts);
     let file = open_no_follow(&opts, &full)?;
-    let _ = verify_opened_regular_handle(&file, &full)?;
+    let _ =
+        verify_opened_regular_handle_with_policy(&file, &full, HardLinkPolicy::RequireSingleLink)?;
+    Ok(file)
+}
+
+/// Open an existing verified CAS blob at `root/rel` with non-truncating `write(true)` permission
+/// solely for Windows `FlushFileBuffers` (`File::sync_all()`), asserting the opened handle refers
+/// to the exact `expected_identity` already verified by SHA-256 (`REV-05`, `REV-03`).
+#[cfg(windows)]
+fn open_confined_cas_sync_handle(
+    root: &Path,
+    rel: &Path,
+    expected_identity: FileObjectIdentityV1,
+) -> io::Result<File> {
+    let full = resolve_confined_path(root, rel)?;
+    let meta = fs::symlink_metadata(&full)?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing symlink or non-regular file at {}", full.display()),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).truncate(false);
+    apply_no_follow_flags(&mut opts);
+    let file = open_no_follow(&opts, &full)?;
+    let stats = verify_opened_regular_handle_with_policy(
+        &file,
+        &full,
+        HardLinkPolicy::AllowF4cCasLifecycle,
+    )?;
+    if stats.identity != expected_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "CAS blob identity changed before durability sync at {}",
+                full.display()
+            ),
+        ));
+    }
     Ok(file)
 }
 
@@ -499,6 +886,7 @@ pub(crate) fn ensure_file_confined(root: &Path, rel: &Path) -> io::Result<()> {
                     format!("refusing symlink or non-regular file at {}", path.display()),
                 ));
             }
+            let _ = open_regular_no_symlink_with_policy(&path, HardLinkPolicy::RequireSingleLink)?;
             return Ok(());
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -508,7 +896,7 @@ pub(crate) fn ensure_file_confined(root: &Path, rel: &Path) -> io::Result<()> {
     opts.write(true).create_new(true);
     apply_no_follow_flags(&mut opts);
     let f = open_no_follow(&opts, &path)?;
-    let _ = verify_opened_regular_handle(&f, &path)?;
+    let _ = verify_opened_regular_handle_with_policy(&f, &path, HardLinkPolicy::RequireSingleLink)?;
     f.sync_all()?;
     sync_parent_dir(&path)?;
     Ok(())
@@ -738,10 +1126,86 @@ pub(crate) fn read_bytes_bounded_confined(
     read_bytes_bounded_from_file(file, meta_len, &full, max_bytes)
 }
 
+/// Stream-hash an already-opened verified regular file handle using a fixed stack buffer (zero
+/// full-file heap allocation) while checking exact `expected_bytes` without consuming `file`.
+fn hash_and_verify_len_from_file_ref(
+    mut file: &File,
+    meta_len: u64,
+    path: &Path,
+    expected_bytes: u64,
+    max_bytes: u64,
+) -> io::Result<[u8; 32]> {
+    if expected_bytes > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected size {} for {} exceeds maximum {} bytes",
+                expected_bytes,
+                path.display(),
+                max_bytes
+            ),
+        ));
+    }
+    if meta_len != expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "size mismatch for {} (expected {}, got {})",
+                path.display(),
+                expected_bytes,
+                meta_len
+            ),
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut read_total: u64 = 0;
+    let mut limited = (&mut file).take(expected_bytes.saturating_add(1));
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read_total = read_total.checked_add(n as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "file byte count overflow")
+        })?;
+        if read_total > expected_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "size mismatch for {} (expected {}, read > {})",
+                    path.display(),
+                    expected_bytes,
+                    expected_bytes
+                ),
+            ));
+        }
+    }
+
+    if read_total != expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "size mismatch for {} (expected {}, read {})",
+                path.display(),
+                expected_bytes,
+                read_total
+            ),
+        ));
+    }
+
+    let digest = hasher.finalize();
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&digest[..]);
+    Ok(sha)
+}
+
 /// Read an already-opened verified regular file handle in one streaming pass while checking
 /// `expected_bytes` and computing SHA-256.
 pub(crate) fn read_and_hash_bounded_from_file(
-    file: File,
+    mut file: File,
     meta_len: u64,
     path: &Path,
     expected_bytes: u64,
@@ -772,7 +1236,7 @@ pub(crate) fn read_and_hash_bounded_from_file(
 
     let mut hasher = Sha256::new();
     let mut out = Vec::with_capacity((expected_bytes as usize).min(1024 * 1024));
-    let mut limited = file.take(expected_bytes.saturating_add(1));
+    let mut limited = (&mut file).take(expected_bytes.saturating_add(1));
     let mut buf = [0u8; 8192];
     loop {
         let n = limited.read(&mut buf)?;
@@ -861,7 +1325,8 @@ fn append_ndjson_at_checked_path<T: serde::Serialize>(
     opts.create(true).append(true);
     apply_no_follow_flags(&mut opts);
     let mut file = open_no_follow(&opts, path)?;
-    let _ = verify_opened_regular_handle(&file, path)?;
+    let _ =
+        verify_opened_regular_handle_with_policy(&file, path, HardLinkPolicy::RequireSingleLink)?;
     let line = serde_json::to_string(record).map_err(io::Error::other)?;
     let mut buf = line.into_bytes();
     buf.push(b'\n');
@@ -898,13 +1363,11 @@ pub(crate) fn append_ndjson_confined<T: serde::Serialize>(
     append_ndjson_at_checked_path(&path, record, policy)
 }
 
-pub(crate) fn is_transient_or_lock_file_name(file_name: &str) -> bool {
-    file_name == BUNDLE_LOCK_FILE_NAME
-        || file_name.ends_with(".tmp")
-        || file_name.starts_with(".staging.")
-}
-
-pub(crate) fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn collect_files_recursive_inner(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -919,14 +1382,10 @@ pub(crate) fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> io:
             ));
         }
         if meta.is_dir() {
-            collect_files_recursive(&path, out)?;
+            collect_files_recursive_inner(base, &path, out)?;
         } else if meta.is_file() {
-            if path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(is_transient_or_lock_file_name)
-                .unwrap_or(false)
-            {
+            let rel = rel_path_string(&path, base)?;
+            if is_excluded_transient_or_lock_rel_path(&rel) {
                 continue;
             }
             out.push(path);
@@ -941,6 +1400,10 @@ pub(crate) fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> io:
         }
     }
     Ok(())
+}
+
+pub(crate) fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    collect_files_recursive_inner(dir, dir, out)
 }
 
 pub(crate) fn rel_path_string(path: &Path, base: &Path) -> io::Result<String> {
@@ -970,14 +1433,17 @@ pub(crate) fn rel_path_string(path: &Path, base: &Path) -> io::Result<String> {
     Ok(parts.join("/"))
 }
 
-/// Stream-hash `root/rel` via a single confined non-following handle and return `(sha256, bytes)`,
-/// failing closed if the file changes length during hashing (`H-01`).
-pub(crate) fn sha256_and_len_confined(
+/// Stream-hash `root/rel` via a single confined non-following handle, enforcing `policy` and
+/// returning `(sha256, OpenedFileStats)` while failing closed if the file changes length during
+/// hashing (`H-01`, `REV-03`).
+pub(crate) fn sha256_and_stats_confined(
     root: &Path,
     rel: &Path,
     canonical_root: Option<&Path>,
-) -> io::Result<([u8; 32], u64)> {
-    let (mut file, meta_len, full) = open_confined_regular_read(root, rel, canonical_root)?;
+    policy: HardLinkPolicy,
+) -> io::Result<([u8; 32], OpenedFileStats)> {
+    let (mut file, stats, full) =
+        open_confined_regular_read_with_stats(root, rel, canonical_root, policy)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     let mut hashed_len: u64 = 0;
@@ -991,19 +1457,32 @@ pub(crate) fn sha256_and_len_confined(
             io::Error::new(io::ErrorKind::InvalidData, "file byte count overflow")
         })?;
     }
-    if hashed_len != meta_len {
+    if hashed_len != stats.len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "file {} changed size during hashing ({meta_len} -> {hashed_len})",
-                full.display()
+                "file {} changed size during hashing ({} -> {hashed_len})",
+                full.display(),
+                stats.len
             ),
         ));
     }
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest[..]);
-    Ok((out, hashed_len))
+    Ok((out, stats))
+}
+
+/// Stream-hash `root/rel` via a single confined non-following handle and return `(sha256, bytes)`,
+/// failing closed if the file changes length during hashing (`H-01`, `REV-03`).
+pub(crate) fn sha256_and_len_confined(
+    root: &Path,
+    rel: &Path,
+    canonical_root: Option<&Path>,
+) -> io::Result<([u8; 32], u64)> {
+    let policy = hard_link_policy_for_rel_path(rel);
+    let (digest, stats) = sha256_and_stats_confined(root, rel, canonical_root, policy)?;
+    Ok((digest, stats.len))
 }
 
 /// Sync the parent directory of `path` on Unix/POSIX (`File::open(parent)?.sync_all()`).
@@ -1039,6 +1518,79 @@ pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_parent_dir_for_created_dir(created_dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    TEST_ENSURE_DIR_SYNC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+    sync_parent_dir(created_dir)
+}
+
+fn sync_parent_dir_cas(blob_path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let inject = TEST_CAS_DIR_SYNC_FAULT.with(|f| f.replace(false));
+        if inject {
+            return Err(io::Error::other(
+                "injected post-publication CAS parent directory sync failure",
+            ));
+        }
+    }
+    sync_parent_dir(blob_path)
+}
+
+/// RAII ownership guard for a staging file created exclusively via `create_new(true)` (`REV-06`).
+///
+/// Constructed STRICTLY AFTER `create_new(true)` succeeds so an `AlreadyExists` collision NEVER
+/// unlinks a pre-existing file this operation did not create.
+struct OwnedStagingFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OwnedStagingFile {
+    fn new_after_create_new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedStagingFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn reject_hard_linked_existing_target(path: &Path) -> io::Result<()> {
+    let probe = strip_trailing_sep(path);
+    match fs::symlink_metadata(&probe) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing to follow symlink or reparse point at {}",
+                        path.display()
+                    ),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected regular file at {}", path.display()),
+                ));
+            }
+            let _ = open_regular_no_symlink_with_policy(&probe, HardLinkPolicy::RequireSingleLink)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn next_unique_staging_path(target_path: &Path) -> io::Result<PathBuf> {
     let file_name = target_path
         .file_name()
@@ -1050,38 +1602,46 @@ fn next_unique_staging_path(target_path: &Path) -> io::Result<PathBuf> {
     Ok(target_path.with_file_name(tmp_name))
 }
 
-fn atomic_write_at_checked_path(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    reject_if_symlink(path)?;
-    let tmp_path = next_unique_staging_path(path)?;
-    let write_res = (|| -> io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        apply_no_follow_flags(&mut opts);
-        let mut f = open_no_follow(&opts, &tmp_path)?;
-        let _ = verify_opened_regular_handle(&f, &tmp_path)?;
+pub(crate) fn atomic_write_at_checked_path_with_staging(
+    path: &Path,
+    tmp_path: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
+    reject_hard_linked_existing_target(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    apply_no_follow_flags(&mut opts);
+    // Declare `staging_guard` BEFORE opening `f` so `f` is ALWAYS closed before
+    // `OwnedStagingFile::drop` unlinks `tmp_path` on any error path (important on Windows
+    // SMB/AV-filtered volumes), while still constructing `OwnedStagingFile` strictly AFTER
+    // `create_new(true)` succeeds so an `AlreadyExists` collision NEVER unlinks an unowned file
+    // (`REV-06`).
+    let mut staging_guard;
+    {
+        let mut f = open_no_follow(&opts, tmp_path)?;
+        staging_guard = OwnedStagingFile::new_after_create_new(tmp_path.to_path_buf());
+        let _ = verify_opened_regular_handle_with_policy(
+            &f,
+            tmp_path,
+            HardLinkPolicy::RequireSingleLink,
+        )?;
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
     }
 
-    if let Err(e) = reject_if_symlink(path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    reject_hard_linked_existing_target(path)?;
+    fs::rename(tmp_path, path)?;
+    staging_guard.disarm();
 
     sync_parent_dir(path)?;
     Ok(())
+}
+
+fn atomic_write_at_checked_path(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp_path = next_unique_staging_path(path)?;
+    atomic_write_at_checked_path_with_staging(path, &tmp_path, bytes)
 }
 
 /// Write `bytes` to a unique staging file, check `sync_all()`, rename to `path`, and sync parent dir.
@@ -1102,17 +1662,22 @@ pub(crate) fn atomic_write_confined(root: &Path, rel: &Path, bytes: &[u8]) -> io
     atomic_write_at_checked_path(&path, bytes)
 }
 
-fn verify_existing_cas_blob(
+fn verify_and_sync_existing_cas_blob(
     run_dir: &Path,
     blob_rel: &Path,
     expected_len: u64,
     expected_sha256: &[u8; 32],
     hex_digest: &str,
 ) -> io::Result<()> {
-    let (file, meta_len, full) = open_confined_regular_read(run_dir, blob_rel, None)?;
-    let (_, disk_sha) = read_and_hash_bounded_from_file(
-        file,
-        meta_len,
+    let (file, stats, full) = open_confined_regular_read_with_stats(
+        run_dir,
+        blob_rel,
+        None,
+        HardLinkPolicy::AllowF4cCasLifecycle,
+    )?;
+    let disk_sha = hash_and_verify_len_from_file_ref(
+        &file,
+        stats.len,
         &full,
         expected_len,
         expected_len.max(MAX_SINGLE_ARTIFACT_BYTES),
@@ -1123,21 +1688,83 @@ fn verify_existing_cas_blob(
             format!("existing CAS blob {hex_digest} failed SHA-256 verification"),
         ));
     }
+
+    // `REV-05`: establish file-content durability on the verified existing CAS object BEFORE
+    // reporting success. On Unix, `fsync` (`sync_all`) works directly on the already-verified
+    // `O_RDONLY` file descriptor (zero reopen / zero TOCTOU). On Windows, Win32 `FlushFileBuffers`
+    // requires `GENERIC_WRITE` and returns `ERROR_ACCESS_DENIED` on read-only handles, so we keep
+    // the verified `file` handle open across `open_confined_cas_sync_handle` (preventing NTFS MFT
+    // file-index reuse during reopen) and assert exact `FileObjectIdentityV1` agreement before
+    // calling `sync_all()` (failing closed if durability cannot be established).
+    #[cfg(unix)]
+    {
+        file.sync_all()?;
+        drop(file);
+    }
+    #[cfg(windows)]
+    {
+        let sync_handle = open_confined_cas_sync_handle(run_dir, blob_rel, stats.identity)?;
+        drop(file);
+        sync_handle.sync_all()?;
+        drop(sync_handle);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("verified-existing CAS durability sync unsupported for {hex_digest}"),
+        ));
+    }
+
+    #[cfg(test)]
+    TEST_CAS_EXISTING_SYNC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+
+    // Common durability completion: sync the CAS parent directory on POSIX (documented no-op on
+    // Windows) after verifying and syncing the existing object (`F4-C` Point 3, `REV-05`).
+    sync_parent_dir_cas(&full)?;
     Ok(())
 }
 
+fn persist_cas_temp_path(
+    temp_path: tempfile::TempPath,
+    blob_path: &Path,
+) -> Result<(), tempfile::PathPersistError> {
+    #[cfg(test)]
+    {
+        if let Some(kind) = TEST_CAS_PUBLISH_FAULT.with(|f| f.replace(None)) {
+            return Err(tempfile::PathPersistError {
+                error: io::Error::new(kind, "injected CAS persist_noclobber failure"),
+                path: temp_path,
+            });
+        }
+    }
+    temp_path.persist_noclobber(blob_path)
+}
+
 /// Write-once content-addressed blob publication under `runs/<run_id>/blobs/sha256/<hex_digest>`
-/// (`ADR-0023` §2.2, `ST-05`).
+/// (`ADR-0023` §2.2, `ST-05`, `H-02` / `F4-C`, `REV-03`, `REV-05`, `REV-06`).
 ///
 /// - Verifies `SHA-256(bytes) == expected_sha256`.
 /// - Confines `run_dir`, `blobs/`, and `blobs/sha256/` component-by-component against symlinks
-///   and Windows reparse points (`H-01` / `AUD-H07`).
-/// - If the target CAS object already exists on disk (either prior to staging or via concurrent
-///   collision), verifies that it is a regular non-symlink file with exact byte length and
-///   SHA-256 digest before returning `Ok(blob_path)` (never overwriting an existing CAS object,
-///   and failing closed with `InvalidData` if corrupt).
-/// - Otherwise writes to a unique `.staging.*` file, calls `flush()` + `sync_all()`, and
-///   publishes via `hard_link` (never clobbering existing targets) before unlinking staging.
+///   and Windows reparse points (`H-01` / `AUD-H07`), syncing newly created ancestor directories
+///   on POSIX (`REV-05`).
+/// - Stages inside `&cas_dir` using `tempfile = "=3.24.0"` with prefix `.staging.` and suffix
+///   `.tmp` (creation-time mode `0o666` filtered by process umask on Unix; zero post-creation
+///   `chmod`), verifies `HardLinkPolicy::RequireSingleLink`, calls `write_all` -> `flush` ->
+///   `sync_all`, closes the write handle, and publishes via `TempPath::persist_noclobber` with
+///   **zero replacing-rename fallback** (`F4-C`).
+/// - On `AlreadyExists` (either before staging or under concurrent publication), cleans up ONLY
+///   this call's owned staging file (`REV-06`) and routes through
+///   `verify_and_sync_existing_cas_blob` (confined regular-file read, exact byte length + SHA-256
+///   verification, file-content `sync_all()`, and common `sync_parent_dir_cas` completion).
+/// - If publication succeeds and `sync_parent_dir_cas` fails, retains the published blob on disk
+///   (never deleting a potentially observed CAS object as rollback) and returns `Err`.
+/// - **Platform & threat-model honesty (`F4-C` Points 5–6):** Wave 17 assumes administrator-owned
+///   non-adversarial CAS ancestor directories. On Windows, `sync_parent_dir` is a documented
+///   no-op and `tempfile 3.24.0` invokes `MoveFileExW(..., 0)` without `MOVEFILE_WRITE_THROUGH`;
+///   non-clobbering publication, atomic reader visibility, and power-loss crash durability are
+///   tracked as distinct guarantees.
 pub(crate) fn write_once_cas_blob(
     run_dir: &Path,
     expected_sha256: &[u8; 32],
@@ -1157,62 +1784,15 @@ pub(crate) fn write_once_cas_blob(
     let blob_rel = Path::new("blobs").join("sha256").join(&hex_digest);
     let blob_path = cas_dir.join(&hex_digest);
 
-    match fs::symlink_metadata(&blob_path) {
-        Ok(_) => {
-            verify_existing_cas_blob(
-                run_dir,
-                &blob_rel,
-                expected_len,
-                expected_sha256,
-                &hex_digest,
-            )?;
-            return Ok(blob_path);
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    #[cfg(test)]
+    let bypass_fast_path = TEST_CAS_BYPASS_EXISTENCE_FAST_PATH.with(|f| f.replace(false));
+    #[cfg(not(test))]
+    let bypass_fast_path = false;
 
-    let tmp_path = next_unique_staging_path(&blob_path)?;
-    let write_res = (|| -> io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        apply_no_follow_flags(&mut opts);
-        let mut f = open_no_follow(&opts, &tmp_path)?;
-        let _ = verify_opened_regular_handle(&f, &tmp_path)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    // Prefer `hard_link` + unlink so existing targets can never be overwritten even under races.
-    match fs::hard_link(&tmp_path, &blob_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(&tmp_path);
-            verify_existing_cas_blob(
-                run_dir,
-                &blob_rel,
-                expected_len,
-                expected_sha256,
-                &hex_digest,
-            )?;
-            return Ok(blob_path);
-        }
-        Err(link_err) => {
-            // Re-check destination before any fallback rename: never clobber an existing CAS blob
-            // (corrupt or valid) on filesystems where `hard_link` returns another error (e.g.
-            // `Unsupported` on FAT/overlay mounts).
-            if fs::symlink_metadata(&blob_path).is_ok() {
-                let _ = fs::remove_file(&tmp_path);
-                verify_existing_cas_blob(
+    if !bypass_fast_path {
+        match fs::symlink_metadata(&blob_path) {
+            Ok(_) => {
+                verify_and_sync_existing_cas_blob(
                     run_dir,
                     &blob_rel,
                     expected_len,
@@ -1221,30 +1801,59 @@ pub(crate) fn write_once_cas_blob(
                 )?;
                 return Ok(blob_path);
             }
-            if link_err.kind() == io::ErrorKind::Unsupported {
-                if let Err(rename_err) = fs::rename(&tmp_path, &blob_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    if fs::symlink_metadata(&blob_path).is_ok() {
-                        verify_existing_cas_blob(
-                            run_dir,
-                            &blob_rel,
-                            expected_len,
-                            expected_sha256,
-                            &hex_digest,
-                        )?;
-                        return Ok(blob_path);
-                    }
-                    return Err(rename_err);
-                }
-            } else {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(link_err);
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
 
-    sync_parent_dir(&blob_path)?;
-    Ok(blob_path)
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".staging.").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Creation-time mode `0o666` filtered by process umask (matching `OpenOptions::create_new`
+        // rather than `tempfile`'s `0o600` default, with zero post-creation `chmod`).
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(&cas_dir)?;
+    let _ = verify_opened_regular_handle_with_policy(
+        tmp.as_file(),
+        tmp.path(),
+        HardLinkPolicy::RequireSingleLink,
+    )?;
+    tmp.as_file_mut().write_all(bytes)?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file_mut().sync_all()?;
+
+    // Close the write handle explicitly before non-clobbering publication (and before any failure
+    // cleanup unlink on Windows).
+    let temp_path = tmp.into_temp_path();
+    match persist_cas_temp_path(temp_path, &blob_path) {
+        Ok(()) => {
+            // If parent-dir sync fails after publication succeeded, retain the published blob and
+            // return `Err` so retry completes durability idempotently (`F4-C` Point 3).
+            sync_parent_dir_cas(&blob_path)?;
+            Ok(blob_path)
+        }
+        Err(persist_err) if persist_err.error.kind() == io::ErrorKind::AlreadyExists => {
+            // Drops ONLY our own `TempPath` staging file (`REV-06`).
+            drop(persist_err.path);
+            verify_and_sync_existing_cas_blob(
+                run_dir,
+                &blob_rel,
+                expected_len,
+                expected_sha256,
+                &hex_digest,
+            )?;
+            Ok(blob_path)
+        }
+        Err(persist_err) => {
+            // Fail closed on all non-`AlreadyExists` errors (`PermissionDenied`, `Unsupported`,
+            // etc.) with ZERO replacing-rename fallback (`F4-C`).
+            drop(persist_err.path);
+            Err(persist_err.error)
+        }
+    }
 }
 
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
@@ -1422,4 +2031,54 @@ pub(crate) fn parse_finite_json_number_str(raw: &str) -> Option<serde_json::Numb
         return None;
     }
     serde_json::Number::from_f64(f)
+}
+
+#[cfg(test)]
+pub(crate) mod cas_test_hooks {
+    use super::{
+        TEST_CAS_BYPASS_EXISTENCE_FAST_PATH, TEST_CAS_DIR_SYNC_FAULT, TEST_CAS_EXISTING_SYNC_COUNT,
+        TEST_CAS_PUBLISH_FAULT, TEST_ENSURE_DIR_SYNC_COUNT,
+    };
+    use std::io;
+
+    pub(crate) struct CasTestHookResetGuard;
+
+    impl Drop for CasTestHookResetGuard {
+        fn drop(&mut self) {
+            TEST_CAS_PUBLISH_FAULT.with(|f| f.set(None));
+            TEST_CAS_DIR_SYNC_FAULT.with(|f| f.set(false));
+            TEST_CAS_BYPASS_EXISTENCE_FAST_PATH.with(|f| f.set(false));
+        }
+    }
+
+    pub(crate) fn arm_next_publish_fault(kind: io::ErrorKind) -> CasTestHookResetGuard {
+        TEST_CAS_PUBLISH_FAULT.with(|f| f.set(Some(kind)));
+        CasTestHookResetGuard
+    }
+
+    pub(crate) fn arm_next_dir_sync_fault() -> CasTestHookResetGuard {
+        TEST_CAS_DIR_SYNC_FAULT.with(|f| f.set(true));
+        CasTestHookResetGuard
+    }
+
+    pub(crate) fn arm_next_bypass_existence_fast_path() -> CasTestHookResetGuard {
+        TEST_CAS_BYPASS_EXISTENCE_FAST_PATH.with(|f| f.set(true));
+        CasTestHookResetGuard
+    }
+
+    pub(crate) fn reset_and_get_existing_sync_count() -> usize {
+        TEST_CAS_EXISTING_SYNC_COUNT.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn existing_sync_count() -> usize {
+        TEST_CAS_EXISTING_SYNC_COUNT.with(|c| c.get())
+    }
+
+    pub(crate) fn reset_and_get_ensure_dir_sync_count() -> usize {
+        TEST_ENSURE_DIR_SYNC_COUNT.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn ensure_dir_sync_count() -> usize {
+        TEST_ENSURE_DIR_SYNC_COUNT.with(|c| c.get())
+    }
 }

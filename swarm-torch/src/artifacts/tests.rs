@@ -7600,9 +7600,11 @@ fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
     rw.set_readonly(false);
     fs::set_permissions(&ok_path, rw).unwrap();
 
-    // 3. Real least-privilege read-only NTFS DACL (`/inheritance:r /grant:r *<SID>:(R)`) without
-    //    `FILE_ATTRIBUTE_READONLY`, exercising BOTH corrupt (`InvalidData`) and valid
-    //    (`PermissionDenied` on `REV-05` `FlushFileBuffers`) targets across live
+    // 3. Real least-privilege read-only NTFS DACL
+    //    (`/inheritance:r /grant:r *<SID>:(R) /deny *S-1-1-0:(WD,AD,WEA,WA)`) without
+    //    `FILE_ATTRIBUTE_READONLY`, denying writes even under elevated `Administrators` runners
+    //    while preserving read/sync/WRITE_DAC/DELETE, exercising BOTH corrupt (`InvalidData`) and
+    //    valid (`PermissionDenied` on `REV-05` `FlushFileBuffers`) targets across live
     //    `persist_noclobber` (`MoveFileExW(..., 0)`). Hard assertions — zero silent skips.
     let whoami_out = std::process::Command::new("whoami")
         .args(["/user", "/fo", "csv", "/nh"])
@@ -7630,12 +7632,68 @@ fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
         fn drop(&mut self) {
             let _ = std::process::Command::new("icacls")
                 .arg(&self.path)
-                .args(["/inheritance:e", "/grant:r", &format!("*{}:(F)", self.sid)])
+                .args([
+                    "/remove:d",
+                    "*S-1-1-0",
+                    "/inheritance:e",
+                    "/grant:r",
+                    &format!("*{}:(F)", self.sid),
+                ])
+                .output();
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.path)
+                .arg("/reset")
                 .output();
         }
     }
 
     let grant_spec = format!("*{sid}:(R)");
+    let apply_readonly_dacl = |target: &std::path::Path| {
+        // Strip inherited ACEs, grant read-only `(R)` to the current user SID, AND explicitly deny
+        // only the four write bits `(WD,AD,WEA,WA)` for Everyone (`*S-1-1-0`, locale-independent).
+        // Explicit DENY ACEs override any remaining explicit group ALLOW ACEs (such as
+        // `BUILTIN\Administrators:(F)` under elevated GitHub Actions `runneradmin`), while
+        // keeping `GENERIC_READ`, `SYNCHRONIZE`, `WRITE_DAC`, and `DELETE` intact so reads and
+        // `DaclResetGuard` cleanup succeed unconditionally.
+        let status = std::process::Command::new("icacls")
+            .arg(target)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                &grant_spec,
+                "/deny",
+                "*S-1-1-0:(WD,AD,WEA,WA)",
+            ])
+            .output()
+            .expect("icacls must be available on Windows");
+        assert!(
+            status.status.success(),
+            "icacls read-only DACL setup failed for {}: stdout={} stderr={}",
+            target.display(),
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+    };
+    let assert_dacl_denies_write = |target: &std::path::Path| {
+        let open_res = fs::OpenOptions::new().write(true).open(target);
+        if open_res.is_ok() {
+            let dump = std::process::Command::new("icacls")
+                .arg(target)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_else(|e| format!("<icacls dump failed: {e}>"));
+            panic!(
+                "DACL must deny write access on {} (got Ok); icacls:\n{}",
+                target.display(),
+                dump
+            );
+        }
+        assert_eq!(
+            open_res.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "DACL must deny write access on the CAS file with PermissionDenied"
+        );
+    };
 
     // 3a. Corrupt DACL `(R)` target via live `persist_noclobber`:
     let payload_dacl = b"windows-real-ntfs-dacl-corrupt-cas-payload";
@@ -7643,34 +7701,28 @@ fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
     let dacl_path = cas_dir.join(hex_lower(&digest_dacl));
     let dacl_corrupt = b"corrupt-dacl-protected-target";
     fs::write(&dacl_path, dacl_corrupt).unwrap();
-    let status = std::process::Command::new("icacls")
-        .arg(&dacl_path)
-        .args(["/inheritance:r", "/grant:r", &grant_spec])
-        .output()
-        .expect("icacls must be available on Windows");
-    assert!(
-        status.status.success(),
-        "icacls /inheritance:r /grant:r failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let _dacl_guard_bad = DaclResetGuard {
-        path: dacl_path.clone(),
-        sid: sid.to_string(),
-    };
-    assert_eq!(
-        fs::read(&dacl_path).expect("DACL must still permit reading the CAS file"),
-        dacl_corrupt
-    );
-    assert_eq!(
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&dacl_path)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::PermissionDenied,
-        "DACL must deny write access on the CAS file"
-    );
     {
+        // Install restoration ownership BEFORE mutating the ACL so partial icacls failure still
+        // restores permissions on unwind.
+        let _dacl_guard_bad = DaclResetGuard {
+            path: dacl_path.clone(),
+            sid: sid.to_string(),
+        };
+        apply_readonly_dacl(&dacl_path);
+        assert!(
+            !fs::metadata(&dacl_path).unwrap().permissions().readonly(),
+            "3a must test pure NTFS DACL without FILE_ATTRIBUTE_READONLY"
+        );
+        assert_eq!(
+            fs::read(&dacl_path).expect("DACL must still permit reading the CAS file"),
+            dacl_corrupt
+        );
+        assert_dacl_denies_write(&dacl_path);
+        // Verify parent CAS dir still permits ordinary staging creation & cleanup.
+        let probe_stage = cas_dir.join(".staging.dacl_probe_a.tmp");
+        fs::write(&probe_stage, b"probe").expect("parent cas_dir must permit staging creation");
+        fs::remove_file(&probe_stage).expect("parent cas_dir must permit staging cleanup");
+
         let _bypass = cas_test_hooks::arm_next_bypass_existence_fast_path();
         let err_dacl = write_once_cas_blob(bundle.run_dir(), &digest_dacl, payload_dacl)
             .expect_err(
@@ -7679,27 +7731,39 @@ fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
         assert_eq!(err_dacl.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&dacl_path).unwrap(), dacl_corrupt);
     }
+    // Verify original permissions were restored cleanly by DaclResetGuard.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&dacl_path)
+        .expect("DaclResetGuard must restore write permissions on 3a target");
 
     // 3b. Valid DACL `(R)` target via live `persist_noclobber` -> fails closed `PermissionDenied`:
     let payload_dacl_ok = b"windows-real-ntfs-dacl-valid-cas-payload";
     let digest_dacl_ok: [u8; 32] = Sha256::digest(payload_dacl_ok).into();
     let dacl_ok_path =
         write_once_cas_blob(bundle.run_dir(), &digest_dacl_ok, payload_dacl_ok).unwrap();
-    let status_ok = std::process::Command::new("icacls")
-        .arg(&dacl_ok_path)
-        .args(["/inheritance:r", "/grant:r", &grant_spec])
-        .output()
-        .expect("icacls must be available on Windows");
-    assert!(
-        status_ok.status.success(),
-        "icacls /inheritance:r /grant:r failed on valid blob: {}",
-        String::from_utf8_lossy(&status_ok.stderr)
-    );
-    let _dacl_guard_ok = DaclResetGuard {
-        path: dacl_ok_path.clone(),
-        sid: sid.to_string(),
-    };
     {
+        let _dacl_guard_ok = DaclResetGuard {
+            path: dacl_ok_path.clone(),
+            sid: sid.to_string(),
+        };
+        apply_readonly_dacl(&dacl_ok_path);
+        assert!(
+            !fs::metadata(&dacl_ok_path)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "3b must test pure NTFS DACL without FILE_ATTRIBUTE_READONLY"
+        );
+        assert_eq!(
+            fs::read(&dacl_ok_path).expect("DACL must still permit reading the valid CAS file"),
+            payload_dacl_ok
+        );
+        assert_dacl_denies_write(&dacl_ok_path);
+        let probe_stage = cas_dir.join(".staging.dacl_probe_b.tmp");
+        fs::write(&probe_stage, b"probe").expect("parent cas_dir must permit staging creation");
+        fs::remove_file(&probe_stage).expect("parent cas_dir must permit staging cleanup");
+
         let _bypass = cas_test_hooks::arm_next_bypass_existence_fast_path();
         let err_dacl_ok = write_once_cas_blob(bundle.run_dir(), &digest_dacl_ok, payload_dacl_ok)
             .expect_err(
@@ -7708,6 +7772,10 @@ fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
         assert_eq!(err_dacl_ok.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&dacl_ok_path).unwrap(), payload_dacl_ok);
     }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&dacl_ok_path)
+        .expect("DaclResetGuard must restore write permissions on 3b target");
 
     let leftovers: Vec<_> = fs::read_dir(&cas_dir)
         .unwrap()
@@ -7723,8 +7791,6 @@ fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
         "leftover staging files: {leftovers:?}"
     );
 
-    drop(_dacl_guard_bad);
-    drop(_dacl_guard_ok);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -8073,6 +8139,253 @@ fn t_rev08_strict_portable_ascii_paths_and_unicode_logical_metadata() {
     assert_eq!(
         loaded_reg.datasets[0].asset_key,
         "dataset/caf\u{00E9}_\u{03A3}_v1"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
+    use super::cas::{
+        put_cclip_center_v1, put_checkpoint_model, put_json_cas_blob,
+        put_safetensors_checkpoint_v1, verify_cas_uri_exists,
+    };
+    use sha2::{Digest, Sha256};
+    use swarm_torch_core::traits::SwarmModel;
+    use swarm_torch_models::safetensors_v1::{ModelTensorSchemaV1, SafeTensorsLimitsV1};
+
+    let base = temp_dir("rev19_single_artifact_limit");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xE9; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let cas_dir = bundle.run_dir().join("blobs/sha256");
+
+    // 1. Direct `write_once_cas_blob` rejects `MAX_SINGLE_ARTIFACT_BYTES + 1` BEFORE hashing or
+    //    creating staging/target files (even if expected_sha256 is dummy zeros).
+    {
+        let oversized = vec![0u8; (MAX_SINGLE_ARTIFACT_BYTES as usize) + 1];
+        let dummy_digest = [0x11u8; 32];
+        let err = write_once_cas_blob(bundle.run_dir(), &dummy_digest, &oversized)
+            .expect_err("write_once_cas_blob must reject > MAX_SINGLE_ARTIFACT_BYTES");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !cas_dir.join(hex_lower(&dummy_digest)).exists(),
+            "oversized write must not publish any CAS file"
+        );
+    }
+
+    // 2. Bounded JSON CAS writer (`put_json_cas_blob`) aborts mid-serialization at the ceiling
+    //    without requiring an oversized pre-materialized input buffer.
+    {
+        struct OversizedJsonStream;
+        impl serde::Serialize for OversizedJsonStream {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                use serde::ser::SerializeSeq;
+                let count = ((MAX_SINGLE_ARTIFACT_BYTES as usize) / 2) + 8;
+                let mut seq = serializer.serialize_seq(Some(count))?;
+                for _ in 0..count {
+                    seq.serialize_element(&0u8)?;
+                }
+                seq.end()
+            }
+        }
+        let err = put_json_cas_blob(bundle.run_dir(), &OversizedJsonStream).expect_err(
+            "put_json_cas_blob must reject serialized JSON > MAX_SINGLE_ARTIFACT_BYTES",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 3. `put_cclip_center_v1` rejects oversized vectors before publishing.
+    {
+        // 8,000,000 floats (~32 MiB input) serialize to >72 MiB JSON -> rejected by BoundedVecWriter.
+        let center = vec![1.234_567_9_f32; 8_000_000];
+        let err = put_cclip_center_v1(bundle.run_dir(), &center)
+            .expect_err("put_cclip_center_v1 must reject oversized JSON payload");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 4. `put_checkpoint_model` and `put_safetensors_checkpoint_v1` fail closed BEFORE exporting
+    //    when raw `f32` parameter bytes exceed `MAX_SINGLE_ARTIFACT_BYTES` (even when
+    //    `SafeTensorsLimitsV1::default().max_total_data_bytes` is 256 MiB).
+    {
+        struct OversizedModel {
+            params: Vec<f32>,
+        }
+        impl SwarmModel for OversizedModel {
+            type Input = [f32; 1];
+            type Output = [f32; 1];
+            type Error = io::Error;
+
+            fn forward(&self, _input: &Self::Input) -> Result<Self::Output, Self::Error> {
+                Ok([0.0])
+            }
+            fn parameters(&self) -> &[f32] {
+                &self.params
+            }
+            fn parameters_mut(&mut self) -> &mut [f32] {
+                &mut self.params
+            }
+            fn load_parameters(&mut self, _params: &[f32]) -> Result<(), swarm_torch_core::Error> {
+                Ok(())
+            }
+            fn num_parameters(&self) -> usize {
+                self.params.len()
+            }
+        }
+        let param_count = (MAX_SINGLE_ARTIFACT_BYTES as usize / 4) + 1;
+        let model = OversizedModel {
+            params: vec![0.0f32; param_count],
+        };
+        let err_ckpt = put_checkpoint_model(bundle.run_dir(), &model)
+            .expect_err("put_checkpoint_model must reject > MAX_SINGLE_ARTIFACT_BYTES model");
+        assert_eq!(err_ckpt.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_ckpt.to_string().contains("exceeds maximum"));
+
+        let schema = ModelTensorSchemaV1::single_f32_tensor("weights", param_count).unwrap();
+        let limits = SafeTensorsLimitsV1::default();
+        assert!(
+            (limits.max_total_data_bytes as u64) > MAX_SINGLE_ARTIFACT_BYTES,
+            "default SafeTensors limit exceeds single-artifact ceiling, proving CAS clamp is necessary"
+        );
+        let err_st = put_safetensors_checkpoint_v1(bundle.run_dir(), &model, &schema, &limits)
+            .expect_err("put_safetensors_checkpoint_v1 must reject > MAX_SINGLE_ARTIFACT_BYTES");
+        assert_eq!(err_st.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_st.to_string().contains("exceeds maximum"));
+    }
+
+    // 5. Existing oversized CAS file on disk (zero-RAM sparse/extended file) is rejected by BOTH
+    //    `write_once_cas_blob` existing-object verification AND `verify_cas_uri_exists`, AND
+    //    `finalize_manifest` rejects an oversized bundle artifact before committing `manifest.json`.
+    {
+        let small_payload = b"rev19-small-payload";
+        let small_digest: [u8; 32] = Sha256::digest(small_payload).into();
+        let hex_digest = hex_lower(&small_digest);
+        let blob_path = cas_dir.join(&hex_digest);
+        {
+            let f = fs::File::create(&blob_path).unwrap();
+            f.set_len(MAX_SINGLE_ARTIFACT_BYTES + 1).unwrap();
+        }
+        let err_existing = write_once_cas_blob(bundle.run_dir(), &small_digest, small_payload)
+            .expect_err("write_once_cas_blob must reject pre-existing oversized CAS file");
+        assert_eq!(err_existing.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err_existing.to_string().contains("exceeds maximum"),
+            "unexpected error: {err_existing}"
+        );
+
+        let uri = format!("cas://sha256/{hex_digest}");
+        let err_verify = verify_cas_uri_exists(bundle.run_dir(), &uri, None)
+            .expect_err("verify_cas_uri_exists must reject oversized CAS file");
+        assert_eq!(err_verify.kind(), io::ErrorKind::InvalidData);
+
+        let err_manifest = bundle
+            .finalize_manifest()
+            .expect_err("finalize_manifest must reject oversized artifact before committing");
+        assert_eq!(err_manifest.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err_manifest.to_string().contains("exceeds maximum"),
+            "unexpected error: {err_manifest}"
+        );
+
+        fs::remove_file(&blob_path).unwrap();
+    }
+
+    // Verify zero staging files left behind and clean bundle still finalizes normally.
+    let leftovers: Vec<_> = fs::read_dir(&cas_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected empty cas_dir after rejected oversized writes, found {leftovers:?}"
+    );
+    bundle.finalize_manifest().unwrap();
+    bundle.validate_manifest().unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn t_rev05_cas_ancestor_dir_sync_failure_retry_establishes_full_chain_durability() {
+    use super::io::cas_test_hooks;
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("rev05_ancestor_retry");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let run_id = RunId::from_bytes([0xEA; 16]);
+    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let run_dir = bundle.run_dir().to_path_buf();
+    let blobs_dir = run_dir.join("blobs");
+    let cas_dir = blobs_dir.join("sha256");
+
+    // 1. Remove `blobs/` so `write_once_cas_blob` must create `blobs/` and `blobs/sha256/`.
+    fs::remove_dir_all(&blobs_dir).unwrap();
+    let payload = b"rev05-ancestor-retry-durability-payload";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+
+    // Inject parent-sync failure immediately after `blobs/` is created: `blobs/` remains on disk
+    // while the call returns `Err`.
+    {
+        let _fault = cas_test_hooks::arm_next_ensure_dir_sync_fault();
+        let err = write_once_cas_blob(&run_dir, &digest, payload)
+            .expect_err("injected ancestor dir parent-sync failure must return Err");
+        assert!(
+            err.to_string().contains("ancestor directory creation"),
+            "unexpected error: {err}"
+        );
+    }
+    assert!(
+        blobs_dir.is_dir(),
+        "blobs/ remained visible on disk after failed parent sync"
+    );
+    assert!(
+        !cas_dir.exists(),
+        "blobs/sha256/ was not reached before blobs/ parent-sync failed"
+    );
+
+    // Retry: `ensure_dir_confined` accepts existing `blobs/` without re-creating it, creates
+    // `blobs/sha256/`, publishes the CAS blob, AND `sync_cas_ancestor_chain_durability` MUST still
+    // sync `run_dir` (blobs/'s parent), `blobs/` (sha256/'s parent), and `blobs/sha256/`.
+    let _ = cas_test_hooks::take_cas_ancestor_sync_dirs();
+    let blob_path = write_once_cas_blob(&run_dir, &digest, payload)
+        .expect("retry after ancestor sync failure must succeed");
+    assert_eq!(fs::read(&blob_path).unwrap(), payload);
+    let synced_after_retry = cas_test_hooks::take_cas_ancestor_sync_dirs();
+    assert_eq!(
+        synced_after_retry,
+        vec![run_dir.clone(), blobs_dir.clone(), cas_dir.clone()],
+        "retry must establish durability across the full CAS ancestor chain"
+    );
+
+    // 2. Also prove the case where BOTH `blobs/` and `blobs/sha256/` already exist (e.g. second
+    //    ancestor sync failed on `blobs/sha256/` creation, leaving both dirs visible, OR retrying
+    //    a verified-existing CAS blob): full ancestor chain durability still runs before Ok.
+    let _ = cas_test_hooks::take_cas_ancestor_sync_dirs();
+    let existing_path = write_once_cas_blob(&run_dir, &digest, payload)
+        .expect("verified-existing retry must succeed");
+    assert_eq!(existing_path, blob_path);
+    let synced_existing = cas_test_hooks::take_cas_ancestor_sync_dirs();
+    assert_eq!(
+        synced_existing,
+        vec![run_dir.clone(), blobs_dir.clone(), cas_dir.clone()],
+        "verified-existing completion must also establish full CAS ancestor chain durability"
     );
 
     let _ = fs::remove_dir_all(&base);

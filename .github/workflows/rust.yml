@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rust: [stable, "1.85"]
+        rust: [stable, "1.85.0"]
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
@@ -67,8 +67,8 @@ jobs:
         if: matrix.rust == 'stable'
         run: cargo test --doc --workspace --locked
 
-      - name: Check (MSRV 1.85 full workspace & portable no_std crates)
-        if: matrix.rust == '1.85'
+      - name: Check (MSRV 1.85.0 full workspace & portable no_std crates)
+        if: matrix.rust == '1.85.0'
         run: |
           cargo check --workspace --all-targets --all-features --locked
           cargo build -p swarm-torch-core --lib --verbose --locked
@@ -147,23 +147,18 @@ jobs:
           cargo install --locked cargo-audit --version 0.22.1
           cargo install --locked cargo-vet --version 0.10.2
 
-      - name: Enforce exemption rationale policy (PR)
+      - name: Enforce exemption rationale policy (PR, parsed-TOML REV-17)
         if: github.event_name == 'pull_request'
         shell: bash
         env:
           BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-          BASE_SHA="$(git merge-base HEAD "origin/${BASE_REF}")"
-          ADDED_EXEMPTIONS="$(git diff --unified=0 "${BASE_SHA}...HEAD" -- supply-chain/config.toml | grep -E '^\+\[\[exemptions\.' || true)"
-          if [[ -n "${ADDED_EXEMPTIONS}" ]]; then
-            if ! git diff --name-only "${BASE_SHA}...HEAD" | grep -Eq '^supply-chain/exemption-rationale\.md$'; then
-              echo "New cargo-vet exemptions detected in supply-chain/config.toml."
-              echo "You must update supply-chain/exemption-rationale.md with explicit rationale entries."
-              exit 1
-            fi
-          fi
+          python3 .github/scripts/check_pr_exemption_diff.py \
+            --base-ref "${BASE_REF}" \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "HEAD"
 
       - name: cargo deny root workspace (blocking, all-features, locked)
         run: cargo deny --all-features --locked check
@@ -253,6 +248,9 @@ jobs:
 
       - name: Run native artifact-security qualification lane (${{ matrix.lane_id }})
         shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           ${{ matrix.python }} .github/scripts/run-artifact-security-lane.py \
             --lane-id "${{ matrix.lane_id }}" \
@@ -283,6 +281,9 @@ jobs:
 
       - name: Cross-target compilation & lint gate (compile-only, distinct from native runtime)
         shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/receipts"
@@ -294,14 +295,27 @@ jobs:
             status="fail"
           fi
           python3 - "${RUNNER_TEMP}/receipts/cross-compile-linux.json" "${status}" <<'PY'
-          import json, subprocess, sys
+          import json, os, subprocess, sys
           out_path, status = sys.argv[1], sys.argv[2]
           rustc_vv = subprocess.check_output(["rustc", "-vV"], text=True).strip()
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          tree_sha = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
           receipt = {
               "schema": "swarmtorch.ci.artifact_security_receipt.v1",
               "qualification_kind": "cross_target_compile_only",
               "lane_id": "cross-compile-linux",
               "status": status,
+              "git": {
+                  "head_sha": head_sha,
+                  "tree_sha": tree_sha,
+                  "github_sha": os.environ.get("GITHUB_SHA", ""),
+                  "pr_head_sha": os.environ.get("PR_HEAD_SHA", ""),
+                  "pr_base_sha": os.environ.get("PR_BASE_SHA", ""),
+              },
+              "workflow": {
+                  "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                  "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              },
               "targets": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
               "compiler": {"rustc_vv": rustc_vv},
           }
@@ -339,9 +353,21 @@ jobs:
         env:
           MATRIX_JOB_RESULT: ${{ needs.artifact_security_matrix.result }}
           CROSS_JOB_RESULT: ${{ needs.artifact_cross_compile_gate.result }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          EXPECTED_HEAD_SHA="$(git rev-parse HEAD)"
+          EXPECTED_TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
+          python3 .github/scripts/test-artifact-security-gate.py
           python3 .github/scripts/verify-artifact-security-gate.py \
-            --receipt-dir "${RUNNER_TEMP}/all-receipts"
+            --receipt-dir "${RUNNER_TEMP}/all-receipts" \
+            --expected-head-sha "${EXPECTED_HEAD_SHA}" \
+            --expected-tree-sha "${EXPECTED_TREE_SHA}" \
+            --expected-github-sha "${GITHUB_SHA}" \
+            --expected-pr-head-sha "${PR_HEAD_SHA}" \
+            --expected-pr-base-sha "${PR_BASE_SHA}" \
+            --expected-run-id "${GITHUB_RUN_ID}" \
+            --expected-run-attempt "${GITHUB_RUN_ATTEMPT}"
 
   embedded_targets:
     runs-on: ubuntu-latest

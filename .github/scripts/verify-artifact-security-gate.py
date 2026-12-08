@@ -12,9 +12,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 EXPECTED_SCHEMA = "swarmtorch.ci.artifact_security_receipt.v1"
@@ -52,6 +56,8 @@ COMMON_MANDATORY_TESTS = {
     "artifacts::tests::t_rev03_rtos_unsupported_capability_fails_closed",
     "artifacts::tests::t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias",
     "artifacts::tests::t_rev08_strict_portable_ascii_paths_and_unicode_logical_metadata",
+    "artifacts::tests::t_rev19_cas_writer_enforces_single_artifact_limit_before_publish",
+    "artifacts::tests::t_rev05_cas_ancestor_dir_sync_failure_retry_establishes_full_chain_durability",
 }
 
 UNIX_MANDATORY_TESTS = COMMON_MANDATORY_TESTS | {
@@ -82,6 +88,15 @@ def require_int(value: Any, label: str, errors: list[str]) -> int:
     return value
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON object member: {k!r}")
+        obj[k] = v
+    return obj
+
+
 def load_receipts(receipt_dir: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
     receipts: dict[str, dict[str, Any]] = {}
     load_errors: list[str] = []
@@ -90,7 +105,10 @@ def load_receipts(receipt_dir: Path) -> tuple[dict[str, dict[str, Any]], list[st
         return receipts, load_errors
     for path in sorted(receipt_dir.rglob("*.json")):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
         except Exception as exc:
             load_errors.append(f"failed to parse JSON receipt {path.name}: {exc}")
             continue
@@ -110,17 +128,169 @@ def load_receipts(receipt_dir: Path) -> tuple[dict[str, dict[str, Any]], list[st
     return receipts, load_errors
 
 
+def validate_receipt_git_identity(
+    lane_id: str,
+    receipt: dict[str, Any],
+    expected_head_sha: str,
+    expected_tree_sha: str,
+    expected_github_sha: str,
+    expected_pr_head_sha: str,
+    expected_pr_base_sha: str,
+    require_empty_pr_shas: bool,
+    expected_run_id: str,
+    expected_run_attempt: str,
+    seen_tree_shas: set[str],
+    errors: list[str],
+) -> None:
+    git_obj = receipt.get("git")
+    if not isinstance(git_obj, dict):
+        errors.append(f"{lane_id}: missing git identity object (REV-09 receipt SHA binding)")
+    else:
+        head_sha = git_obj.get("head_sha")
+        tree_sha = git_obj.get("tree_sha")
+        if not isinstance(head_sha, str) or not SHA40_RE.match(head_sha):
+            errors.append(f"{lane_id}: invalid git.head_sha ({head_sha!r})")
+        elif expected_head_sha and head_sha != expected_head_sha:
+            errors.append(
+                f"{lane_id}: stale/mismatched git.head_sha {head_sha} != expected {expected_head_sha}"
+            )
+        if not isinstance(tree_sha, str) or not SHA40_RE.match(tree_sha):
+            errors.append(f"{lane_id}: invalid git.tree_sha ({tree_sha!r})")
+        else:
+            seen_tree_shas.add(tree_sha)
+            if expected_tree_sha and tree_sha != expected_tree_sha:
+                errors.append(
+                    f"{lane_id}: stale/mismatched git.tree_sha {tree_sha} != expected {expected_tree_sha}"
+                )
+        if expected_github_sha:
+            gh_sha = git_obj.get("github_sha")
+            if gh_sha != expected_github_sha:
+                errors.append(
+                    f"{lane_id}: mismatched git.github_sha {gh_sha!r} != expected {expected_github_sha!r}"
+                )
+        if expected_pr_head_sha:
+            pr_head_sha = git_obj.get("pr_head_sha")
+            if pr_head_sha != expected_pr_head_sha:
+                errors.append(
+                    f"{lane_id}: mismatched git.pr_head_sha {pr_head_sha!r} != expected {expected_pr_head_sha!r}"
+                )
+        elif require_empty_pr_shas:
+            pr_head_sha = git_obj.get("pr_head_sha")
+            if pr_head_sha != "":
+                errors.append(
+                    f"{lane_id}: non-PR event expected empty git.pr_head_sha, got {pr_head_sha!r}"
+                )
+        if expected_pr_base_sha:
+            pr_base_sha = git_obj.get("pr_base_sha")
+            if pr_base_sha != expected_pr_base_sha:
+                errors.append(
+                    f"{lane_id}: mismatched git.pr_base_sha {pr_base_sha!r} != expected {expected_pr_base_sha!r}"
+                )
+        elif require_empty_pr_shas:
+            pr_base_sha = git_obj.get("pr_base_sha")
+            if pr_base_sha != "":
+                errors.append(
+                    f"{lane_id}: non-PR event expected empty git.pr_base_sha, got {pr_base_sha!r}"
+                )
+
+    wf_obj = receipt.get("workflow")
+    if not isinstance(wf_obj, dict):
+        errors.append(f"{lane_id}: missing workflow identity object (REV-09 run/attempt binding)")
+    else:
+        if expected_run_id:
+            r_id = wf_obj.get("run_id")
+            if r_id != expected_run_id:
+                errors.append(
+                    f"{lane_id}: stale/cross-run workflow.run_id {r_id!r} != expected {expected_run_id!r}"
+                )
+        if expected_run_attempt:
+            r_att = wf_obj.get("run_attempt")
+            if r_att != expected_run_attempt:
+                errors.append(
+                    f"{lane_id}: stale workflow.run_attempt {r_att!r} != expected {expected_run_attempt!r}"
+                )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify aggregate multi-OS artifact security receipts")
     parser.add_argument("--receipt-dir", required=True)
+    parser.add_argument("--expected-head-sha", default=os.environ.get("EXPECTED_HEAD_SHA", ""))
+    parser.add_argument("--expected-tree-sha", default=os.environ.get("EXPECTED_TREE_SHA", ""))
+    parser.add_argument("--expected-github-sha", default=os.environ.get("GITHUB_SHA", ""))
+    parser.add_argument("--expected-pr-head-sha", default=os.environ.get("PR_HEAD_SHA", ""))
+    parser.add_argument("--expected-pr-base-sha", default=os.environ.get("PR_BASE_SHA", ""))
+    parser.add_argument("--expected-run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
+    parser.add_argument("--expected-run-attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
     args = parser.parse_args()
 
-    receipts, errors = load_receipts(Path(args.receipt_dir))
+    expected_head_sha = args.expected_head_sha.strip()
+    expected_tree_sha = args.expected_tree_sha.strip()
+    expected_github_sha = args.expected_github_sha.strip()
+    expected_pr_head_sha = args.expected_pr_head_sha.strip()
+    expected_pr_base_sha = args.expected_pr_base_sha.strip()
+    expected_run_id = args.expected_run_id.strip()
+    expected_run_attempt = args.expected_run_attempt.strip()
+    head_was_auto = False
+    if not expected_head_sha:
+        head_was_auto = True
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode == 0:
+            expected_head_sha = proc.stdout.strip()
+    if not expected_tree_sha and head_was_auto:
+        proc_tree = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc_tree.returncode == 0:
+            expected_tree_sha = proc_tree.stdout.strip()
 
-    # Optional upstream GitHub Actions job-result verification (prevents post-upload failures slipping through)
+    in_github_actions = os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+    github_event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+    require_empty_pr_shas = in_github_actions and github_event_name != "pull_request"
+
+    receipts, errors = load_receipts(Path(args.receipt_dir))
+    if not SHA40_RE.match(expected_head_sha):
+        errors.append(
+            f"unable to determine valid 40-char expected git HEAD SHA (got {expected_head_sha!r})"
+        )
+    if expected_tree_sha and not SHA40_RE.match(expected_tree_sha):
+        errors.append(f"invalid --expected-tree-sha value ({expected_tree_sha!r})")
+    for flag_label, sha_val in (
+        ("--expected-github-sha", expected_github_sha),
+        ("--expected-pr-head-sha", expected_pr_head_sha),
+        ("--expected-pr-base-sha", expected_pr_base_sha),
+    ):
+        if sha_val and not SHA40_RE.match(sha_val):
+            errors.append(f"invalid {flag_label} value ({sha_val!r})")
+    if in_github_actions:
+        if not expected_tree_sha:
+            errors.append("GITHUB_ACTIONS=true requires non-empty --expected-tree-sha")
+        if not expected_github_sha:
+            errors.append("GITHUB_ACTIONS=true requires non-empty --expected-github-sha")
+        if not expected_run_id:
+            errors.append("GITHUB_ACTIONS=true requires non-empty --expected-run-id")
+        if not expected_run_attempt:
+            errors.append("GITHUB_ACTIONS=true requires non-empty --expected-run-attempt")
+        if github_event_name == "pull_request":
+            if not expected_pr_head_sha:
+                errors.append("GITHUB_EVENT_NAME=pull_request requires non-empty --expected-pr-head-sha")
+            if not expected_pr_base_sha:
+                errors.append("GITHUB_EVENT_NAME=pull_request requires non-empty --expected-pr-base-sha")
+    seen_tree_shas: set[str] = set()
+
+    # Upstream GitHub Actions job-result verification (prevents post-upload failures or dropped env bindings slipping through)
     for env_key in ("MATRIX_JOB_RESULT", "CROSS_JOB_RESULT"):
         val = os.environ.get(env_key)
-        if val is not None and val != "success":
+        if in_github_actions and (val is None or not val.strip()):
+            errors.append(f"GITHUB_ACTIONS=true requires {env_key}='success' (got {val!r})")
+        elif val is not None and val != "success":
             errors.append(f"upstream workflow job {env_key} concluded '{val}' (expected 'success')")
 
     native_rows: list[str] = []
@@ -144,6 +314,21 @@ def main() -> int:
         status = r.get("status")
         if status != "pass":
             errors.append(f"{lane_id}: lane status is {status!r}")
+
+        validate_receipt_git_identity(
+            lane_id,
+            r,
+            expected_head_sha,
+            expected_tree_sha,
+            expected_github_sha,
+            expected_pr_head_sha,
+            expected_pr_base_sha,
+            require_empty_pr_shas,
+            expected_run_id,
+            expected_run_attempt,
+            seen_tree_shas,
+            errors,
+        )
 
         build_rc = require_int(r.get("build_exit_code"), f"{lane_id}.build_exit_code", errors)
         if build_rc != 0:
@@ -342,6 +527,20 @@ def main() -> int:
             errors.append(f"{lane_id}: expected qualification_kind='cross_target_compile_only', got {kind!r}")
         if status != "pass":
             errors.append(f"{lane_id}: cross-target compilation gate failed")
+        validate_receipt_git_identity(
+            lane_id,
+            r,
+            expected_head_sha,
+            expected_tree_sha,
+            expected_github_sha,
+            expected_pr_head_sha,
+            expected_pr_base_sha,
+            require_empty_pr_shas,
+            expected_run_id,
+            expected_run_attempt,
+            seen_tree_shas,
+            errors,
+        )
         if (
             not isinstance(targets, list)
             or not all(isinstance(t, str) for t in targets)
@@ -355,8 +554,18 @@ def main() -> int:
             target_str = ", ".join(str(t) for t in targets)
         cross_rows.append(f"| `{lane_id}` | `{status}` | `{target_str}` | `{kind}` (NOT native runtime) |")
 
+    if len(seen_tree_shas) > 1:
+        errors.append(
+            f"receipts disagree on git.tree_sha across lanes: {sorted(seen_tree_shas)}"
+        )
+
+    pr_note = f", `pr_head_sha={expected_pr_head_sha}`" if expected_pr_head_sha else ""
+    tree_note = next(iter(seen_tree_shas)) if len(seen_tree_shas) == 1 else "mismatch/missing"
     md_lines = [
         "## Aggregate Artifact-Security Qualification Gate (`REV-09`)",
+        "",
+        f"- **Tested Git Identity:** `head_sha={expected_head_sha}`, `tree_sha={tree_note}`{pr_note}",
+        "- **Platform-Gated Test Inventory Note:** Windows executes `+2` net `artifacts::tests` cases relative to Unix (`4` Windows-only vs `2` Unix-only tests: drive-prefix, verbatim-prefix, Windows symlink escape, and Windows restricted-ACL/read-only no-clobber vs Unix symlink escape and Unix umask creation-mode); per-OS mandatory capability execution is enforced rather than raw cross-OS count equality.",
         "",
         "### 1. Native Runtime Qualification Matrix (Real OS/Filesystem Execution)",
         "| Lane | Status | Runner | Compiler | Filesystem Capabilities | Kind | Passed | Failed | Ignored | Mandatory Checks |",

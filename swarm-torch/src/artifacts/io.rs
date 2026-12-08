@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 #[cfg(test)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -49,9 +49,11 @@ static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static TEST_CAS_PUBLISH_FAULT: Cell<Option<io::ErrorKind>> = const { Cell::new(None) };
     static TEST_CAS_DIR_SYNC_FAULT: Cell<bool> = const { Cell::new(false) };
+    static TEST_ENSURE_DIR_SYNC_FAULT: Cell<bool> = const { Cell::new(false) };
     static TEST_CAS_BYPASS_EXISTENCE_FAST_PATH: Cell<bool> = const { Cell::new(false) };
     static TEST_CAS_EXISTING_SYNC_COUNT: Cell<usize> = const { Cell::new(0) };
     static TEST_ENSURE_DIR_SYNC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static TEST_CAS_ANCESTOR_SYNC_DIRS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Role-specific hard-link enforcement policy (`REV-03`).
@@ -1444,6 +1446,17 @@ pub(crate) fn sha256_and_stats_confined(
 ) -> io::Result<([u8; 32], OpenedFileStats)> {
     let (mut file, stats, full) =
         open_confined_regular_read_with_stats(root, rel, canonical_root, policy)?;
+    if stats.len > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "artifact {} size {} exceeds maximum {} bytes",
+                full.display(),
+                stats.len,
+                MAX_SINGLE_ARTIFACT_BYTES
+            ),
+        ));
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     let mut hashed_len: u64 = 0;
@@ -1456,6 +1469,16 @@ pub(crate) fn sha256_and_stats_confined(
         hashed_len = hashed_len.checked_add(n as u64).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "file byte count overflow")
         })?;
+        if hashed_len > MAX_SINGLE_ARTIFACT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "artifact {} exceeded maximum {} bytes during hashing",
+                    full.display(),
+                    MAX_SINGLE_ARTIFACT_BYTES
+                ),
+            ));
+        }
     }
     if hashed_len != stats.len {
         return Err(io::Error::new(
@@ -1520,7 +1543,14 @@ pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 
 fn sync_parent_dir_for_created_dir(created_dir: &Path) -> io::Result<()> {
     #[cfg(test)]
-    TEST_ENSURE_DIR_SYNC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+    {
+        if TEST_ENSURE_DIR_SYNC_FAULT.with(|f| f.replace(false)) {
+            return Err(io::Error::other(
+                "injected ancestor directory creation parent-sync failure",
+            ));
+        }
+        TEST_ENSURE_DIR_SYNC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+    }
     sync_parent_dir(created_dir)
 }
 
@@ -1535,6 +1565,41 @@ fn sync_parent_dir_cas(blob_path: &Path) -> io::Result<()> {
         }
     }
     sync_parent_dir(blob_path)
+}
+
+/// Synchronize the full bounded CAS directory ancestor chain (`run_dir` -> `run_dir/blobs` ->
+/// `run_dir/blobs/sha256`) at the durable CAS publication and verified-existing recovery boundary
+/// (`REV-05`).
+///
+/// Guarantees that if an earlier call created `blobs/` or `blobs/sha256/` and then failed its
+/// parent-directory sync (leaving the directory visible on disk so a retry enters
+/// `ensure_dir_confined`'s existing-directory branch), the retry STILL establishes full ancestor
+/// directory durability before reporting `Ok`.
+fn sync_cas_ancestor_chain_durability(run_dir: &Path, blob_path: &Path) -> io::Result<()> {
+    let blobs_dir = run_dir.join("blobs");
+    let cas_dir = blobs_dir.join("sha256");
+
+    // 1. Sync `run_dir` (parent of `blobs/`).
+    sync_parent_dir(&blobs_dir)?;
+    #[cfg(test)]
+    if let Some(p) = blobs_dir.parent() {
+        TEST_CAS_ANCESTOR_SYNC_DIRS.with(|v| v.borrow_mut().push(p.to_path_buf()));
+    }
+
+    // 2. Sync `run_dir/blobs` (parent of `blobs/sha256/`).
+    sync_parent_dir(&cas_dir)?;
+    #[cfg(test)]
+    if let Some(p) = cas_dir.parent() {
+        TEST_CAS_ANCESTOR_SYNC_DIRS.with(|v| v.borrow_mut().push(p.to_path_buf()));
+    }
+
+    // 3. Sync `run_dir/blobs/sha256` (parent of `<hex>`), preserving the post-publish fault hook.
+    sync_parent_dir_cas(blob_path)?;
+    #[cfg(test)]
+    if let Some(p) = blob_path.parent() {
+        TEST_CAS_ANCESTOR_SYNC_DIRS.with(|v| v.borrow_mut().push(p.to_path_buf()));
+    }
+    Ok(())
 }
 
 /// RAII ownership guard for a staging file created exclusively via `create_new(true)` (`REV-06`).
@@ -1669,18 +1734,35 @@ fn verify_and_sync_existing_cas_blob(
     expected_sha256: &[u8; 32],
     hex_digest: &str,
 ) -> io::Result<()> {
+    if expected_len > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "CAS blob {hex_digest} expected size {expected_len} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes"
+            ),
+        ));
+    }
     let (file, stats, full) = open_confined_regular_read_with_stats(
         run_dir,
         blob_rel,
         None,
         HardLinkPolicy::AllowF4cCasLifecycle,
     )?;
+    if stats.len > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "existing CAS blob {hex_digest} size {} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes",
+                stats.len
+            ),
+        ));
+    }
     let disk_sha = hash_and_verify_len_from_file_ref(
         &file,
         stats.len,
         &full,
         expected_len,
-        expected_len.max(MAX_SINGLE_ARTIFACT_BYTES),
+        MAX_SINGLE_ARTIFACT_BYTES,
     )?;
     if &disk_sha != expected_sha256 {
         return Err(io::Error::new(
@@ -1720,9 +1802,10 @@ fn verify_and_sync_existing_cas_blob(
     #[cfg(test)]
     TEST_CAS_EXISTING_SYNC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
 
-    // Common durability completion: sync the CAS parent directory on POSIX (documented no-op on
-    // Windows) after verifying and syncing the existing object (`F4-C` Point 3, `REV-05`).
-    sync_parent_dir_cas(&full)?;
+    // Common durability completion: sync the full bounded CAS ancestor chain (`run_dir`,
+    // `run_dir/blobs`, `run_dir/blobs/sha256`) on POSIX (documented no-op on Windows) after
+    // verifying and syncing the existing object (`F4-C` Point 3, `REV-05`).
+    sync_cas_ancestor_chain_durability(run_dir, &full)?;
     Ok(())
 }
 
@@ -1757,8 +1840,8 @@ fn persist_cas_temp_path(
 /// - On `AlreadyExists` (either before staging or under concurrent publication), cleans up ONLY
 ///   this call's owned staging file (`REV-06`) and routes through
 ///   `verify_and_sync_existing_cas_blob` (confined regular-file read, exact byte length + SHA-256
-///   verification, file-content `sync_all()`, and common `sync_parent_dir_cas` completion).
-/// - If publication succeeds and `sync_parent_dir_cas` fails, retains the published blob on disk
+///   verification, file-content `sync_all()`, and common `sync_cas_ancestor_chain_durability` completion).
+/// - If publication succeeds and `sync_cas_ancestor_chain_durability` fails, retains the published blob on disk
 ///   (never deleting a potentially observed CAS object as rollback) and returns `Err`.
 /// - **Platform & threat-model honesty (`F4-C` Points 5–6):** Wave 17 assumes administrator-owned
 ///   non-adversarial CAS ancestor directories. On Windows, `sync_parent_dir` is a documented
@@ -1770,6 +1853,20 @@ pub(crate) fn write_once_cas_blob(
     expected_sha256: &[u8; 32],
     bytes: &[u8],
 ) -> io::Result<PathBuf> {
+    let expected_len = u64::try_from(bytes.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CAS blob byte size exceeds u64 range",
+        )
+    })?;
+    if expected_len > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "CAS blob size {expected_len} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes"
+            ),
+        ));
+    }
     let actual_digest = Sha256::digest(bytes);
     if actual_digest.as_slice() != expected_sha256 {
         return Err(io::Error::new(
@@ -1779,7 +1876,6 @@ pub(crate) fn write_once_cas_blob(
     }
 
     let hex_digest = hex_lower(expected_sha256);
-    let expected_len = bytes.len() as u64;
     let cas_dir = ensure_dir_confined(run_dir, Path::new("blobs/sha256"))?;
     let blob_rel = Path::new("blobs").join("sha256").join(&hex_digest);
     let blob_path = cas_dir.join(&hex_digest);
@@ -1830,9 +1926,10 @@ pub(crate) fn write_once_cas_blob(
     let temp_path = tmp.into_temp_path();
     match persist_cas_temp_path(temp_path, &blob_path) {
         Ok(()) => {
-            // If parent-dir sync fails after publication succeeded, retain the published blob and
-            // return `Err` so retry completes durability idempotently (`F4-C` Point 3).
-            sync_parent_dir_cas(&blob_path)?;
+            // If ancestor or parent-dir sync fails after publication succeeded, retain the
+            // published blob and return `Err` so retry completes durability idempotently
+            // (`F4-C` Point 3, `REV-05`).
+            sync_cas_ancestor_chain_durability(run_dir, &blob_path)?;
             Ok(blob_path)
         }
         Err(persist_err) if persist_err.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -2036,10 +2133,12 @@ pub(crate) fn parse_finite_json_number_str(raw: &str) -> Option<serde_json::Numb
 #[cfg(test)]
 pub(crate) mod cas_test_hooks {
     use super::{
-        TEST_CAS_BYPASS_EXISTENCE_FAST_PATH, TEST_CAS_DIR_SYNC_FAULT, TEST_CAS_EXISTING_SYNC_COUNT,
-        TEST_CAS_PUBLISH_FAULT, TEST_ENSURE_DIR_SYNC_COUNT,
+        TEST_CAS_ANCESTOR_SYNC_DIRS, TEST_CAS_BYPASS_EXISTENCE_FAST_PATH, TEST_CAS_DIR_SYNC_FAULT,
+        TEST_CAS_EXISTING_SYNC_COUNT, TEST_CAS_PUBLISH_FAULT, TEST_ENSURE_DIR_SYNC_COUNT,
+        TEST_ENSURE_DIR_SYNC_FAULT,
     };
     use std::io;
+    use std::path::PathBuf;
 
     pub(crate) struct CasTestHookResetGuard;
 
@@ -2047,6 +2146,7 @@ pub(crate) mod cas_test_hooks {
         fn drop(&mut self) {
             TEST_CAS_PUBLISH_FAULT.with(|f| f.set(None));
             TEST_CAS_DIR_SYNC_FAULT.with(|f| f.set(false));
+            TEST_ENSURE_DIR_SYNC_FAULT.with(|f| f.set(false));
             TEST_CAS_BYPASS_EXISTENCE_FAST_PATH.with(|f| f.set(false));
         }
     }
@@ -2058,6 +2158,11 @@ pub(crate) mod cas_test_hooks {
 
     pub(crate) fn arm_next_dir_sync_fault() -> CasTestHookResetGuard {
         TEST_CAS_DIR_SYNC_FAULT.with(|f| f.set(true));
+        CasTestHookResetGuard
+    }
+
+    pub(crate) fn arm_next_ensure_dir_sync_fault() -> CasTestHookResetGuard {
+        TEST_ENSURE_DIR_SYNC_FAULT.with(|f| f.set(true));
         CasTestHookResetGuard
     }
 
@@ -2080,5 +2185,9 @@ pub(crate) mod cas_test_hooks {
 
     pub(crate) fn ensure_dir_sync_count() -> usize {
         TEST_ENSURE_DIR_SYNC_COUNT.with(|c| c.get())
+    }
+
+    pub(crate) fn take_cas_ancestor_sync_dirs() -> Vec<PathBuf> {
+        TEST_CAS_ANCESTOR_SYNC_DIRS.with(|v| std::mem::take(&mut *v.borrow_mut()))
     }
 }

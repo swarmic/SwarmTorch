@@ -270,10 +270,18 @@ def main() -> int:
 
     _, rustc_vv = run_capture(["rustc", "-vV"])
     _, cargo_ver = run_capture(["cargo", "--version"])
+    head_rc, head_out = run_capture(["git", "rev-parse", "HEAD"])
+    tree_rc, tree_out = run_capture(["git", "rev-parse", "HEAD^{tree}"])
+    git_head_sha = head_out.strip() if head_rc == 0 else ""
+    git_tree_sha = tree_out.strip() if tree_rc == 0 else ""
     fs_caps, notes = probe_filesystem_capabilities(lane_id)
 
     # Mandatory platform filesystem capability invariants
     cap_failures: list[str] = []
+    if head_rc != 0 or len(git_head_sha) != 40:
+        cap_failures.append(f"failed to resolve 40-char git HEAD SHA (rc={head_rc}, out={git_head_sha!r})")
+    if tree_rc != 0 or len(git_tree_sha) != 40:
+        cap_failures.append(f"failed to resolve 40-char git HEAD^{{tree}} SHA (rc={tree_rc}, out={git_tree_sha!r})")
     if platform.system() == "Windows":
         if fs_caps["ntfs_junction"] != "supported":
             cap_failures.append(f"ntfs_junction must be supported on Windows (got {fs_caps['ntfs_junction']})")
@@ -352,6 +360,8 @@ def main() -> int:
         "artifacts::tests::t_rev03_rtos_unsupported_capability_fails_closed",
         "artifacts::tests::t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias",
         "artifacts::tests::t_rev08_strict_portable_ascii_paths_and_unicode_logical_metadata",
+        "artifacts::tests::t_rev19_cas_writer_enforces_single_artifact_limit_before_publish",
+        "artifacts::tests::t_rev05_cas_ancestor_dir_sync_failure_retry_establishes_full_chain_durability",
     ]
     if platform.system() == "Windows":
         mandatory_tests.extend(
@@ -434,6 +444,17 @@ def main() -> int:
         "lane_id": lane_id,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "status": status,
+        "git": {
+            "head_sha": git_head_sha,
+            "tree_sha": git_tree_sha,
+            "github_sha": os.environ.get("GITHUB_SHA", ""),
+            "pr_head_sha": os.environ.get("PR_HEAD_SHA", ""),
+            "pr_base_sha": os.environ.get("PR_BASE_SHA", ""),
+        },
+        "workflow": {
+            "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+            "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        },
         "runner": {
             "os": platform.system(),
             "release": platform.release(),
@@ -483,6 +504,10 @@ def main() -> int:
         with open(summary_file, "a", encoding="utf-8") as fh:
             fh.write(f"### Native Artifact-Security Runtime Receipt (`{lane_id}`)\n")
             fh.write(f"- **Qualification Kind:** `native_runtime` (Status: `{status}`)\n")
+            pr_head_disp = receipt["git"]["pr_head_sha"] or "<n/a>"
+            fh.write(
+                f"- **Git Identity:** `head_sha={git_head_sha}` (`tree_sha={git_tree_sha}`, `pr_head_sha={pr_head_disp}`)\n"
+            )
             fh.write(
                 f"- **Runner:** `{receipt['runner']['os']} {receipt['runner']['release']} ({receipt['runner']['machine']})` "
                 f"(GitHub: `{receipt['runner']['github_runner_os']}/{receipt['runner']['github_runner_arch']}`)\n"

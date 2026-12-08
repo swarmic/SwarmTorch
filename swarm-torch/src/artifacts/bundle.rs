@@ -26,23 +26,35 @@ use super::cas::{
 };
 use super::dp_ledger::DP_LEDGER_REL_PATH;
 use super::io::{
-    append_ndjson_with_policy, atomic_write, collect_files_recursive, decode_hex_exact,
-    ensure_file, hex_lower, open_regular_no_symlink, parse_json_slice, parse_ndjson_slice_bounded,
-    path_is_present_no_symlink, read_and_hash_bounded, read_bytes_bounded, read_json,
-    reject_if_symlink, rel_path_string, sha256_file, sync_parent_dir, write_json_pretty_atomic,
-    DurabilityPolicyV1, MAX_MANIFEST_BYTES, MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES,
-    MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
+    append_ndjson_confined, atomic_write_confined, collect_files_recursive, decode_hex_exact,
+    ensure_dir_confined, ensure_file_confined, hard_link_policy_for_rel_path,
+    has_symlink_or_reparse_along, hex_lower, is_portable_ascii_segment_byte,
+    is_reserved_staging_folded_segments, open_confined_regular_read_with_stats,
+    open_confined_sync_handle, parse_json_slice, parse_json_value_unique_keys,
+    parse_ndjson_slice_bounded, path_is_present_confined, path_is_present_no_symlink,
+    read_and_hash_bounded_from_file, read_bytes_bounded_confined, read_bytes_bounded_from_file,
+    read_json_confined, reject_if_symlink, rel_path_string, sha256_and_stats_confined,
+    sync_parent_dir, validate_bundle_root, write_json_pretty_atomic_confined, DurabilityPolicyV1,
+    FileObjectIdentityV1, OpenedFileStats, MAX_MANIFEST_BYTES, MAX_MANIFEST_SEGMENT_LEN,
+    MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
 };
-use super::lock::{BundleLockGuard, LockAcquisitionPolicy};
+use super::lock::{BundleLockGuard, LockAcquisitionPolicy, BUNDLE_LOCK_FILE_NAME};
 use super::record_validation_error_to_io;
+use super::schema_check::{validate_json_value_against_schema, MANIFEST_SCHEMA_JSON};
 use super::session::{SnapshotPairCommitV1, SNAPSHOT_PAIR_SCHEMA_V1};
 
 pub const SCHEMA_VERSION_V1: u32 = 1;
+
+/// Bundle-root-relative path of the bundle manifest. Only this exact path is excluded from
+/// manifest entry hashing; nested `.../manifest.json` artifacts are ordinary hashed entries
+/// (`M-06`).
+pub(crate) const MANIFEST_REL_PATH: &str = "manifest.json";
 
 /// Domain-separated Ed25519 signature block for `manifest.json` (`ADR-0023` §3.1, `W10-02`).
 ///
 /// Signs `"swarmtorch.manifest.sig.v1" || u32_le(schema_version) || run_id_raw_16_bytes || u64_le(signed_unix_nanos) || entries_hash`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestSignatureV1 {
     /// Signer's Ed25519 verifying key (64 lowercase hex chars = 32 bytes).
     pub signer_public_key: String,
@@ -55,7 +67,11 @@ pub struct ManifestSignatureV1 {
 }
 
 /// Top-level `manifest.json` contract (`ADR-0016`, `ADR-0023` §3.1).
+///
+/// On-disk bytes are decoded only through the canonical validating parser, which rejects
+/// duplicate keys and unknown fields before typed decoding (`M-06`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestV1 {
     pub schema_version: u32,
     pub run_id: RunId,
@@ -67,6 +83,7 @@ pub struct ManifestV1 {
 
 /// Single path-addressed entry in `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestEntryV1 {
     /// Path relative to `runs/<run_id>/`.
     pub path: String,
@@ -149,6 +166,7 @@ pub struct VerifiedBundleV1 {
     run_dir: PathBuf,
     run_id: RunId,
     manifest: ManifestV1,
+    manifest_bytes: Vec<u8>,
     status: VerificationStatus,
     files: BTreeMap<String, Vec<u8>>,
 }
@@ -167,6 +185,12 @@ impl VerifiedBundleV1 {
     /// Verified [`ManifestV1`].
     pub const fn manifest(&self) -> &ManifestV1 {
         &self.manifest
+    }
+
+    /// Original size-bounded `manifest.json` bytes that [`Self::manifest`] was decoded from by the
+    /// canonical validating parser (`M-06`).
+    pub fn manifest_bytes(&self) -> &[u8] {
+        &self.manifest_bytes
     }
 
     /// Verification status (`VerifiedStrict` vs. `UnverifiedLegacyPermissive`).
@@ -201,6 +225,44 @@ impl VerifiedBundleV1 {
     pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.files
     }
+}
+
+/// Canonical validating parser for original `manifest.json` bytes (`M-06`).
+///
+/// Every manifest reader ([`RunArtifactBundle::verify_and_load`] and both the active and archived
+/// branches of [`RunArtifactBundle::verify_committed_head`]) and the manifest writer's pre-commit
+/// self-check route through this function. Before any typed decode it bounds `raw` by
+/// [`MAX_MANIFEST_BYTES`], rejects duplicate object keys at every depth, and validates the
+/// original-byte JSON tree against the embedded `manifest.schema.json` (`additionalProperties:
+/// false` at the top level, on each entry, and on the signature object), so unknown fields and
+/// non-object encodings that `serde` derive would otherwise accept fail closed. The `ManifestV1`
+/// wire format and `schema_version` are unchanged.
+pub(crate) fn parse_manifest_v1_bytes(raw: &[u8]) -> io::Result<ManifestV1> {
+    let len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    if len > MAX_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest.json size {len} exceeds maximum {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    let tree = parse_json_value_unique_keys(raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid manifest.json: {e}"),
+        )
+    })?;
+    validate_json_value_against_schema(&tree, MANIFEST_SCHEMA_JSON).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid manifest.json: {e}"),
+        )
+    })?;
+    <ManifestV1 as serde::Deserialize>::deserialize(&tree).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid manifest.json: {e}"),
+        )
+    })
 }
 
 /// Compute the canonical SHA-256 `entries_hash` over sorted [`ManifestEntryV1`] items.
@@ -301,7 +363,8 @@ impl RunArtifactBundle {
     /// Open an existing bundle directory (`runs/<run_id>/...`) by reading `run.json`.
     pub fn open(run_dir: impl AsRef<Path>) -> io::Result<Self> {
         let run_dir = run_dir.as_ref().to_path_buf();
-        let run_file: RunFileV1 = read_json(&run_dir.join("run.json"))?;
+        validate_bundle_root(&run_dir)?;
+        let run_file: RunFileV1 = read_json_confined(&run_dir, Path::new("run.json"))?;
         Ok(Self {
             run_dir,
             run_id: run_file.run_id,
@@ -310,6 +373,17 @@ impl RunArtifactBundle {
 
     /// Create a new bundle directory at `<base>/runs/<run_id>/` with baseline v1 files.
     pub fn create(base: impl AsRef<Path>, run_id: RunId) -> io::Result<Self> {
+        Self::create_locked(base, run_id, LockAcquisitionPolicy::FailFast).map(|(bundle, _)| bundle)
+    }
+
+    /// [`Self::create`] that returns the `.bundle.lock` guard taken (per `lock_policy`) before the
+    /// first baseline file is written, so a caller can keep one continuous hold from creation to
+    /// its own ownership with no window for a second writer (`H-03`).
+    pub(crate) fn create_locked(
+        base: impl AsRef<Path>,
+        run_id: RunId,
+        lock_policy: LockAcquisitionPolicy,
+    ) -> io::Result<(Self, BundleLockGuard)> {
         if !run_id.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -317,8 +391,16 @@ impl RunArtifactBundle {
             ));
         }
 
+        let base_path = base.as_ref();
+        reject_if_symlink(base_path)?;
+        if !path_is_present_no_symlink(base_path)? {
+            fs::create_dir_all(base_path)?;
+        }
+        validate_bundle_root(base_path)?;
+
         let run_id_hex = run_id.to_string();
-        let run_dir = base.as_ref().join("runs").join(&run_id_hex);
+        let runs_dir = ensure_dir_confined(base_path, Path::new("runs"))?;
+        let run_dir = runs_dir.join(&run_id_hex);
 
         if path_is_present_no_symlink(&run_dir)? {
             return Err(io::Error::new(
@@ -327,11 +409,12 @@ impl RunArtifactBundle {
             ));
         }
 
-        fs::create_dir_all(run_dir.join("datasets"))?;
-        fs::create_dir_all(run_dir.join("artifacts"))?;
-        fs::create_dir_all(run_dir.join("blobs").join("sha256"))?;
+        let run_dir = ensure_dir_confined(&runs_dir, Path::new(&run_id_hex))?;
+        let _ = ensure_dir_confined(&run_dir, Path::new("datasets"))?;
+        let _ = ensure_dir_confined(&run_dir, Path::new("artifacts"))?;
+        let _ = ensure_dir_confined(&run_dir, Path::new("blobs/sha256"))?;
 
-        let _lock = BundleLockGuard::acquire(&run_dir, LockAcquisitionPolicy::FailFast)?;
+        let lock = BundleLockGuard::acquire(&run_dir, lock_policy)?;
 
         // Baseline JSON files.
         let now = SystemTime::now()
@@ -345,33 +428,37 @@ impl RunArtifactBundle {
             created_unix_nanos,
             swarmtorch_version: env!("CARGO_PKG_VERSION").to_string(),
         };
-        write_json_pretty_atomic(&run_dir.join("run.json"), &run_file)?;
+        write_json_pretty_atomic_confined(&run_dir, Path::new("run.json"), &run_file)?;
 
         let graph = GraphV1 {
             graph_id: Some(run_id.to_string()),
             ..GraphV1::default()
         };
-        write_json_pretty_atomic(&run_dir.join("graph.json"), &graph)?;
+        write_json_pretty_atomic_confined(&run_dir, Path::new("graph.json"), &graph)?;
 
         // DataOps baselines (ADR-0016).
         let registry = DatasetRegistryV1::default();
-        write_json_pretty_atomic(&run_dir.join("datasets").join("registry.json"), &registry)?;
+        write_json_pretty_atomic_confined(
+            &run_dir,
+            Path::new("datasets/registry.json"),
+            &registry,
+        )?;
 
         let lineage = DatasetLineageV1::default();
-        write_json_pretty_atomic(&run_dir.join("datasets").join("lineage.json"), &lineage)?;
+        write_json_pretty_atomic_confined(&run_dir, Path::new("datasets/lineage.json"), &lineage)?;
 
         // NDJSON baselines (empty files are valid).
-        ensure_file(&run_dir.join("spans.ndjson"))?;
-        ensure_file(&run_dir.join("events.ndjson"))?;
-        ensure_file(&run_dir.join("metrics.ndjson"))?;
-        ensure_file(&run_dir.join("datasets").join("materializations.ndjson"))?;
-        ensure_file(&run_dir.join("datasets").join("registry_updates.ndjson"))?;
-        ensure_file(&run_dir.join("datasets").join("lineage_edges.ndjson"))?;
+        ensure_file_confined(&run_dir, Path::new("spans.ndjson"))?;
+        ensure_file_confined(&run_dir, Path::new("events.ndjson"))?;
+        ensure_file_confined(&run_dir, Path::new("metrics.ndjson"))?;
+        ensure_file_confined(&run_dir, Path::new("datasets/materializations.ndjson"))?;
+        ensure_file_confined(&run_dir, Path::new("datasets/registry_updates.ndjson"))?;
+        ensure_file_confined(&run_dir, Path::new("datasets/lineage_edges.ndjson"))?;
 
         let bundle = Self { run_dir, run_id };
         // Emit an initial manifest while holding the lock.
         bundle.finalize_manifest_unlocked(None)?;
-        Ok(bundle)
+        Ok((bundle, lock))
     }
 
     pub fn run_id(&self) -> RunId {
@@ -413,7 +500,7 @@ impl RunArtifactBundle {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         validate_graph_v1(&normalized)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        write_json_pretty_atomic(&self.run_dir.join("graph.json"), &normalized)
+        write_json_pretty_atomic_confined(&self.run_dir, Path::new("graph.json"), &normalized)
     }
 
     pub fn append_span(&self, span: &SpanRecord) -> io::Result<()> {
@@ -426,7 +513,7 @@ impl RunArtifactBundle {
         durability: DurabilityPolicyV1,
     ) -> io::Result<()> {
         validate_span_record(span).map_err(record_validation_error_to_io)?;
-        append_ndjson_with_policy(&self.run_dir.join("spans.ndjson"), span, durability)
+        append_ndjson_confined(&self.run_dir, Path::new("spans.ndjson"), span, durability)
     }
 
     pub fn append_event(&self, event: &EventRecord) -> io::Result<()> {
@@ -439,7 +526,7 @@ impl RunArtifactBundle {
         durability: DurabilityPolicyV1,
     ) -> io::Result<()> {
         validate_event_record(event).map_err(record_validation_error_to_io)?;
-        append_ndjson_with_policy(&self.run_dir.join("events.ndjson"), event, durability)
+        append_ndjson_confined(&self.run_dir, Path::new("events.ndjson"), event, durability)
     }
 
     pub fn append_metric(&self, metric: &MetricRecord) -> io::Result<()> {
@@ -452,18 +539,21 @@ impl RunArtifactBundle {
         durability: DurabilityPolicyV1,
     ) -> io::Result<()> {
         validate_metric_record(metric).map_err(record_validation_error_to_io)?;
-        append_ndjson_with_policy(&self.run_dir.join("metrics.ndjson"), metric, durability)
+        append_ndjson_confined(
+            &self.run_dir,
+            Path::new("metrics.ndjson"),
+            metric,
+            durability,
+        )
     }
 
     pub fn append_materialization(
         &self,
         materialization: &MaterializationRecordV1,
     ) -> io::Result<()> {
-        append_ndjson_with_policy(
-            &self
-                .run_dir
-                .join("datasets")
-                .join("materializations.ndjson"),
+        append_ndjson_confined(
+            &self.run_dir,
+            Path::new("datasets/materializations.ndjson"),
             materialization,
             DurabilityPolicyV1::SyncEachAppend,
         )
@@ -473,22 +563,18 @@ impl RunArtifactBundle {
         &self,
         materialization: &MaterializationRecordV2,
     ) -> io::Result<()> {
-        append_ndjson_with_policy(
-            &self
-                .run_dir
-                .join("datasets")
-                .join("materializations.ndjson"),
+        append_ndjson_confined(
+            &self.run_dir,
+            Path::new("datasets/materializations.ndjson"),
             materialization,
             DurabilityPolicyV1::SyncEachAppend,
         )
     }
 
     pub fn append_registry_update(&self, dataset: &DatasetEntryV1) -> io::Result<()> {
-        append_ndjson_with_policy(
-            &self
-                .run_dir
-                .join("datasets")
-                .join("registry_updates.ndjson"),
+        append_ndjson_confined(
+            &self.run_dir,
+            Path::new("datasets/registry_updates.ndjson"),
             dataset,
             DurabilityPolicyV1::SyncEachAppend,
         )
@@ -504,48 +590,51 @@ impl RunArtifactBundle {
             buf.extend_from_slice(&line);
             buf.push(b'\n');
         }
-        atomic_write(
-            &self
-                .run_dir
-                .join("datasets")
-                .join("registry_updates.ndjson"),
+        atomic_write_confined(
+            &self.run_dir,
+            Path::new("datasets/registry_updates.ndjson"),
             &buf,
         )
     }
 
     pub fn append_lineage_edge_update(&self, edge: &LineageEdgeV1) -> io::Result<()> {
-        append_ndjson_with_policy(
-            &self.run_dir.join("datasets").join("lineage_edges.ndjson"),
+        append_ndjson_confined(
+            &self.run_dir,
+            Path::new("datasets/lineage_edges.ndjson"),
             edge,
             DurabilityPolicyV1::SyncEachAppend,
         )
     }
 
     pub fn write_dataset_registry(&self, registry: &DatasetRegistryV1) -> io::Result<()> {
-        write_json_pretty_atomic(
-            &self.run_dir.join("datasets").join("registry.json"),
+        write_json_pretty_atomic_confined(
+            &self.run_dir,
+            Path::new("datasets/registry.json"),
             registry,
         )
     }
 
     pub fn write_dataset_lineage(&self, lineage: &DatasetLineageV1) -> io::Result<()> {
-        write_json_pretty_atomic(&self.run_dir.join("datasets").join("lineage.json"), lineage)
+        write_json_pretty_atomic_confined(
+            &self.run_dir,
+            Path::new("datasets/lineage.json"),
+            lineage,
+        )
     }
 
     /// Durability hook: flush and sync all required v1 files and `dp/ledger.ndjson` (if present),
     /// propagating any I/O failure (`ADR-0023` §2.2, `ST-05`).
     pub fn sync_required_v1(&self) -> io::Result<()> {
+        validate_bundle_root(&self.run_dir)?;
         for rel in required_paths_v1() {
-            let path = self.run_dir.join(rel);
-            reject_if_symlink(&path)?;
-            let f = fs::OpenOptions::new().write(true).open(&path)?;
+            let f = open_confined_sync_handle(&self.run_dir, Path::new(rel))?;
             f.sync_all()?;
         }
-        let dp_ledger_path = self.run_dir.join(DP_LEDGER_REL_PATH);
-        if path_is_present_no_symlink(&dp_ledger_path)? {
-            let f = fs::OpenOptions::new().write(true).open(&dp_ledger_path)?;
+        let dp_ledger_rel = Path::new(DP_LEDGER_REL_PATH);
+        if path_is_present_confined(&self.run_dir, dp_ledger_rel)? {
+            let f = open_confined_sync_handle(&self.run_dir, dp_ledger_rel)?;
             f.sync_all()?;
-            sync_parent_dir(&dp_ledger_path)?;
+            sync_parent_dir(&self.run_dir.join(dp_ledger_rel))?;
         }
         sync_parent_dir(&self.run_dir.join("run.json"))?;
         sync_parent_dir(&self.run_dir.join("datasets").join("registry.json"))?;
@@ -578,12 +667,12 @@ impl RunArtifactBundle {
         &self,
         signer: Option<&KeyPair>,
     ) -> io::Result<(ManifestV1, Vec<u8>, String)> {
+        validate_bundle_root(&self.run_dir)?;
         let canonical_root = self.run_dir.canonicalize()?;
 
         // Ensure baseline v1 required files exist and are non-symlinks before hashing.
         for p in required_paths_v1() {
-            let full = self.run_dir.join(p);
-            if !path_is_present_no_symlink(&full)? {
+            if !path_is_present_confined(&self.run_dir, Path::new(p))? {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("missing required bundle file: {p}"),
@@ -595,24 +684,41 @@ impl RunArtifactBundle {
         let mut files = Vec::new();
         collect_files_recursive(&self.run_dir, &mut files)?;
 
+        let mut collision_tracker = ManifestPathCollisionTracker::default();
+        let mut seen_identities: BTreeMap<FileObjectIdentityV1, String> = BTreeMap::new();
         let mut entries = Vec::new();
         for file_path in files {
-            if file_path.file_name().and_then(|s| s.to_str()) == Some("manifest.json") {
-                continue;
-            }
             let rel = rel_path_string(&file_path, &self.run_dir)?;
-            if is_unhashed_checkpoint_head_rel_path(&rel) {
+            // Only the exact lowercase bundle-root `manifest.json` is self-excluded; nested
+            // `.../manifest.json` artifacts are hashed, and root aliases (`MANIFEST.JSON`,
+            // `manifest.json.`, `manifeſt.json`) are rejected by `parse_validated_manifest_path`
+            // (`M-06`, `H-01`, `REV-08`).
+            if rel == MANIFEST_REL_PATH || is_unhashed_checkpoint_head_rel_path(&rel) {
                 continue;
             }
-            validate_manifest_path(&rel)?;
-            ensure_path_within_bundle(&file_path, &canonical_root, &rel)?;
-            let bytes = fs::metadata(&file_path)?.len();
-            let digest = sha256_file(&file_path)?;
+            let validated = parse_validated_manifest_path(&rel)?;
+            collision_tracker.insert(&validated)?;
+            let rel_path_ref = Path::new(&rel);
+            let policy = hard_link_policy_for_rel_path(rel_path_ref);
+            let (digest, stats) = sha256_and_stats_confined(
+                &self.run_dir,
+                rel_path_ref,
+                Some(&canonical_root),
+                policy,
+            )?;
+            if let Some(prev) = seen_identities.insert(stats.identity, rel.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "distinct bundle paths alias the same filesystem object: {rel} and {prev}"
+                    ),
+                ));
+            }
             entries.push(ManifestEntryV1 {
                 required: is_required_path_v1(&rel),
                 path: rel,
                 sha256: hex_lower(&digest),
-                bytes,
+                bytes: stats.len,
             });
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -634,8 +740,10 @@ impl RunArtifactBundle {
         }
 
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
+        // Validate before commit: never persist bytes the canonical reader would reject.
+        parse_manifest_v1_bytes(&manifest_bytes)?;
         let manifest_sha256 = hex_lower(&Sha256::digest(&manifest_bytes));
-        atomic_write(&self.run_dir.join("manifest.json"), &manifest_bytes)?;
+        atomic_write_confined(&self.run_dir, Path::new(MANIFEST_REL_PATH), &manifest_bytes)?;
         Ok((manifest, manifest_bytes, manifest_sha256))
     }
 
@@ -725,41 +833,21 @@ impl RunArtifactBundle {
     ///
     /// Eliminates TOCTOU path reopens and unlisted file consultation.
     pub fn verify_and_load(&self, policy: &TrustPolicy) -> io::Result<VerifiedBundleV1> {
-        let manifest_path = self.run_dir.join("manifest.json");
-        let manifest_bytes = read_bytes_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
-        let manifest: ManifestV1 = parse_json_slice(&manifest_bytes)?;
+        validate_bundle_root(&self.run_dir)?;
+        let manifest_bytes = read_bytes_bounded_confined(
+            &self.run_dir,
+            Path::new(MANIFEST_REL_PATH),
+            MAX_MANIFEST_BYTES,
+        )?;
+        let manifest = parse_manifest_v1_bytes(&manifest_bytes)?;
         let canonical_root = self.run_dir.canonicalize()?;
         let status = self.verify_manifest_header_and_policy(&manifest, policy)?;
+        let seen_required_paths = validate_manifest_entries_paths_and_flags(&manifest)?;
 
-        let mut seen_paths: BTreeSet<String> = BTreeSet::new();
-        let mut seen_required_paths: BTreeSet<String> = BTreeSet::new();
         let mut loaded_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut total_bytes: u64 = 0;
 
         for entry in &manifest.entries {
-            validate_manifest_path(&entry.path)?;
-
-            if !seen_paths.insert(entry.path.clone()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("duplicate manifest path entry: {}", entry.path),
-                ));
-            }
-
-            let required_by_schema = is_required_path_v1(&entry.path);
-            if required_by_schema && !entry.required {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "required path marked non-required in manifest: {}",
-                        entry.path
-                    ),
-                ));
-            }
-            if required_by_schema {
-                seen_required_paths.insert(entry.path.clone());
-            }
-
             total_bytes = total_bytes.checked_add(entry.bytes).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -774,17 +862,33 @@ impl RunArtifactBundle {
                     ),
                 ));
             }
+        }
 
-            let path = self.run_dir.join(&entry.path);
-            verify_bundle_entry_path(
-                &path,
+        let mut seen_identities: BTreeMap<FileObjectIdentityV1, String> = BTreeMap::new();
+        for entry in &manifest.entries {
+            let (file, stats, path) = open_bundle_entry_confined(
+                &self.run_dir,
                 &canonical_root,
                 &entry.path,
                 &format!("missing file listed in manifest: {}", entry.path),
             )?;
+            if let Some(prev) = seen_identities.insert(stats.identity, entry.path.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "distinct manifest paths alias the same filesystem object: {} and {prev}",
+                        entry.path
+                    ),
+                ));
+            }
 
-            let (bytes, digest) =
-                read_and_hash_bounded(&path, entry.bytes, MAX_SINGLE_ARTIFACT_BYTES)?;
+            let (bytes, digest) = read_and_hash_bounded_from_file(
+                file,
+                stats.len,
+                &path,
+                entry.bytes,
+                MAX_SINGLE_ARTIFACT_BYTES,
+            )?;
             let actual = hex_lower(&digest);
             if actual != entry.sha256 {
                 return Err(io::Error::new(
@@ -819,6 +923,7 @@ impl RunArtifactBundle {
             run_dir: self.run_dir.clone(),
             run_id: self.run_id,
             manifest,
+            manifest_bytes,
             status,
             files: loaded_files,
         })
@@ -854,11 +959,13 @@ impl RunArtifactBundle {
             ));
         }
 
-        let canonical_root = self.run_dir.canonicalize()?;
-        let manifest_path = self.run_dir.join("manifest.json");
-        let active_manifest = match read_bytes_bounded(&manifest_path, MAX_MANIFEST_BYTES) {
+        validate_bundle_root(&self.run_dir)?;
+        let active_manifest = match read_bytes_bounded_confined(
+            &self.run_dir,
+            Path::new(MANIFEST_REL_PATH),
+            MAX_MANIFEST_BYTES,
+        ) {
             Ok(bytes) => {
-                ensure_path_within_bundle(&manifest_path, &canonical_root, "manifest.json")?;
                 let sha = hex_lower(&Sha256::digest(&bytes));
                 Some((bytes, sha))
             }
@@ -879,7 +986,7 @@ impl RunArtifactBundle {
                         ),
                     ));
                 }
-                let active: ManifestV1 = parse_json_slice(&manifest_bytes)?;
+                let active = parse_manifest_v1_bytes(&manifest_bytes)?;
                 let status = self.verify_manifest_header_and_policy(&active, policy)?;
                 validate_manifest_entries_well_formed(&active)?;
                 (active, status)
@@ -889,22 +996,24 @@ impl RunArtifactBundle {
                 // committed_head.json advanced; verify the generation's archived manifest matching
                 // the pinned `head.manifest_sha256` hash and policy signature instead.
                 let archive_rel = super::cas::committed_manifest_archive_rel_path(head.generation);
-                let archive_path = self.run_dir.join(&archive_rel);
-                let archive_bytes =
-                    read_bytes_bounded(&archive_path, MAX_MANIFEST_BYTES).map_err(|e| {
-                        if e.kind() == io::ErrorKind::NotFound {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "active manifest.json sha256 ({:?}) != committed_head.manifest_sha256 ({}) and archived manifest {} is missing",
-                                    active_manifest_sha, head.manifest_sha256, archive_rel
-                                ),
-                            )
-                        } else {
-                            e
-                        }
-                    })?;
-                ensure_path_within_bundle(&archive_path, &canonical_root, &archive_rel)?;
+                let archive_bytes = read_bytes_bounded_confined(
+                    &self.run_dir,
+                    Path::new(&archive_rel),
+                    MAX_MANIFEST_BYTES,
+                )
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "active manifest.json sha256 ({:?}) != committed_head.manifest_sha256 ({}) and archived manifest {} is missing",
+                                active_manifest_sha, head.manifest_sha256, archive_rel
+                            ),
+                        )
+                    } else {
+                        e
+                    }
+                })?;
                 let archive_sha = hex_lower(&Sha256::digest(&archive_bytes));
                 if archive_sha != head.manifest_sha256 {
                     return Err(io::Error::new(
@@ -915,7 +1024,7 @@ impl RunArtifactBundle {
                         ),
                     ));
                 }
-                let archived: ManifestV1 = parse_json_slice(&archive_bytes)?;
+                let archived = parse_manifest_v1_bytes(&archive_bytes)?;
                 let status = self.verify_manifest_header_and_policy(&archived, policy)?;
                 validate_manifest_entries_well_formed(&archived)?;
                 (archived, status)
@@ -988,15 +1097,15 @@ impl RunArtifactBundle {
         let Some(entry) = manifest.entries.iter().find(|e| e.path == rel_path) else {
             return Ok(None);
         };
+        validate_bundle_root(&self.run_dir)?;
         let canonical_root = self.run_dir.canonicalize()?;
-        let file_path = self.run_dir.join(&entry.path);
-        verify_bundle_entry_path(
-            &file_path,
+        let (file, stats, file_path) = open_bundle_entry_confined(
+            &self.run_dir,
             &canonical_root,
             &entry.path,
             &format!("manifest entry file missing: {}", entry.path),
         )?;
-        read_and_verify_ndjson_prefix_at(&file_path, entry).map(Some)
+        read_and_verify_ndjson_prefix_from_file(file, stats.len, &file_path, entry).map(Some)
     }
 
     fn verify_manifest_entries_for_committed_head(
@@ -1004,12 +1113,14 @@ impl RunArtifactBundle {
         manifest: &ManifestV1,
         crash_recovery_manifest: bool,
     ) -> io::Result<()> {
+        validate_bundle_root(&self.run_dir)?;
         let canonical_root = self.run_dir.canonicalize()?;
         let mut total_bytes: u64 = 0;
         let mut dataops_tail_grew = false;
+        let mut seen_identities: BTreeMap<FileObjectIdentityV1, String> = BTreeMap::new();
 
-        // Pass 1: Bound total bundle size, reject symlinks/escapes, and verify every append-only
-        // `.ndjson` committed byte prefix `[..entry.bytes]` BEFORE validating snapshots.
+        // Pass 1: Bound total bundle size and verify every append-only `.ndjson` committed byte
+        // prefix `[..entry.bytes]` via confined handles BEFORE validating snapshots.
         for entry in &manifest.entries {
             total_bytes = total_bytes.checked_add(entry.bytes).ok_or_else(|| {
                 io::Error::new(
@@ -1026,16 +1137,24 @@ impl RunArtifactBundle {
                 ));
             }
 
-            let file_path = self.run_dir.join(&entry.path);
-            verify_bundle_entry_path(
-                &file_path,
-                &canonical_root,
-                &entry.path,
-                &format!("manifest entry file missing: {}", entry.path),
-            )?;
-
             if entry.path.ends_with(".ndjson") {
-                let (prefix_len, full_bytes) = read_and_verify_ndjson_prefix_at(&file_path, entry)?;
+                let (file, stats, file_path) = open_bundle_entry_confined(
+                    &self.run_dir,
+                    &canonical_root,
+                    &entry.path,
+                    &format!("manifest entry file missing: {}", entry.path),
+                )?;
+                if let Some(prev) = seen_identities.insert(stats.identity, entry.path.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "distinct manifest paths alias the same filesystem object: {} and {prev}",
+                            entry.path
+                        ),
+                    ));
+                }
+                let (prefix_len, full_bytes) =
+                    read_and_verify_ndjson_prefix_from_file(file, stats.len, &file_path, entry)?;
                 let tail = &full_bytes[prefix_len..];
                 if !tail.is_empty() && validate_dataops_ndjson_tail_records(&entry.path, tail)? {
                     dataops_tail_grew = true;
@@ -1053,9 +1172,28 @@ impl RunArtifactBundle {
             if entry.path.ends_with(".ndjson") {
                 continue;
             }
-            let file_path = self.run_dir.join(&entry.path);
+            let (file, stats, file_path) = open_bundle_entry_confined(
+                &self.run_dir,
+                &canonical_root,
+                &entry.path,
+                &format!("manifest entry file missing: {}", entry.path),
+            )?;
+            if let Some(prev) = seen_identities.insert(stats.identity, entry.path.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "distinct manifest paths alias the same filesystem object: {} and {prev}",
+                        entry.path
+                    ),
+                ));
+            }
             if allow_snapshot_drift && is_crash_recovery_mutable_snapshot(&entry.path) {
-                let bytes = read_bytes_bounded(&file_path, MAX_SINGLE_ARTIFACT_BYTES)?;
+                let bytes = read_bytes_bounded_from_file(
+                    file,
+                    stats.len,
+                    &file_path,
+                    MAX_SINGLE_ARTIFACT_BYTES,
+                )?;
                 match entry.path.as_str() {
                     "datasets/registry.json" => {
                         let reg: DatasetRegistryV1 = parse_json_slice(&bytes)?;
@@ -1080,8 +1218,13 @@ impl RunArtifactBundle {
                     _ => {}
                 }
             } else {
-                let (_bytes, actual_sha) =
-                    read_and_hash_bounded(&file_path, entry.bytes, MAX_SINGLE_ARTIFACT_BYTES)?;
+                let (_bytes, actual_sha) = read_and_hash_bounded_from_file(
+                    file,
+                    stats.len,
+                    &file_path,
+                    entry.bytes,
+                    MAX_SINGLE_ARTIFACT_BYTES,
+                )?;
                 let actual_hex = hex_lower(&actual_sha);
                 if actual_hex != entry.sha256 {
                     return Err(io::Error::new(
@@ -1096,17 +1239,13 @@ impl RunArtifactBundle {
         }
 
         if allow_snapshot_drift {
-            let pair_path = self
-                .run_dir
-                .join("datasets")
-                .join("snapshot_pair_commit.json");
-            if path_is_present_no_symlink(&pair_path)? {
-                ensure_path_within_bundle(
-                    &pair_path,
-                    &canonical_root,
-                    "datasets/snapshot_pair_commit.json",
+            let pair_rel = Path::new("datasets/snapshot_pair_commit.json");
+            if path_is_present_confined(&self.run_dir, pair_rel)? {
+                let marker_bytes = read_bytes_bounded_confined(
+                    &self.run_dir,
+                    pair_rel,
+                    MAX_SINGLE_ARTIFACT_BYTES,
                 )?;
-                let marker_bytes = read_bytes_bounded(&pair_path, MAX_SINGLE_ARTIFACT_BYTES)?;
                 let marker: SnapshotPairCommitV1 = parse_json_slice(&marker_bytes)?;
                 if marker.schema_version != SNAPSHOT_PAIR_SCHEMA_V1 {
                     return Err(io::Error::new(
@@ -1143,17 +1282,14 @@ fn is_crash_recovery_mutable_snapshot(path: &str) -> bool {
     )
 }
 
-fn validate_manifest_entries_well_formed(manifest: &ManifestV1) -> io::Result<()> {
-    let mut seen_paths = BTreeSet::new();
+fn validate_manifest_entries_paths_and_flags(
+    manifest: &ManifestV1,
+) -> io::Result<BTreeSet<String>> {
+    let mut collision_tracker = ManifestPathCollisionTracker::default();
     let mut seen_required = BTreeSet::new();
     for entry in &manifest.entries {
-        validate_manifest_path(&entry.path)?;
-        if !seen_paths.insert(entry.path.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("duplicate manifest path entry: {}", entry.path),
-            ));
-        }
+        let validated = parse_validated_manifest_path(&entry.path)?;
+        collision_tracker.insert(&validated)?;
         let req = is_required_path_v1(&entry.path);
         if req && !entry.required {
             return Err(io::Error::new(
@@ -1168,6 +1304,11 @@ fn validate_manifest_entries_well_formed(manifest: &ManifestV1) -> io::Result<()
             seen_required.insert(entry.path.clone());
         }
     }
+    Ok(seen_required)
+}
+
+fn validate_manifest_entries_well_formed(manifest: &ManifestV1) -> io::Result<()> {
+    let seen_required = validate_manifest_entries_paths_and_flags(manifest)?;
     for required in required_paths_v1() {
         if !seen_required.contains(*required) {
             return Err(io::Error::new(
@@ -1240,13 +1381,49 @@ fn is_required_path_v1(p: &str) -> bool {
 
 const MAX_MANIFEST_PATH_LEN: usize = 1024;
 
-pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
+/// Return `true` if `segment` names a Windows reserved DOS device (case-insensitive, with or
+/// without any `.ext`, per Microsoft Learn "Naming Files, Paths, and Namespaces") (`H-01`, `REV-08`).
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Unified validated representation of a strict portable ASCII physical manifest path (`REV-08`,
+/// Amendment G `A3`, closing `R2-NB-1`).
+///
+/// ABNF:
+/// `portable-path = segment ( "/" segment )*`
+/// `segment       = 1*255(ALPHA / DIGIT / "." / "_" / "-")`
+///
+/// Manifest validation, collision tracking, reserved-namespace classification, and bundle
+/// enumeration all operate over this single validated segment representation so root-alias checks
+/// and collision tracking can never diverge.
+struct ValidatedManifestPath<'a> {
+    raw: &'a str,
+    segments: Vec<&'a str>,
+    folded_segments: Vec<String>,
+}
+
+fn parse_validated_manifest_path(path: &str) -> io::Result<ValidatedManifestPath<'_>> {
     if path.is_empty() || path.len() > MAX_MANIFEST_PATH_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("manifest path length invalid: {} bytes", path.len()),
         ));
     }
+
     if path.bytes().any(|b| b == b'\0' || b < 0x20 || b == 0x7F) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1264,7 +1441,38 @@ pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
         ));
     }
 
-    for segment in path.split(['/', '\\']) {
+    if path.ends_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest path contains empty or trailing separator: {path}"),
+        ));
+    }
+
+    // Strict portable ASCII grammar (`REV-08` / Amendment G `A3`):
+    // Rejects all non-ASCII (NFC/NFD/Unicode folding ambiguities such as `manifeſt.json`
+    // `U+017F`, `café`, `Å`, Greek sigma), spaces, `\`, `:`, `~`, and Windows forbidden
+    // characters identically on Linux, macOS APFS, and Windows NTFS.
+    for &b in bytes {
+        if b != b'/' && !is_portable_ascii_segment_byte(b) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest path contains character outside portable ASCII grammar: {path}"),
+            ));
+        }
+    }
+
+    let mut segments = Vec::new();
+    let mut folded_segments = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment.len() > MAX_MANIFEST_SEGMENT_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest path segment length invalid ({} bytes): {path}",
+                    segment.len()
+                ),
+            ));
+        }
         if segment == ".." {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1277,54 +1485,62 @@ pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
                 format!("manifest path must not contain '.': {path}"),
             ));
         }
-        if segment.is_empty() {
+        if segment.ends_with('.') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("manifest path contains empty or trailing separator: {path}"),
+                format!("manifest path segment has forbidden trailing dot: {path}"),
             ));
         }
+        if is_windows_reserved_device_name(segment) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest path contains reserved Windows device name: {path}"),
+            ));
+        }
+        segments.push(segment);
+        folded_segments.push(segment.to_ascii_lowercase());
     }
 
-    if path.contains('\\') || path.contains(':') {
+    // Unified reserved-namespace rejection over the shared folded segment representation:
+    // 1. Bundle-root `manifest.json` (and case-folded/prefix aliases like `MANIFEST.JSON` or
+    //    `MANIFEST.JSON/child.txt`); nested `sub/manifest.json` remains an ordinary hashed entry.
+    if folded_segments[0] == MANIFEST_REL_PATH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("manifest path contains forbidden characters (backslash or colon): {path}"),
+            "manifest entry must not list the bundle-root manifest.json",
         ));
+    }
+    // 2. Bundle-root `.bundle.lock` (and case-folded/prefix aliases); nested `sub/.bundle.lock`
+    //    is treated as an ordinary hashed file.
+    if folded_segments[0] == BUNDLE_LOCK_FILE_NAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "manifest entry must not list the reserved bundle-root .bundle.lock",
+        ));
+    }
+    // 3. Reserved transient `.staging.<stem>.tmp` files (and prefix children) inside authorized
+    //    SwarmTorch writable directories (`REV-06`, `REV-08`, `F4-C`).
+    for depth in 1..=folded_segments.len() {
+        if is_reserved_staging_folded_segments(&folded_segments[..depth]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest entry must not list reserved staging path: {path}"),
+            ));
+        }
     }
 
     let mut has_normal_component = false;
     for component in parsed.components() {
         match component {
-            Component::Normal(_) => {
-                has_normal_component = true;
-            }
-            Component::ParentDir => {
+            Component::Normal(_) => has_normal_component = true,
+            _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("manifest path must not contain '..': {path}"),
-                ));
-            }
-            Component::CurDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("manifest path must not contain '.': {path}"),
-                ));
-            }
-            Component::RootDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("manifest path must be relative: {path}"),
-                ));
-            }
-            Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("manifest path must be relative: {path}"),
+                    format!("manifest path contains non-normal component: {path}"),
                 ));
             }
         }
     }
-
     if !has_normal_component {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1332,46 +1548,137 @@ pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
         ));
     }
 
-    Ok(())
+    Ok(ValidatedManifestPath {
+        raw: path,
+        segments,
+        folded_segments,
+    })
 }
 
-fn verify_bundle_entry_path(
-    path: &Path,
+/// Cross-platform collision tracker rejecting exact duplicates, case-folded path duplicates
+/// (`Foo` vs `foo`, `sub/A.json` vs `sub/a.json`), conflicting directory casing (`Sub/a.json` vs
+/// `sub/b.json`), and file-vs-directory prefix collisions (`foo` vs `foo/bar.json`) identically
+/// across Unix and Windows using the shared [`ValidatedManifestPath`] representation (`H-01`,
+/// `REV-08`).
+#[derive(Default)]
+struct ManifestPathCollisionTracker {
+    exact_files: BTreeSet<String>,
+    folded_files: BTreeMap<String, String>,
+    folded_dirs: BTreeMap<String, String>,
+}
+
+impl ManifestPathCollisionTracker {
+    fn insert(&mut self, validated: &ValidatedManifestPath<'_>) -> io::Result<()> {
+        let path = validated.raw;
+        if !self.exact_files.insert(path.to_string()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate manifest path entry: {path}"),
+            ));
+        }
+        let segments = &validated.segments;
+        let folded_segments = &validated.folded_segments;
+        let folded = folded_segments.join("/");
+        if let Some(prev) = self.folded_files.get(&folded) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("case-folded duplicate manifest path entry: {path} collides with {prev}"),
+            ));
+        }
+        if let Some(prev_dir) = self.folded_dirs.get(&folded) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest file path collides with directory prefix: {path} collides with {prev_dir}"
+                ),
+            ));
+        }
+
+        let mut dir_exact = String::new();
+        let mut dir_folded = String::new();
+        for (seg, folded_seg) in segments
+            .iter()
+            .zip(folded_segments.iter())
+            .take(segments.len().saturating_sub(1))
+        {
+            if !dir_exact.is_empty() {
+                dir_exact.push('/');
+                dir_folded.push('/');
+            }
+            dir_exact.push_str(seg);
+            dir_folded.push_str(folded_seg);
+            if let Some(prev_file) = self.folded_files.get(&dir_folded) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest directory prefix collides with file entry: {path} collides with {prev_file}"
+                    ),
+                ));
+            }
+            match self.folded_dirs.get(&dir_folded) {
+                Some(existing_exact) if existing_exact != &dir_exact => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "case-folded directory collision in manifest: {dir_exact} collides with {existing_exact}"
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.folded_dirs
+                        .insert(dir_folded.clone(), dir_exact.clone());
+                }
+            }
+        }
+
+        self.folded_files.insert(folded, path.to_string());
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
+    parse_validated_manifest_path(path).map(|_| ())
+}
+
+/// Open a manifest entry at `run_dir/rel` in a single confined non-following handle (`H-01`,
+/// `REV-03`), enforcing the role-specific [`HardLinkPolicy`] and returning [`OpenedFileStats`]
+/// without ever dereferencing rejected symlinks / Windows reparse points.
+fn open_bundle_entry_confined(
+    run_dir: &Path,
     canonical_root: &Path,
     rel: &str,
     missing_msg: &str,
-) -> io::Result<()> {
-    match open_regular_no_symlink(path) {
-        Ok(_) => ensure_path_within_bundle(path, canonical_root, rel),
+) -> io::Result<(fs::File, OpenedFileStats, PathBuf)> {
+    let rel_path = Path::new(rel);
+    let policy = hard_link_policy_for_rel_path(rel_path);
+    match open_confined_regular_read_with_stats(run_dir, rel_path, Some(canonical_root), policy) {
+        Ok(opened) => Ok(opened),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
             io::ErrorKind::NotFound,
             missing_msg.to_string(),
         )),
         Err(e) => {
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
-                    ensure_path_within_bundle(path, canonical_root, rel).map_err(|ce| {
-                        if ce.kind() == io::ErrorKind::NotFound {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("refusing dangling symlink outside or inside bundle root (escapes bundle root): {rel}"),
-                            )
-                        } else {
-                            ce
-                        }
-                    })?;
-                }
+            if e.kind() == io::ErrorKind::InvalidData
+                && has_symlink_or_reparse_along(run_dir, rel_path)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing symlink or reparse point (escapes bundle root): {rel}"),
+                ));
             }
             Err(e)
         }
     }
 }
 
-fn read_and_verify_ndjson_prefix_at(
+fn read_and_verify_ndjson_prefix_from_file(
+    file: fs::File,
+    meta_len: u64,
     file_path: &Path,
     entry: &ManifestEntryV1,
 ) -> io::Result<(usize, Vec<u8>)> {
-    let bytes = read_bytes_bounded(file_path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let bytes = read_bytes_bounded_from_file(file, meta_len, file_path, MAX_SINGLE_ARTIFACT_BYTES)?;
     let prefix_len = usize::try_from(entry.bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1421,15 +1728,4 @@ fn validate_dataops_ndjson_tail_records(rel_path: &str, tail: &[u8]) -> io::Resu
         }
         _ => Ok(false),
     }
-}
-
-fn ensure_path_within_bundle(path: &Path, canonical_root: &Path, rel: &str) -> io::Result<()> {
-    let canonical = path.canonicalize()?;
-    if !canonical.starts_with(canonical_root) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("manifest path escapes bundle root: {rel}"),
-        ));
-    }
-    Ok(())
 }

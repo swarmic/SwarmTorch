@@ -857,7 +857,7 @@ mod tests {
         AssetRefV1, CachePolicyV0, CanonParams, EdgeV1, ExecutionTrust, OpKind,
     };
 
-    use crate::artifacts::{RunArtifactBundle, RunArtifactSink};
+    use crate::artifacts::{LockAcquisitionPolicy, RunArtifactBundle, RunArtifactSink};
     use crate::native_runner::{
         ColumnDtypeV1, ColumnSchemaV1, ColumnarTableV1, RunnerExecutionModeV1,
         CONTENT_TYPE_COLUMNAR_JSON_V1, CONTENT_TYPE_NDJSON,
@@ -925,7 +925,8 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let run_id = RunId::from_bytes([0x42; 16]);
         let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-        let sink = Arc::new(RunArtifactSink::new(bundle));
+        let sink =
+            Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
         (base, DataOpsSession::new(sink))
     }
 

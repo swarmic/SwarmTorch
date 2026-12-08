@@ -19,9 +19,9 @@ use swarm_torch_core::observe::RunId;
 use swarm_torch_core::traits::{OptimizerStateSnapshotV1, PeerId, SwarmModel};
 
 use super::io::{
-    atomic_write, decode_hex_exact, hex_lower, open_regular_no_symlink, parse_json_slice,
-    read_and_hash_bounded, read_json, write_json_pretty_atomic, write_once_cas_blob,
-    MAX_SINGLE_ARTIFACT_BYTES,
+    atomic_write_confined, decode_hex_exact, hex_lower, open_confined_regular_read,
+    parse_json_slice, read_and_hash_bounded_from_file, read_bytes_bounded_from_file,
+    write_json_pretty_atomic_confined, write_once_cas_blob, MAX_SINGLE_ARTIFACT_BYTES,
 };
 
 /// Domain tag for deterministic checkpoint recipe keys (`ADR-0023` §2.2).
@@ -320,13 +320,80 @@ pub struct CoordinatorResumeStateV2 {
     pub committed_unix_nanos: u64,
 }
 
+fn check_f32_binary_payload_fits_cas(param_count: usize, label: &str) -> io::Result<()> {
+    let raw_bytes = u64::try_from(param_count)
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} raw parameter byte size overflow"),
+            )
+        })?;
+    if raw_bytes > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{label} raw parameter size {raw_bytes} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Bounded in-memory `io::Write` sink rejecting serialized payloads exceeding `max_bytes`
+/// mid-serialization before avoidable multi-hundred-MiB allocations can occur (`REV-19`).
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedVecWriter {
+    fn new(max_bytes: u64) -> Self {
+        let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        Self {
+            buf: Vec::new(),
+            max_bytes: cap,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next = self.buf.len().checked_add(data.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "CAS serialized size overflow")
+        })?;
+        if next > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "CAS serialized payload exceeds maximum {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Serialize `model` via [`swarm_torch_models::ModelState`] and publish it to
 /// `runs/<run_id>/blobs/sha256/<hex_digest>` using write-once atomic semantics.
 pub fn put_checkpoint_model<M: SwarmModel>(
     run_dir: &Path,
     model: &M,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
-    for &p in model.parameters() {
+    let params = model.parameters();
+    check_f32_binary_payload_fits_cas(params.len(), "checkpoint model")?;
+    for &p in params {
         if !p.is_finite() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -334,17 +401,28 @@ pub fn put_checkpoint_model<M: SwarmModel>(
             ));
         }
     }
-    let state = swarm_torch_models::ModelState::new(
-        "swarmtorch.checkpoint.v1",
-        model.parameters().to_vec(),
-    );
+    let state = swarm_torch_models::ModelState::new("swarmtorch.checkpoint.v1", params.to_vec());
     let bytes = state
         .to_bytes()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let bytes_len = u64::try_from(bytes.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "checkpoint model serialized size exceeds u64 range",
+        )
+    })?;
+    if bytes_len > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "checkpoint model serialized size {bytes_len} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes"
+            ),
+        ));
+    }
     let digest = CheckpointContentDigestV1::from_bytes_slice(&bytes);
     write_once_cas_blob(run_dir, digest.as_bytes(), &bytes)?;
     let uri = digest.to_cas_uri();
-    Ok((digest, uri, bytes.len() as u64))
+    Ok((digest, uri, bytes_len))
 }
 
 fn read_cas_blob_verified(
@@ -353,20 +431,22 @@ fn read_cas_blob_verified(
     expected_bytes: Option<u64>,
     label: &str,
 ) -> io::Result<Vec<u8>> {
-    let blob_path = run_dir
-        .join("blobs")
-        .join("sha256")
-        .join(expected_digest.to_hex());
-    let (_file, meta_len) = open_regular_no_symlink(&blob_path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{label} CAS blob not found: {}", blob_path.display()),
-            )
-        } else {
-            e
-        }
-    })?;
+    let hex_str = expected_digest.to_hex();
+    let blob_rel = Path::new("blobs").join("sha256").join(&hex_str);
+    let (file, meta_len, blob_path) = open_confined_regular_read(run_dir, &blob_rel, None)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{label} CAS blob not found: {}",
+                        run_dir.join(&blob_rel).display()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
     if let Some(exp_bytes) = expected_bytes {
         if meta_len != exp_bytes {
             return Err(io::Error::new(
@@ -377,8 +457,13 @@ fn read_cas_blob_verified(
             ));
         }
     }
-    let (bytes, actual_sha) =
-        read_and_hash_bounded(&blob_path, meta_len, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let (bytes, actual_sha) = read_and_hash_bounded_from_file(
+        file,
+        meta_len,
+        &blob_path,
+        meta_len,
+        MAX_SINGLE_ARTIFACT_BYTES,
+    )?;
     if &actual_sha != expected_digest.as_bytes() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -454,22 +539,32 @@ pub fn verify_cas_uri_exists(
         )
     })?;
     let hex_str = hex_lower(&expected_sha);
-    let blob_path = run_dir.join("blobs").join("sha256").join(&hex_str);
-    let (_file, meta_len) = open_regular_no_symlink(&blob_path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("CAS blob missing on disk: {}", blob_path.display()),
-            )
-        } else {
-            e
-        }
-    })?;
+    let blob_rel = Path::new("blobs").join("sha256").join(&hex_str);
+    let (file, meta_len, blob_path) = open_confined_regular_read(run_dir, &blob_rel, None)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "CAS blob missing on disk: {}",
+                        run_dir.join(&blob_rel).display()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
     let len = match expected_bytes {
         Some(b) => b,
         None => meta_len,
     };
-    let (_, actual_sha) = read_and_hash_bounded(&blob_path, len, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let (_, actual_sha) = read_and_hash_bounded_from_file(
+        file,
+        meta_len,
+        &blob_path,
+        len,
+        MAX_SINGLE_ARTIFACT_BYTES,
+    )?;
     if actual_sha != expected_sha {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -481,20 +576,20 @@ pub fn verify_cas_uri_exists(
 
 /// Atomically persist [`RoundResumeStateV1`] under `checkpoints/round_resume_state.json`.
 pub fn write_round_resume_state(run_dir: &Path, state: &RoundResumeStateV1) -> io::Result<()> {
-    let path = run_dir.join(ROUND_RESUME_STATE_REL_PATH);
-    write_json_pretty_atomic(&path, state)
+    write_json_pretty_atomic_confined(run_dir, Path::new(ROUND_RESUME_STATE_REL_PATH), state)
 }
 
 /// Load [`RoundResumeStateV1`] from `checkpoints/round_resume_state.json` if present,
 /// verifying that its referenced physical CAS blob exists and matches `state.content_digest`.
 pub fn read_verified_round_resume_state(run_dir: &Path) -> io::Result<Option<RoundResumeStateV1>> {
-    let path = run_dir.join(ROUND_RESUME_STATE_REL_PATH);
-    match open_regular_no_symlink(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let state: RoundResumeStateV1 = read_json(&path)?;
+    let (file, meta_len, path) =
+        match open_confined_regular_read(run_dir, Path::new(ROUND_RESUME_STATE_REL_PATH), None) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+    let bytes = read_bytes_bounded_from_file(file, meta_len, &path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let state: RoundResumeStateV1 = parse_json_slice(&bytes)?;
     if state.schema_version != ROUND_RESUME_STATE_SCHEMA_V1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -537,8 +632,16 @@ pub(crate) fn put_json_cas_blob<T: serde::Serialize>(
     run_dir: &Path,
     value: &T,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mut writer = BoundedVecWriter::new(MAX_SINGLE_ARTIFACT_BYTES);
+    serde_json::to_writer(&mut writer, value).map_err(|e| {
+        if e.is_io() {
+            let io_err: io::Error = e.into();
+            io::Error::new(io_err.kind(), io_err.to_string())
+        } else {
+            io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+        }
+    })?;
+    let bytes = writer.into_inner();
     let digest = CheckpointContentDigestV1::from_bytes_slice(&bytes);
     write_once_cas_blob(run_dir, digest.as_bytes(), &bytes)?;
     let uri = digest.to_cas_uri();
@@ -573,20 +676,44 @@ pub fn get_verified_optimizer_state_snapshot_v1(
     get_verified_json_cas_blob(run_dir, expected_digest, expected_bytes, "optimizer state")
 }
 
+#[derive(serde::Serialize)]
+struct CenteredClippingCenterBlobRef<'a> {
+    schema_version: u32,
+    center: &'a [f32],
+}
+
 /// Persist a [`swarm_torch_core::aggregation::CenteredClipping`] center vector into write-once CAS storage (`ST-04`).
 pub fn put_cclip_center_v1(
     run_dir: &Path,
     center: &[f32],
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    // Every JSON f32 element occupies at least 2 bytes (e.g. `0,` / `0]`).
+    let min_json_bytes = u64::try_from(center.len())
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cclip_center serialized size overflow",
+            )
+        })?;
+    if min_json_bytes > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cclip_center minimum serialized size {min_json_bytes} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes"
+            ),
+        ));
+    }
     if center.iter().any(|v| !v.is_finite()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "cannot persist non-finite cclip_center vector",
         ));
     }
-    let blob = CenteredClippingCenterBlobV1 {
+    let blob = CenteredClippingCenterBlobRef {
         schema_version: CCLIP_CENTER_BLOB_SCHEMA_V1,
-        center: center.to_vec(),
+        center,
     };
     put_json_cas_blob(run_dir, &blob)
 }
@@ -627,12 +754,42 @@ pub fn get_verified_cclip_center_v1(
     Ok(blob.center)
 }
 
+#[derive(serde::Serialize)]
+struct HistoricalAnchorsBlobRef<'a> {
+    schema_version: u32,
+    anchors: &'a BTreeMap<u64, Vec<f32>>,
+}
+
 /// Persist bounded historical parameter anchors (`round_id -> weights`) into CAS (`ST-04`).
 pub fn put_historical_anchors_v1(
     run_dir: &Path,
     anchors: &BTreeMap<u64, Vec<f32>>,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    let mut min_json_bytes: u64 = 0;
     for weights in anchors.values() {
+        let entry_min = u64::try_from(weights.len())
+            .ok()
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "historical_anchors serialized size overflow",
+                )
+            })?;
+        min_json_bytes = min_json_bytes.checked_add(entry_min).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "historical_anchors serialized size overflow",
+            )
+        })?;
+        if min_json_bytes > MAX_SINGLE_ARTIFACT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "historical_anchors minimum serialized size {min_json_bytes} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes"
+                ),
+            ));
+        }
         if weights.iter().any(|v| !v.is_finite()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -640,9 +797,9 @@ pub fn put_historical_anchors_v1(
             ));
         }
     }
-    let blob = HistoricalAnchorsBlobV1 {
+    let blob = HistoricalAnchorsBlobRef {
         schema_version: HISTORICAL_ANCHORS_BLOB_SCHEMA_V1,
-        anchors: anchors.clone(),
+        anchors,
     };
     put_json_cas_blob(run_dir, &blob)
 }
@@ -725,8 +882,7 @@ pub fn get_verified_coordinator_resume_state_v2(
 
 /// Atomically persist [`CommittedHeadV1`] under `checkpoints/committed_head.json` (`ST-04`).
 pub fn write_committed_head_v1(run_dir: &Path, head: &CommittedHeadV1) -> io::Result<()> {
-    let path = run_dir.join(COMMITTED_HEAD_REL_PATH);
-    write_json_pretty_atomic(&path, head)
+    write_json_pretty_atomic_confined(run_dir, Path::new(COMMITTED_HEAD_REL_PATH), head)
 }
 
 /// Archive raw bytes of a generation's finalized `manifest.json` outside manifest entry hashing
@@ -737,24 +893,28 @@ pub(crate) fn write_archived_generation_manifest_bytes(
     manifest_bytes: &[u8],
 ) -> io::Result<()> {
     let rel = committed_manifest_archive_rel_path(generation);
-    atomic_write(&run_dir.join(rel), manifest_bytes)
+    atomic_write_confined(run_dir, Path::new(&rel), manifest_bytes)
 }
 
 /// Read and structurally validate [`CommittedHeadV1`] from `checkpoints/committed_head.json`
 /// (`ST-04`), returning `NotFound` if absent.
 pub fn read_committed_head_v1(run_dir: &Path) -> io::Result<CommittedHeadV1> {
-    let path = run_dir.join(COMMITTED_HEAD_REL_PATH);
-    let (_file, _len) = open_regular_no_symlink(&path).map_err(|e| {
+    let rel = Path::new(COMMITTED_HEAD_REL_PATH);
+    let (file, meta_len, path) = open_confined_regular_read(run_dir, rel, None).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("committed head pointer not found: {}", path.display()),
+                format!(
+                    "committed head pointer not found: {}",
+                    run_dir.join(rel).display()
+                ),
             )
         } else {
             e
         }
     })?;
-    let head: CommittedHeadV1 = read_json(&path)?;
+    let bytes = read_bytes_bounded_from_file(file, meta_len, &path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let head: CommittedHeadV1 = parse_json_slice(&bytes)?;
     if head.schema_version != COMMITTED_HEAD_SCHEMA_V1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -777,6 +937,16 @@ pub fn read_committed_head_v1(run_dir: &Path) -> io::Result<CommittedHeadV1> {
     Ok(head)
 }
 
+fn effective_cas_safetensors_limits(
+    limits: &swarm_torch_models::safetensors_v1::SafeTensorsLimitsV1,
+) -> swarm_torch_models::safetensors_v1::SafeTensorsLimitsV1 {
+    let max_single = usize::try_from(MAX_SINGLE_ARTIFACT_BYTES).unwrap_or(usize::MAX);
+    let mut effective = *limits;
+    effective.max_total_data_bytes = effective.max_total_data_bytes.min(max_single);
+    effective.max_header_bytes = effective.max_header_bytes.min(max_single);
+    effective
+}
+
 /// Export `model` as a `SwarmTorchCheckpointV1` SafeTensors v1 binary payload (`ADR-0024` §3, `W11-04`)
 /// and publish it to `runs/<run_id>/blobs/sha256/<hex_digest>` using write-once atomic semantics.
 pub fn put_safetensors_checkpoint_v1<M: SwarmModel>(
@@ -785,9 +955,14 @@ pub fn put_safetensors_checkpoint_v1<M: SwarmModel>(
     schema: &swarm_torch_models::safetensors_v1::ModelTensorSchemaV1,
     limits: &swarm_torch_models::safetensors_v1::SafeTensorsLimitsV1,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
-    let bytes =
-        swarm_torch_models::safetensors_v1::export_safetensors_checkpoint_v1(model, schema, limits)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    check_f32_binary_payload_fits_cas(model.parameters().len(), "SafeTensors checkpoint")?;
+    let effective_limits = effective_cas_safetensors_limits(limits);
+    let bytes = swarm_torch_models::safetensors_v1::export_safetensors_checkpoint_v1(
+        model,
+        schema,
+        &effective_limits,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     publish_safetensors_blob(run_dir, &bytes)
 }
 
@@ -800,8 +975,12 @@ pub fn put_safetensors_checkpoint_with_layout_v1<M: SwarmModel>(
     layout: &swarm_torch_models::safetensors_v1::ModelFlatTensorLayoutV1,
     limits: &swarm_torch_models::safetensors_v1::SafeTensorsLimitsV1,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    check_f32_binary_payload_fits_cas(model.parameters().len(), "SafeTensors checkpoint")?;
+    let effective_limits = effective_cas_safetensors_limits(limits);
     let bytes = swarm_torch_models::safetensors_v1::export_safetensors_checkpoint_with_layout_v1(
-        model, layout, limits,
+        model,
+        layout,
+        &effective_limits,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     publish_safetensors_blob(run_dir, &bytes)
@@ -811,10 +990,24 @@ fn publish_safetensors_blob(
     run_dir: &Path,
     bytes: &[u8],
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    let bytes_len = u64::try_from(bytes.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SafeTensors checkpoint serialized size exceeds u64 range",
+        )
+    })?;
+    if bytes_len > MAX_SINGLE_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "SafeTensors checkpoint size {bytes_len} exceeds maximum {MAX_SINGLE_ARTIFACT_BYTES} bytes"
+            ),
+        ));
+    }
     let digest = CheckpointContentDigestV1::from_bytes_slice(bytes);
     write_once_cas_blob(run_dir, digest.as_bytes(), bytes)?;
     let uri = digest.to_cas_uri();
-    Ok((digest, uri, bytes.len() as u64))
+    Ok((digest, uri, bytes_len))
 }
 
 fn read_verified_safetensors_blob(

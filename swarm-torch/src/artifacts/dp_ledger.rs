@@ -46,8 +46,8 @@ use swarm_torch_core::observe::RunId;
 
 use super::bundle::{ManifestV1, RunArtifactBundle};
 use super::io::{
-    append_ndjson_with_policy, decode_hex_exact, hex_lower, open_regular_no_symlink,
-    parse_ndjson_slice_bounded, read_bytes_bounded, DurabilityPolicyV1, MAX_NDJSON_LINES,
+    append_ndjson_confined, decode_hex_exact, hex_lower, open_confined_regular_read,
+    parse_ndjson_slice_bounded, read_bytes_bounded_from_file, DurabilityPolicyV1, MAX_NDJSON_LINES,
     MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES,
 };
 
@@ -1537,15 +1537,15 @@ pub fn parse_and_validate_dp_ledger_slice(bytes: &[u8]) -> io::Result<Vec<DpLedg
 ///
 /// Returns an empty [`ValidatedDpLedgerV2`] when no ledger exists yet; fails closed on symlinks.
 pub fn read_validated_dp_ledger_v2(run_dir: &Path) -> io::Result<ValidatedDpLedgerV2> {
-    let path = run_dir.join(DP_LEDGER_REL_PATH);
-    match open_regular_no_symlink(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(ValidatedDpLedgerV2::empty());
-        }
-        Err(e) => return Err(e),
-    }
-    let bytes = read_bytes_bounded(&path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let (file, meta_len, path) =
+        match open_confined_regular_read(run_dir, Path::new(DP_LEDGER_REL_PATH), None) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(ValidatedDpLedgerV2::empty());
+            }
+            Err(e) => return Err(e),
+        };
+    let bytes = read_bytes_bounded_from_file(file, meta_len, &path, MAX_SINGLE_ARTIFACT_BYTES)?;
     parse_and_validate_dp_ledger_v2_slice(&bytes)
 }
 
@@ -1711,7 +1711,6 @@ pub fn append_dp_release_record_v2_durable(
     }
     let _ = entry.profile_identity.validate_and_decode()?;
 
-    let ledger_path = run_dir.join(DP_LEDGER_REL_PATH);
     let existing = read_validated_dp_ledger_v2(run_dir)?;
     if existing.replay_mode == DpLedgerReplayModeV1::LegacyV1ReadOnlyCompat {
         return Err(io::Error::new(
@@ -1755,7 +1754,12 @@ pub fn append_dp_release_record_v2_durable(
         None => [0.0f64; RDP_GRID_LEN],
     };
     validate_single_v2_entry_against_prev(&prev_cum, existing.entries_v2.last(), entry)?;
-    append_ndjson_with_policy(&ledger_path, entry, DurabilityPolicyV1::SyncEachAppend)?;
+    append_ndjson_confined(
+        run_dir,
+        Path::new(DP_LEDGER_REL_PATH),
+        entry,
+        DurabilityPolicyV1::SyncEachAppend,
+    )?;
     Ok(true)
 }
 
@@ -1774,7 +1778,6 @@ pub fn append_dp_release_record_durable(
             format!("invalid or unsupported legacy DpLedgerEntryV1 payload: {e}"),
         )
     })?;
-    let ledger_path = run_dir.join(DP_LEDGER_REL_PATH);
     let existing = read_validated_dp_ledger_v2(run_dir)?;
     if !existing.entries_v2.is_empty() {
         return Err(io::Error::new(
@@ -1815,7 +1818,12 @@ pub fn append_dp_release_record_durable(
         return Ok(false);
     }
     validate_legacy_v1_transition(existing.entries_v1_view.last(), entry)?;
-    append_ndjson_with_policy(&ledger_path, entry, DurabilityPolicyV1::SyncEachAppend)?;
+    append_ndjson_confined(
+        run_dir,
+        Path::new(DP_LEDGER_REL_PATH),
+        entry,
+        DurabilityPolicyV1::SyncEachAppend,
+    )?;
     Ok(true)
 }
 

@@ -66,8 +66,9 @@ pub(crate) use io::read_json;
 pub(crate) use io::{
     append_ndjson_with_policy, cmp_json_numbers, decode_hex_exact, hex_lower,
     open_regular_no_symlink, parse_finite_json_number_str, parse_json_slice,
-    parse_ndjson_slice_bounded, path_is_present_no_symlink, read_bytes_bounded, reject_if_symlink,
-    reject_path_or_parent_symlink, sync_parent_dir, write_json_pretty_atomic, write_once_cas_blob,
+    parse_ndjson_slice_bounded, path_is_present_confined, read_bytes_bounded,
+    read_bytes_bounded_confined, reject_if_symlink, reject_path_or_parent_symlink, sync_parent_dir,
+    write_json_pretty_atomic, write_once_cas_blob,
 };
 
 pub(crate) fn record_validation_error_to_io<E: core::fmt::Display>(e: E) -> std::io::Error {
@@ -76,3 +77,61 @@ pub(crate) fn record_validation_error_to_io<E: core::fmt::Display>(e: E) -> std:
 
 #[cfg(test)]
 mod tests;
+
+/// Shared test helpers for zero-effect assertions (`H-03`).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    /// `(is_dir, len, mtime, bytes)` per root-relative `/`-separated path.
+    pub(crate) type DirSnapshot =
+        BTreeMap<String, (bool, u64, Option<SystemTime>, Option<Vec<u8>>)>;
+
+    /// Full recursive snapshot of every directory and file under `root`, including `mtime`, so a
+    /// rewrite with identical bytes or a created-then-removed staging file is still detected.
+    /// `.bundle.lock` bytes are recorded as `None` only when the read fails because a live guard
+    /// holds the (mandatory on Windows) kernel lock; its length and `mtime` are always recorded.
+    pub(crate) fn snapshot_dir(root: &Path) -> DirSnapshot {
+        fn walk(root: &Path, dir: &Path, out: &mut DirSnapshot) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = if meta.is_dir() {
+                    None
+                } else {
+                    match fs::read(&path) {
+                        Ok(bytes) => Some(bytes),
+                        // Windows `ERROR_LOCK_VIOLATION` (33) when a live `BundleLockGuard` holds
+                        // the mandatory kernel lock on the root `.bundle.lock` file.
+                        Err(ref e)
+                            if cfg!(windows)
+                                && rel == super::BUNDLE_LOCK_FILE_NAME
+                                && e.raw_os_error() == Some(33) =>
+                        {
+                            None
+                        }
+                        Err(e) => panic!("snapshot read {rel}: {e}"),
+                    }
+                };
+                out.insert(
+                    rel,
+                    (meta.is_dir(), meta.len(), meta.modified().ok(), bytes),
+                );
+                if meta.is_dir() {
+                    walk(root, &path, out);
+                }
+            }
+        }
+        let mut out = DirSnapshot::new();
+        walk(root, root, &mut out);
+        out
+    }
+}

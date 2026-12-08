@@ -8,7 +8,7 @@
 //! eliminating two-inode unlink/recreate races and guaranteeing automatic kernel cleanup if a
 //! writer crashes (`SIGKILL` / abnormal process termination).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs4::{FileExt, TryLockError};
+
+use super::io::{
+    open_confined_lock_file, verify_opened_regular_handle_with_policy, HardLinkPolicy,
+};
 
 /// Canonical lockfile name inside `runs/<run_id>/`.
 pub const BUNDLE_LOCK_FILE_NAME: &str = ".bundle.lock";
@@ -122,7 +126,7 @@ impl BundleLockGuard {
         let start = Instant::now();
 
         loop {
-            match Self::try_acquire_lock(&lock_path) {
+            match Self::try_acquire_lock(run_dir) {
                 Ok(guard) => return Ok(guard),
                 Err(BundleLockError::BundleBusy { .. }) => match policy {
                     LockAcquisitionPolicy::FailFast => {
@@ -146,25 +150,30 @@ impl BundleLockGuard {
         }
     }
 
-    fn try_acquire_lock(lock_path: &Path) -> Result<Self, BundleLockError> {
-        // Never pass `.truncate(true)` here: truncation before holding the kernel lock would
-        // clobber an active holder's diagnostic metadata without mutual exclusion.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(BundleLockError::Io)?;
+    fn try_acquire_lock(run_dir: &Path) -> Result<Self, BundleLockError> {
+        // Confined non-following open (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` + handle
+        // regular-file verification) guarantees `.bundle.lock` never opens, locks, or truncates
+        // a symlink or Windows reparse-point target (`H-01` / `AUD-H07`).
+        let (mut file, lock_path) =
+            open_confined_lock_file(run_dir, BUNDLE_LOCK_FILE_NAME).map_err(BundleLockError::Io)?;
 
         match FileExt::try_lock(&file) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                return Err(BundleLockError::BundleBusy {
-                    lock_path: lock_path.to_path_buf(),
-                });
+                return Err(BundleLockError::BundleBusy { lock_path });
             }
             Err(TryLockError::Error(e)) => return Err(BundleLockError::Io(e)),
+        }
+
+        // Revalidate single-link regular-file ownership strictly UNDER the exclusive kernel lock
+        // before calling `set_len(0)` (`REV-03`).
+        if let Err(e) = verify_opened_regular_handle_with_policy(
+            &file,
+            &lock_path,
+            HardLinkPolicy::RequireSingleLink,
+        ) {
+            let _ = FileExt::unlock(&file);
+            return Err(BundleLockError::Io(e));
         }
 
         let now = SystemTime::now()
@@ -197,7 +206,7 @@ impl BundleLockGuard {
         }
 
         Ok(Self {
-            lock_path: lock_path.to_path_buf(),
+            lock_path,
             file: Some(file),
             lease_nonce,
         })

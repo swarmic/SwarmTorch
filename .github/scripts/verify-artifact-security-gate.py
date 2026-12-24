@@ -35,11 +35,17 @@ REQUIRED_SUITES = {
     "report_lib",
     "dp_authority_lib",
     "dp_crash_recovery_matrix",
+    "bundle_confinement",
     "schema_conformance",
     "cli_binaries",
 }
 
 COMMON_MANDATORY_TESTS = {
+    "artifacts::capability_tests::t_write_capability_works_on_its_own_bundle_and_no_other",
+    "artifacts::capability_tests::t_lock_guard_is_refused_for_another_bundle",
+    "artifacts::capability_tests::t_lock_file_replaced_while_being_locked_is_not_accepted",
+    "artifacts::capability_tests::t_capability_is_checked_again_by_every_write",
+    "artifacts::capability_tests::t_one_run_id_has_one_creator_and_losers_change_nothing",
     "artifacts::tests::t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected",
     "artifacts::tests::t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_collisions",
     "artifacts::tests::st05_persistent_bundle_lock_preserves_inode_and_survives_process_crash_and_contention",

@@ -311,6 +311,10 @@ def main() -> int:
             ["cargo", "test", "-p", "swarm-torch", "--test", "dp_crash_recovery_matrix", "--locked", "--", "--color=never"],
         ),
         (
+            "bundle_confinement",
+            ["cargo", "test", "-p", "swarm-torch", "--test", "bundle_confinement", "--locked", "--", "--color=never"],
+        ),
+        (
             "schema_conformance",
             ["cargo", "test", "-p", "swarm-torch", "--test", "schema_conformance", "--locked", "--", "--color=never"],
         ),
@@ -344,6 +348,11 @@ def main() -> int:
 
     # Mandatory capability tests: each must execute exactly 1 passed, 0 failed, 0 ignored, 1 result block
     mandatory_tests: list[str] = [
+        "artifacts::capability_tests::t_write_capability_works_on_its_own_bundle_and_no_other",
+        "artifacts::capability_tests::t_lock_guard_is_refused_for_another_bundle",
+        "artifacts::capability_tests::t_lock_file_replaced_while_being_locked_is_not_accepted",
+        "artifacts::capability_tests::t_capability_is_checked_again_by_every_write",
+        "artifacts::capability_tests::t_one_run_id_has_one_creator_and_losers_change_nothing",
         "artifacts::tests::t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected",
         "artifacts::tests::t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_collisions",
         "artifacts::tests::st05_persistent_bundle_lock_preserves_inode_and_survives_process_crash_and_contention",

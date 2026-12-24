@@ -6628,3 +6628,121 @@ fn dalek3_verifies_29f4b7ef_manifest_signature_and_persisted_dp_authority_recove
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn t_abandoned_spend_reaches_the_public_ledger_on_a_later_restart() {
+    let base = unique_test_dir("abandoned_restart");
+    let bundle_root = base.join("bundle");
+    let auth_dir = base.join("private_auth");
+    let anchor_dir = base.join("private_anchor");
+    let domain_id = sha256_bytes(b"domain-c2");
+    let creds = DpAuthorityCredentialsV1::from_master_seed([102u8; 32]).unwrap();
+    let peers = make_cohort(4);
+    let peer_ids: Vec<PeerId> = peers.iter().map(|p| p.peer_id).collect();
+    let dp_profile = certified_dp_profile(20.0);
+    let run_id = RunId::from_bytes([102u8; 16]);
+    let cutoff = DpCollectionCutoffV1 {
+        clock_epoch_id: 1,
+        deadline_unix_secs: 500,
+    };
+
+    let (mut session, mut coord, bundle_dir) = init_certified_bundle_and_coord(
+        &bundle_root,
+        run_id,
+        &peers,
+        dp_profile,
+        1.0,
+        UpdateKindV1::GradientV1,
+        None,
+    );
+    let attempt_id;
+    {
+        let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+        let anchor =
+            FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir).unwrap();
+        let mut ctrl = DpAttemptControllerV1::new(
+            store,
+            anchor,
+            creds.clone(),
+            CoordinatorOwnershipGenerationV1::new(1, [1u8; 32]).unwrap(),
+        );
+        ctrl.configure_genesis(
+            domain_id,
+            run_id,
+            dp_profile,
+            1.0,
+            DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+            &coord.parent_digest().to_hex(),
+            None,
+            1_000,
+        )
+        .unwrap();
+        attempt_id = coord
+            .begin_dp_attempt_with_authority(&mut ctrl, cutoff, None, &session, 1_100)
+            .unwrap();
+        ctrl.set_fault_hook(Some(DpAuthorityFaultHookV1::FailAfterDebitBeforeSanitized));
+        assert!(coord
+            .finalize_dp_round_with_authority::<CountingOptimizer, NoopFitness, _, _>(
+                &mut ctrl,
+                &attempt_id,
+                clock_at_cutoff(cutoff),
+                None,
+                None,
+                &mut session,
+                1_200,
+            )
+            .is_err());
+    }
+    // Restart #1 transitions `DebitDurable -> SpentAbandoned` (and marks anchor abandoned).
+    {
+        let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+        let anchor =
+            FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir).unwrap();
+        let mut ctrl = DpAttemptControllerV1::new(
+            store,
+            anchor,
+            creds.clone(),
+            CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
+        );
+        let DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(ab1) = ctrl
+            .recover_and_reconcile_with_sink(&peer_ids, None, &TrustPolicy::LegacyPermissive, 1_300)
+            .unwrap()
+        else {
+            panic!("restart #1 expected AbandonedNeedsFreshAttempt");
+        };
+        assert_eq!(ab1.abandoned_attempt_id, attempt_id);
+        assert!(ab1.debit_authorization.abandoned_attempt);
+    }
+    // Restart #2 directly from `SpentAbandoned` must ALSO succeed cleanly!
+    {
+        let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap();
+        let anchor =
+            FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir).unwrap();
+        let mut ctrl = DpAttemptControllerV1::new(
+            store,
+            anchor,
+            creds,
+            CoordinatorOwnershipGenerationV1::new(3, [3u8; 32]).unwrap(),
+        );
+        let DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(ab2) = ctrl
+            .recover_and_reconcile_with_sink(
+                &peer_ids,
+                Some(session.sink()),
+                &TrustPolicy::LegacyPermissive,
+                1_400,
+            )
+            .unwrap()
+        else {
+            panic!("restart #2 from SpentAbandoned must NOT halt with SpendAnchorDivergence");
+        };
+        assert_eq!(ab2.abandoned_attempt_id, attempt_id);
+        assert!(ab2.debit_authorization.abandoned_attempt);
+    }
+    let ledger = fs::read_to_string(bundle_dir.join("dp/ledger.ndjson")).unwrap_or_default();
+    assert_eq!(
+        ledger.matches("\"abandoned_attempt\":true").count(),
+        1,
+        "public ledger: {ledger:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}

@@ -9,7 +9,8 @@
 //! 4. `SwarmTorchCheckpointV1` SafeTensors v1 CAS checkpoint export and cryptographic verification (`W11-04`).
 
 use swarm_torch::artifacts::{
-    get_verified_safetensors_checkpoint_v1, put_safetensors_checkpoint_v1,
+    get_verified_safetensors_checkpoint_v1, ArtifactWriteProfile, LockAcquisitionPolicy,
+    RunArtifactSink,
 };
 use swarm_torch::core::aggregation::{
     aggregate_verifiable_shared_seed_sparse_v1, aggregate_with_bucketing_v1, AggregationBudget,
@@ -20,6 +21,7 @@ use swarm_torch::core::compression::{
     SharedSeedCommitmentMessageV1, SharedSeedOpeningMessageV1, SharedSeedResidualCompressor,
     SharedSeedScalingProfile, SparseRoundContextV1, SHARED_SEED_SAMPLER_VERSION_V1,
 };
+use swarm_torch::core::observe::RunId;
 use swarm_torch::core::traits::{GradientUpdate, PeerId, SwarmModel};
 use swarm_torch::models::safetensors_v1::{ModelTensorSchemaV1, SafeTensorsLimitsV1};
 use swarm_torch::models::simple::LinearModel;
@@ -200,18 +202,25 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir)?;
 
+    let sink = RunArtifactSink::create_locked(
+        &temp_dir,
+        RunId::from_bytes(run_id),
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )?;
     let schema = ModelTensorSchemaV1::for_linear(4, 2)?;
     let st_limits = SafeTensorsLimitsV1::default();
     let (digest, cas_uri, size_bytes) =
-        put_safetensors_checkpoint_v1(&temp_dir, &global_model, &schema, &st_limits)?;
+        sink.put_safetensors_checkpoint_v1(&global_model, &schema, &st_limits)?;
     let restored = get_verified_safetensors_checkpoint_v1(
-        &temp_dir,
+        sink.bundle().run_dir(),
         LinearModel::new(4, 2)?,
         &digest,
         &schema,
         &st_limits,
     )?;
     assert_eq!(restored.parameters(), global_model.parameters());
+    drop(sink);
     let _ = std::fs::remove_dir_all(&temp_dir);
 
     println!(

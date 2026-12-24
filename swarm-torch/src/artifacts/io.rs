@@ -421,6 +421,33 @@ pub(crate) fn query_opened_file_stats(file: &File, path: &Path) -> io::Result<Op
     }
 }
 
+/// Identity of the regular file now at `path`, without following a symlink at `path` itself.
+pub(crate) fn file_object_identity_at(path: &Path) -> io::Result<FileObjectIdentityV1> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(FileObjectIdentityV1 {
+            volume_or_dev: meta.dev(),
+            object_id: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        apply_no_follow_flags(&mut opts);
+        let file = open_no_follow(&opts, path)?;
+        Ok(query_opened_file_stats(&file, path)?.identity)
+    }
+}
+
 /// Verify an already-opened handle is a regular, non-reparse file satisfying `policy` (`REV-03`).
 pub(crate) fn verify_opened_regular_handle_with_policy(
     file: &File,
@@ -613,6 +640,52 @@ pub(crate) fn ensure_dir_confined(root: &Path, rel_dir: &Path) -> io::Result<Pat
         }
     }
     Ok(cur)
+}
+
+/// Atomically create a single new child directory `<root>/<single_component>` without swallowing
+/// `AlreadyExists` (`REV-15`), rejecting symlinks/reparse points and syncing `<root>` on POSIX.
+///
+/// Unlike [`ensure_dir_confined`], this primitive is strictly **exclusive**: if the target entry
+/// already exists (whether as a complete bundle, a partial-init leftover from a prior crash, a
+/// file, or a symlink/junction), it fails closed without mutating or auto-deleting the existing
+/// entry (returning `InvalidData` for symlinks/reparse points and `AlreadyExists` otherwise).
+pub(crate) fn create_dir_exclusive_confined(
+    root: &Path,
+    single_component: &str,
+) -> io::Result<PathBuf> {
+    validate_bundle_root(root)?;
+    let comps = collect_normal_rel_components(Path::new(single_component))?;
+    if comps.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected single normal directory name, got {single_component:?}"),
+        ));
+    }
+    let target = root.join(comps[0]);
+    match fs::create_dir(&target) {
+        Ok(()) => {
+            sync_parent_dir_for_created_dir(&target)?;
+            Ok(target)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing symlink or reparse point at exclusive bundle target {}",
+                            target.display()
+                        ),
+                    ));
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("run artifact bundle already exists: {}", target.display()),
+            ))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Validate `root` and every existing ancestor and leaf component of `rel` under `root` (`H-01` /
@@ -1288,7 +1361,7 @@ pub enum DurabilityPolicyV1 {
     #[default]
     SyncEachAppend,
     /// Write and flush userspace buffers on each append; defer `File::sync_all()` until commit
-    /// or [`super::RunArtifactBundle::sync_required_v1`] prior to manifest signing.
+    /// or `super::RunArtifactBundle::sync_required_v1` prior to manifest signing.
     SyncAtCommit,
 }
 

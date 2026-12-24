@@ -12,7 +12,9 @@ use swarm_torch::artifacts::schema_check::{
     MANIFEST_SCHEMA_JSON, MATERIALIZATION_SCHEMA_JSON, METRIC_SCHEMA_JSON, REGISTRY_SCHEMA_JSON,
     RUN_SCHEMA_JSON, SPAN_SCHEMA_JSON,
 };
-use swarm_torch::artifacts::{RunArtifactBundle, TrustPolicy};
+use swarm_torch::artifacts::{
+    ArtifactWriteProfile, LockAcquisitionPolicy, RunArtifactSink, TrustPolicy,
+};
 use swarm_torch_core::crypto::KeyPair;
 use swarm_torch_core::dataops::{
     AuthModeMarker, CacheDecisionV0, DatasetEntryV1, DatasetLineageV1, DatasetRegistryV1,
@@ -72,7 +74,13 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0x42; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let sink = RunArtifactSink::create_locked(
+        &base,
+        run_id,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
 
     let node_a_id = node_id_from_key("ingest/raw");
     let node_b_id = node_id_from_key("transform/clean");
@@ -132,7 +140,7 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
             asset_key: Some("dataset://ns/raw".to_string()),
         }],
     };
-    bundle.write_graph(&graph).unwrap();
+    sink.write_graph(&graph).unwrap();
 
     let entry = DatasetEntryV1 {
         asset_key: "dataset://ns/raw".to_string(),
@@ -151,13 +159,12 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         license_flags: vec!["Apache-2.0".to_string()],
         pii_tags: vec![],
     };
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1 {
-            schema_version: 1,
-            datasets: vec![entry.clone()],
-        })
-        .unwrap();
-    bundle.append_registry_update(&entry).unwrap();
+    sink.write_dataset_registry(&DatasetRegistryV1 {
+        schema_version: 1,
+        datasets: vec![entry.clone()],
+    })
+    .unwrap();
+    sink.append_registry_update(&entry).unwrap();
 
     let edge = LineageEdgeV1 {
         input_fingerprint_v0: "a".repeat(64),
@@ -165,13 +172,12 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         node_id: node_b_id,
         op_kind: OpKind::Data,
     };
-    bundle
-        .write_dataset_lineage(&DatasetLineageV1 {
-            schema_version: 1,
-            edges: vec![edge.clone()],
-        })
-        .unwrap();
-    bundle.append_lineage_edge_update(&edge).unwrap();
+    sink.write_dataset_lineage(&DatasetLineageV1 {
+        schema_version: 1,
+        edges: vec![edge.clone()],
+    })
+    .unwrap();
+    sink.append_lineage_edge_update(&edge).unwrap();
 
     // Test lossless u64::MAX nanosecond precision (> 2^53 - 1).
     let mut attrs = AttrMap::new();
@@ -186,7 +192,7 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         end_unix_nanos: Some(u64::MAX),
         attrs: attrs.clone(),
     };
-    bundle.append_span(&span).unwrap();
+    sink.append_span(&span).unwrap();
 
     let event = EventRecord {
         schema_version: 1,
@@ -196,7 +202,7 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         name: "quorum_committed".to_string(),
         attrs: attrs.clone(),
     };
-    bundle.append_event(&event).unwrap();
+    sink.append_event(&event).unwrap();
 
     let metric = MetricRecord {
         schema_version: 1,
@@ -208,7 +214,7 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         unit: Some("nats".to_string()),
         attrs,
     };
-    bundle.append_metric(&metric).unwrap();
+    sink.append_metric(&metric).unwrap();
 
     let mat_v1 = MaterializationRecordV1 {
         schema_version: 1,
@@ -224,7 +230,7 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         quality_flags: None,
         unsafe_surface: false,
     };
-    bundle.append_materialization(&mat_v1).unwrap();
+    sink.append_materialization(&mat_v1).unwrap();
 
     let mat_v2 = MaterializationRecordV2 {
         schema_version: MATERIALIZATION_SCHEMA_V2,
@@ -255,17 +261,17 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         error_code: None,
         quality: None,
     };
-    bundle.append_materialization_v2(&mat_v2).unwrap();
+    sink.append_materialization_v2(&mat_v2).unwrap();
 
     let signer = KeyPair::from_seed([0x55; 32]).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    sink.seal_and_finalize(Some(&signer)).unwrap();
 
     let policy = TrustPolicy::Strict {
         trusted_public_keys: vec![*signer.public_key()],
         expected_run_id: Some(run_id),
         min_signed_unix_nanos: Some(1),
     };
-    let verified = bundle.verify_and_load(&policy).unwrap();
+    let verified = sink.bundle().verify_and_load(&policy).unwrap();
     validate_verified_bundle_schemas(&verified)
         .expect("all verified bundle files must conform to Draft 2020-12 schemas");
 

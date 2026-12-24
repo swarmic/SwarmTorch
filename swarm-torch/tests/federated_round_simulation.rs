@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use swarm_torch::artifacts::{
-    put_checkpoint_model, ArtifactWriteProfile, CheckpointContentDigestV1, DataOpsSession,
-    LockAcquisitionPolicy, TrustPolicy,
+    ArtifactWriteProfile, CheckpointContentDigestV1, DataOpsSession, LockAcquisitionPolicy,
+    TrustPolicy,
 };
 use swarm_torch::coordinator::{
     encode_compressed_update_payload_v2, RoundCoordinatorConfig, RoundError, SubmissionDecision,
@@ -735,8 +735,7 @@ fn scenario_6_cas_cache_hit_bypass_tamper_rejection_and_post_seal_fence() {
 
     let mut model = LinearModel::new(2, 1).unwrap();
     model.load_parameters(&[1.0, 2.0, 0.5]).unwrap();
-    let (digest, cas_uri, _) =
-        put_checkpoint_model(session.sink().bundle().run_dir(), &model).unwrap();
+    let (digest, cas_uri, _) = session.sink().put_checkpoint_model(&model).unwrap();
 
     let graph = GraphV1 {
         schema_version: 1,
@@ -839,7 +838,7 @@ fn scenario_6_cas_cache_hit_bypass_tamper_rejection_and_post_seal_fence() {
 
     // Restore valid CAS blob before sealing and signing the bundle
     fs::remove_file(&blob_path).unwrap();
-    let _ = put_checkpoint_model(session.sink().bundle().run_dir(), &model).unwrap();
+    let _ = session.sink().put_checkpoint_model(&model).unwrap();
 
     let signer = KeyPair::from_seed([0x77; 32]).unwrap();
     let cloned_sink = Arc::clone(session.sink());

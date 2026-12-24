@@ -84,9 +84,14 @@ struct SnapshotPairWrite {
 }
 
 impl SnapshotPairWrite {
-    fn write(&self, bundle: &RunArtifactBundle) -> io::Result<()> {
-        bundle.write_dataset_registry(&self.registry)?;
-        bundle.write_dataset_lineage(&self.lineage)?;
+    fn write(
+        &self,
+        bundle: &RunArtifactBundle,
+        cap: &super::lock::BundleWriteCap<'_>,
+    ) -> io::Result<()> {
+        cap.verify_target(bundle.run_dir())?;
+        bundle.write_dataset_registry(cap, &self.registry)?;
+        bundle.write_dataset_lineage(cap, &self.lineage)?;
         let run_dir = bundle.run_dir();
         let (reg_sha, _) =
             sha256_and_len_confined(run_dir, Path::new("datasets/registry.json"), None)?;
@@ -195,7 +200,7 @@ impl DataOpsSession {
         let snapshot_profile = profile.snapshot_profile;
         let sink = Arc::new(RunArtifactSink::with_profile_and_lock(
             bundle, profile, lock_guard,
-        ));
+        )?);
         Ok(Self::with_profile(sink, snapshot_profile))
     }
 
@@ -319,7 +324,7 @@ impl DataOpsSession {
 
         let sink = Arc::new(RunArtifactSink::with_profile_and_lock(
             bundle, profile, lock_guard,
-        ));
+        )?);
         let next_record_seq = max_seq.checked_add(1).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -364,7 +369,7 @@ impl DataOpsSession {
         let (pair, _) = self.pending_snapshot_pair()?;
         let (sealed_generation, manifest) = self
             .sink
-            .seal_and_finalize_after(signer, |bundle| pair.write(bundle))?;
+            .seal_and_finalize_after(signer, |bundle, cap| pair.write(bundle, cap))?;
         Ok(SessionCommitReceiptV1 {
             run_id: self.sink.bundle().run_id(),
             sealed_generation,
@@ -460,10 +465,10 @@ impl DataOpsSession {
         };
         let (total_write_ops, force_unsigned_manifest) = self.batch_write_plan(1, will_flush)?;
         self.sink
-            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle| {
-                bundle.append_registry_update(&updated)?;
+            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle, cap| {
+                bundle.append_registry_update(cap, &updated)?;
                 if let Some(ref pair) = maybe_pair {
-                    pair.write(bundle)?;
+                    pair.write(bundle, cap)?;
                 }
                 Ok(())
             })?;
@@ -511,10 +516,10 @@ impl DataOpsSession {
         };
         let (total_write_ops, force_unsigned_manifest) = self.batch_write_plan(1, will_flush)?;
         self.sink
-            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle| {
-                bundle.append_registry_update(&entry)?;
+            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle, cap| {
+                bundle.append_registry_update(cap, &entry)?;
                 if let Some(ref pair) = maybe_pair {
-                    pair.write(bundle)?;
+                    pair.write(bundle, cap)?;
                 }
                 Ok(())
             })?;
@@ -859,18 +864,18 @@ impl DataOpsSession {
         let (total_write_ops, force_unsigned_manifest) =
             self.batch_write_plan(leading_write_ops, will_flush)?;
         self.sink
-            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle| {
+            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle, cap| {
                 for entry in &staged_entries {
-                    bundle.append_registry_update(entry)?;
+                    bundle.append_registry_update(cap, entry)?;
                 }
                 for (_, edge) in &staged_new_edges {
-                    bundle.append_lineage_edge_update(edge)?;
+                    bundle.append_lineage_edge_update(cap, edge)?;
                 }
                 for mat in &staged_materializations {
-                    bundle.append_materialization_v2(mat)?;
+                    bundle.append_materialization_v2(cap, mat)?;
                 }
                 if let Some(ref pair) = maybe_pair {
-                    pair.write(bundle)?;
+                    pair.write(bundle, cap)?;
                 }
                 Ok(())
             })?;
@@ -1044,7 +1049,7 @@ impl DataOpsSession {
     pub fn finalize(&mut self) -> io::Result<()> {
         let (pair, next_pair_seq) = self.pending_snapshot_pair()?;
         self.sink
-            .finalize_manifest_after(|bundle| pair.write(bundle))?;
+            .finalize_manifest_after(|bundle, cap| pair.write(bundle, cap))?;
         self.next_snapshot_pair_seq = next_pair_seq;
         Ok(())
     }
@@ -1200,9 +1205,9 @@ impl DataOpsSession {
         let write_ops = u64::try_from(staged.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "sink write counter overflow")
         })?;
-        self.sink.mutate_batch(write_ops, false, |bundle| {
+        self.sink.mutate_batch(write_ops, false, |bundle, cap| {
             for record in &staged {
-                bundle.append_materialization_v2(record)?;
+                bundle.append_materialization_v2(cap, record)?;
             }
             Ok(())
         })?;
@@ -1338,9 +1343,9 @@ impl DataOpsSession {
         // Destructive invalidation must flush snapshots immediately even under Streaming profile
         // so `registry.json` and `registry_updates.ndjson` remain consistent on disk.
         self.sink
-            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle| {
-                bundle.rewrite_registry_updates(&remaining_entries)?;
-                pair.write(bundle)
+            .mutate_batch(total_write_ops, force_unsigned_manifest, |bundle, cap| {
+                bundle.rewrite_registry_updates(cap, &remaining_entries)?;
+                pair.write(bundle, cap)
             })?;
         for out in &node.outputs {
             let _ = self.registry.remove(&out.asset_key);
@@ -1476,6 +1481,7 @@ fn default_execution_profile(trust: ExecutionTrust) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::test_support::{create_bundle, finalize_unsigned};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1484,9 +1490,7 @@ mod tests {
     use swarm_torch_core::observe::RunId;
     use swarm_torch_core::run_graph::{AssetRefV1, CanonParams, OpKind};
 
-    use crate::artifacts::cas::{
-        write_committed_head_v1, CommittedHeadV1, COMMITTED_HEAD_SCHEMA_V1,
-    };
+    use crate::artifacts::cas::{CommittedHeadV1, COMMITTED_HEAD_SCHEMA_V1};
     use crate::artifacts::io::write_once_cas_blob;
     use crate::artifacts::lock::{BundleLockError, BundleLockGuard};
     use crate::artifacts::test_support::snapshot_dir;
@@ -1765,28 +1769,25 @@ mod tests {
         //    with zero effect; `next_snapshot_pair_seq == u64::MAX` also fails with zero effect.
         {
             let run_id = RunId::from_bytes([0xD3; 16]);
-            let bundle = RunArtifactBundle::create(base.join("close_pinned"), run_id).unwrap();
+            let bundle = create_bundle(base.join("close_pinned"), run_id).unwrap();
             let run_dir = bundle.run_dir().to_path_buf();
             {
                 let sink =
                     RunArtifactSink::new_locked(bundle.clone(), LockAcquisitionPolicy::FailFast)
                         .unwrap();
                 let (_, pinned_sha) = sink.finalize_checkpoint_manifest(0, Some(&signer)).unwrap();
-                write_committed_head_v1(
-                    &run_dir,
-                    &CommittedHeadV1 {
-                        schema_version: COMMITTED_HEAD_SCHEMA_V1,
-                        run_id,
-                        generation: 0,
-                        round_id: 0,
-                        manifest_sha256: pinned_sha,
-                        resume_state_cas_uri: format!("cas://sha256/{}", "ab".repeat(32)),
-                        committed_unix_nanos: 1,
-                    },
-                )
+                sink.write_committed_head_v1(&CommittedHeadV1 {
+                    schema_version: COMMITTED_HEAD_SCHEMA_V1,
+                    run_id,
+                    generation: 0,
+                    round_id: 0,
+                    manifest_sha256: pinned_sha,
+                    resume_state_cas_uri: format!("cas://sha256/{}", "ab".repeat(32)),
+                    committed_unix_nanos: 1,
+                })
                 .unwrap();
             }
-            bundle.finalize_manifest().unwrap();
+            finalize_unsigned(&bundle).unwrap();
 
             let mut session = DataOpsSession::open(
                 &run_dir,

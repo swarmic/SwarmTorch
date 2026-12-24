@@ -585,10 +585,9 @@ pub fn execute_graph_with_isolation(
                 input_content_types.insert(input.asset_key.clone(), ct.to_string());
             }
         }
-        let run_dir = session.sink().bundle().run_dir().to_path_buf();
         let runner_result = runner.run_in_session_with_content_types(
             &context,
-            &run_dir,
+            session.sink(),
             &node,
             &inputs,
             session.sink().as_ref(),
@@ -845,6 +844,7 @@ fn emit_scheduler_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::test_support::create_bundle;
 
     use std::fs;
     use std::path::PathBuf;
@@ -857,7 +857,7 @@ mod tests {
         AssetRefV1, CachePolicyV0, CanonParams, EdgeV1, ExecutionTrust, OpKind,
     };
 
-    use crate::artifacts::{LockAcquisitionPolicy, RunArtifactBundle, RunArtifactSink};
+    use crate::artifacts::{LockAcquisitionPolicy, RunArtifactSink};
     use crate::native_runner::{
         ColumnDtypeV1, ColumnSchemaV1, ColumnarTableV1, RunnerExecutionModeV1,
         CONTENT_TYPE_COLUMNAR_JSON_V1, CONTENT_TYPE_NDJSON,
@@ -924,7 +924,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let run_id = RunId::from_bytes([0x42; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let bundle = create_bundle(&base, run_id).unwrap();
         let sink =
             Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
         (base, DataOpsSession::new(sink))
@@ -1127,7 +1127,6 @@ mod tests {
 
     #[test]
     fn scheduler_verified_cache_hit_and_cas_deletion_invalidation() {
-        use crate::artifacts::put_checkpoint_model;
         use swarm_torch_models::simple::LinearModel;
 
         let (base, mut session) = create_session("cache_hit_and_cas_invalidation");
@@ -1165,8 +1164,7 @@ mod tests {
         use swarm_torch_core::traits::SwarmModel;
         let mut model = LinearModel::new(2, 1).unwrap();
         model.load_parameters(&[1.0, 2.0, 0.5]).unwrap();
-        let (digest, cas_uri, _) =
-            put_checkpoint_model(session.sink().bundle().run_dir(), &model).unwrap();
+        let (digest, cas_uri, _) = session.sink().put_checkpoint_model(&model).unwrap();
         session
             .bind_output_cas_uri(
                 "dataset://ns/cached_out",

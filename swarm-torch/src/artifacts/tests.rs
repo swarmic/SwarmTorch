@@ -1,4 +1,7 @@
 use super::*;
+use crate::artifacts::test_support::{
+    create_bundle, finalize_signed, finalize_unsigned, with_lock,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -38,7 +41,7 @@ fn bundle_manifest_roundtrip() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([1u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     // Append at least one span record.
     let span = SpanRecord {
@@ -51,7 +54,7 @@ fn bundle_manifest_roundtrip() {
         end_unix_nanos: Some(2),
         attrs: AttrMap::new(),
     };
-    bundle.append_span(&span).unwrap();
+    with_lock(bundle.run_dir(), |cap| bundle.append_span(cap, &span)).unwrap();
 
     // Append at least one materialization record.
     let m = MaterializationRecordV1 {
@@ -68,9 +71,12 @@ fn bundle_manifest_roundtrip() {
         quality_flags: None,
         unsafe_surface: false,
     };
-    bundle.append_materialization(&m).unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization(cap, &m)
+    })
+    .unwrap();
 
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     bundle.validate_manifest().unwrap();
 
     // Cleanup.
@@ -84,7 +90,7 @@ fn validate_manifest_rejects_missing_required_entries() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([12u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let manifest_path = bundle.run_dir().join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -119,7 +125,7 @@ fn validate_manifest_rejects_duplicate_paths() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([13u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let manifest_path = bundle.run_dir().join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -157,7 +163,7 @@ fn validate_manifest_rejects_parent_traversal_path() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([14u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let outside = bundle
         .run_dir()
@@ -200,7 +206,7 @@ fn validate_manifest_rejects_absolute_path() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([15u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let abs = std::env::temp_dir().join(format!(
         "swarmtorch_absolute_target_{}_{}",
@@ -247,7 +253,7 @@ fn validate_manifest_rejects_windows_drive_absolute_path() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([19u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let manifest_path = bundle.run_dir().join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -283,7 +289,7 @@ fn validate_manifest_rejects_windows_verbatim_prefix_path() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([20u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let manifest_path = bundle.run_dir().join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -323,7 +329,7 @@ fn validate_manifest_rejects_symlink_escape_windows() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([21u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let outside = base.join("outside_target_windows.bin");
     fs::write(&outside, b"outside-data").unwrap();
@@ -389,7 +395,7 @@ fn validate_manifest_rejects_symlink_escape() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([16u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let outside = base.join("outside_target.bin");
     fs::write(&outside, b"outside-data").unwrap();
@@ -440,7 +446,7 @@ fn validate_manifest_accepts_legitimate_nested_path() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([17u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     bundle
         .validate_manifest()
         .expect("valid nested bundle paths should pass");
@@ -455,7 +461,7 @@ fn validate_manifest_requires_registry_updates_ndjson() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([18u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let manifest_path = bundle.run_dir().join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -495,7 +501,7 @@ fn emit_span_rejects_oversized_name_at_write_time() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([111u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let span = SpanRecord {
@@ -524,7 +530,7 @@ fn emit_event_rejects_too_many_attrs_at_write_time() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([112u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let mut attrs = AttrMap::new();
@@ -555,7 +561,7 @@ fn emit_metric_accepts_valid_record_at_write_time() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([113u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let metric = MetricRecord {
@@ -582,7 +588,7 @@ fn emit_metric_rejects_oversized_unit_at_write_time() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([114u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink = RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap();
 
     let metric = MetricRecord {
@@ -611,7 +617,7 @@ fn graph_write_normalizes_ids_and_hashes() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([9u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let mut graph = GraphV1::default();
     graph.nodes.push(NodeV1 {
@@ -639,7 +645,10 @@ fn graph_write_normalizes_ids_and_hashes() {
         op_hash: None,
     });
 
-    bundle.write_graph(&graph).unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_graph_unlocked(cap, &graph)
+    })
+    .unwrap();
 
     let on_disk: GraphV1 = read_json(&bundle.run_dir().join("graph.json")).unwrap();
     assert_eq!(on_disk.schema_version, 1);
@@ -669,7 +678,7 @@ fn write_graph_rejects_oversized_node_key() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([10u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let mut graph = GraphV1::default();
     graph.nodes.push(NodeV1 {
@@ -691,7 +700,9 @@ fn write_graph_rejects_oversized_node_key() {
         op_hash: None,
     });
 
-    let result = bundle.write_graph(&graph);
+    let result = with_lock(bundle.run_dir(), |cap| {
+        bundle.write_graph_unlocked(cap, &graph)
+    });
     assert!(
         result.is_err(),
         "write_graph must reject oversized node_key"
@@ -712,7 +723,7 @@ fn write_graph_accepts_node_with_execution_hint() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([55u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let mut graph = GraphV1::default();
     graph.nodes.push(NodeV1 {
@@ -738,9 +749,10 @@ fn write_graph_accepts_node_with_execution_hint() {
         op_hash: None,
     });
 
-    bundle
-        .write_graph(&graph)
-        .expect("execution_hint should be accepted on write path");
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_graph_unlocked(cap, &graph)
+    })
+    .expect("execution_hint should be accepted on write path");
     let on_disk: GraphV1 = read_json(&bundle.run_dir().join("graph.json")).unwrap();
     assert_eq!(on_disk.nodes.len(), 1);
     assert!(on_disk.nodes[0].execution_hint.is_some());
@@ -817,7 +829,7 @@ fn materialize_multi_output_is_all_or_nothing_on_write_failure() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([14u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -906,7 +918,7 @@ fn materialize_failure_preserves_in_memory_session_state() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([15u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -994,7 +1006,7 @@ fn fingerprint_changes_when_node_def_changes() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([10u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1025,7 +1037,7 @@ fn fingerprint_changes_when_node_def_changes() {
         .insert("delimiter".to_string(), CanonValue::Str(",".to_string()));
 
     // Create new session to simulate different parse options
-    let bundle2 = RunArtifactBundle::create(
+    let bundle2 = create_bundle(
         temp_dir("fp_changes_node_def2"),
         RunId::from_bytes([11u8; 16]),
     )
@@ -1063,7 +1075,7 @@ fn fingerprint_changes_when_upstream_changes() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([20u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1167,7 +1179,7 @@ fn multi_output_fingerprints_unique() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([25u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1244,7 +1256,7 @@ fn lineage_dedupes_repeated_edges() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([30u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1327,7 +1339,7 @@ fn snapshot_determinism() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([40u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1397,7 +1409,7 @@ fn trust_propagates_from_untrusted_input() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([50u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1481,7 +1493,7 @@ fn unsafe_reasons_include_untrusted_input() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([51u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1557,7 +1569,7 @@ fn trust_propagates_from_unsafe_extension() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([60u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1629,7 +1641,7 @@ fn unsafe_reasons_include_unsafe_extension() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([61u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1705,7 +1717,7 @@ fn untrusted_transform_audit_adds_unsafe_extension_reason() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([62u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1784,7 +1796,7 @@ fn source_descriptor_rejects_oversized_uri() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([62u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1822,7 +1834,7 @@ fn source_descriptor_rejects_oversized_etag_or_version() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([63u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1862,7 +1874,7 @@ fn materialize_fails_on_missing_input_asset() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([70u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1907,7 +1919,7 @@ fn materialize_fails_on_invalid_input_fingerprint_hex() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([71u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -1976,7 +1988,7 @@ fn lineage_uses_pre_mutation_input_fingerprint_for_in_place_transform() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([72u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2051,7 +2063,7 @@ fn materialize_rejects_output_not_declared_in_node() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([73u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2114,7 +2126,7 @@ fn materialize_rejects_missing_declared_node_output() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([74u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2180,7 +2192,7 @@ fn materialize_rejects_duplicate_output_asset_keys() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([75u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2247,7 +2259,7 @@ fn materialize_rejects_duplicate_declared_node_outputs() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([76u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2318,7 +2330,7 @@ fn predict_err_on_missing_input() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([80u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let session = DataOpsSession::new(Arc::clone(&sink));
@@ -2355,7 +2367,7 @@ fn predict_err_on_output_contract_violation() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([83u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2421,7 +2433,7 @@ fn schema_aware_prediction_matches_materialization() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([81u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2512,7 +2524,7 @@ fn cache_hit_is_asset_key_scoped() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([82u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2583,7 +2595,7 @@ fn materialization_v2_includes_input_provenance() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([90u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2664,7 +2676,7 @@ fn cache_hit_is_derived_from_cache_decision() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([91u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -2782,7 +2794,7 @@ fn registry_updates_log_replays_to_snapshot_equivalence() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([101u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session =
@@ -2893,7 +2905,7 @@ fn lineage_updates_log_replays_to_snapshot_equivalence() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([102u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session =
@@ -3007,7 +3019,7 @@ fn streaming_profile_defers_snapshot_rewrite_until_interval() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([103u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session =
@@ -3095,7 +3107,7 @@ fn strict_profile_updates_manifest_on_each_write() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([104u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let profile = ArtifactWriteProfile {
         snapshot_profile: SnapshotProfile::strict(),
         manifest_policy: ManifestRefreshPolicy::Always,
@@ -3163,7 +3175,7 @@ fn manifest_interval_policy_refreshes_after_n_writes() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([105u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let profile = ArtifactWriteProfile {
         snapshot_profile: SnapshotProfile::strict(),
         manifest_policy: ManifestRefreshPolicy::IntervalN(2),
@@ -3209,7 +3221,7 @@ fn artifact_pipeline_smoke_after_artifacts_module_split() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([106u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -3272,7 +3284,7 @@ fn materialization_schema_stable_after_artifacts_module_split() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([107u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let sink =
         Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     let mut session = DataOpsSession::new(Arc::clone(&sink));
@@ -3349,7 +3361,7 @@ fn bundle_lock_guard_rejects_concurrent_acquisition_with_bundle_busy() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0x61; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let guard_1 = bundle
         .acquire_lock(LockAcquisitionPolicy::FailFast)
@@ -3381,13 +3393,12 @@ fn validate_manifest_strict_verifies_ed25519_signature_and_rejects_tampering() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0x62; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let signer = KeyPair::from_seed([0x77; 32]).unwrap();
     let untrusted = KeyPair::from_seed([0x88; 32]).unwrap();
 
-    let signed_manifest = bundle
-        .finalize_signed_manifest(&signer)
-        .expect("signing manifest should succeed");
+    let signed_manifest =
+        finalize_signed(&bundle, &signer).expect("signing manifest should succeed");
     assert!(signed_manifest.signature.is_some());
 
     // 1. Strict policy with signer's public key succeeds.
@@ -3442,8 +3453,8 @@ fn validate_manifest_strict_rejects_unsigned_manifest() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0x63; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    bundle.finalize_manifest().unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let signer = KeyPair::from_seed([0x79; 32]).unwrap();
     let strict_policy = TrustPolicy::Strict {
@@ -3496,7 +3507,7 @@ fn st05_persistent_bundle_lock_preserves_inode_and_survives_process_crash_and_co
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xB1; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let lock_path = bundle.run_dir().join(BUNDLE_LOCK_FILE_NAME);
     assert!(
         lock_path.exists(),
@@ -3596,11 +3607,11 @@ fn st05_persistent_bundle_lock_preserves_inode_and_survives_process_crash_and_co
     releaser.join().unwrap();
 
     // Manifest finalization must continue to exclude persistent .bundle.lock.
-    let manifest = bundle
-        .finalize_signed_manifest(
-            &swarm_torch_core::crypto::KeyPair::from_seed([0xB2; 32]).unwrap(),
-        )
-        .unwrap();
+    let manifest = finalize_signed(
+        &bundle,
+        &swarm_torch_core::crypto::KeyPair::from_seed([0xB2; 32]).unwrap(),
+    )
+    .unwrap();
     assert!(
         !manifest
             .entries
@@ -3621,7 +3632,7 @@ fn st05_cas_write_once_collision_verifies_sha256_and_rejects_corrupt_target() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xB3; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let payload = b"authentic-cas-payload-v1";
     let digest: [u8; 32] = Sha256::digest(payload).into();
 
@@ -3681,33 +3692,31 @@ fn st05_ndjson_durability_policy_and_sink_write_graph_unlocked() {
 
     let trace_id = TraceId::from_bytes([0x11; 16]);
     {
-        let bundle = session.sink().bundle();
-        bundle
-            .append_metric_with_durability(
-                &MetricRecord {
-                    schema_version: 1,
-                    ts_unix_nanos: 100,
-                    trace_id,
-                    span_id: None,
-                    name: "loss".to_string(),
-                    value: 0.25,
-                    unit: None,
-                    attrs: AttrMap::new(),
-                },
-                DurabilityPolicyV1::SyncEachAppend,
-            )
-            .unwrap();
-        bundle
-            .append_event(&EventRecord {
+        let sink = session.sink();
+        sink.append_metric_with_durability(
+            &MetricRecord {
                 schema_version: 1,
-                ts_unix_nanos: 101,
+                ts_unix_nanos: 100,
                 trace_id,
                 span_id: None,
-                name: "step".to_string(),
+                name: "loss".to_string(),
+                value: 0.25,
+                unit: None,
                 attrs: AttrMap::new(),
-            })
-            .unwrap();
-        bundle.sync_required_v1().unwrap();
+            },
+            DurabilityPolicyV1::SyncEachAppend,
+        )
+        .unwrap();
+        sink.append_event(&EventRecord {
+            schema_version: 1,
+            ts_unix_nanos: 101,
+            trace_id,
+            span_id: None,
+            name: "step".to_string(),
+            attrs: AttrMap::new(),
+        })
+        .unwrap();
+        sink.bundle().sync_required_v1().unwrap();
     }
 
     let signer = KeyPair::from_seed([0xB5; 32]).unwrap();
@@ -4031,7 +4040,10 @@ fn st15_uppercase_hex_unbound_cas_reopened_cache_laundering_and_dp_head_fail_clo
         resume_state_cas_uri: format!("cas://sha256/{}", "bb".repeat(32)),
         committed_unix_nanos: 1,
     };
-    super::cas::write_committed_head_v1(&run_dir, &bad_head).unwrap();
+    with_lock(&run_dir, |cap| {
+        super::cas::write_committed_head_v1(cap, &run_dir, &bad_head)
+    })
+    .unwrap();
     assert_eq!(
         read_committed_head_v1(&run_dir).unwrap_err().kind(),
         io::ErrorKind::InvalidData
@@ -4050,33 +4062,39 @@ fn st15_uppercase_hex_unbound_cas_reopened_cache_laundering_and_dp_head_fail_clo
         classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
     };
     let mut acc = RdpAccountantV1::new(dp_profile).unwrap();
-    pre_release_debit_dp_accountant(
-        &run_dir,
-        run_id,
-        1,
-        &"00".repeat(32),
-        &mut acc,
-        1.0,
-        0.5,
-        10,
-    )
+    with_lock(&run_dir, |cap| {
+        pre_release_debit_dp_accountant(
+            cap,
+            &run_dir,
+            run_id,
+            1,
+            &"00".repeat(32),
+            &mut acc,
+            1.0,
+            0.5,
+            10,
+        )
+    })
     .unwrap();
     let bundle = RunArtifactBundle::open(&run_dir).unwrap();
-    let manifest_r1 = bundle
-        .finalize_signed_manifest(
-            &swarm_torch_core::crypto::KeyPair::from_seed([0xC6; 32]).unwrap(),
-        )
-        .unwrap();
-    pre_release_debit_dp_accountant(
-        &run_dir,
-        run_id,
-        2,
-        &"11".repeat(32),
-        &mut acc,
-        1.0,
-        0.5,
-        20,
+    let manifest_r1 = finalize_signed(
+        &bundle,
+        &swarm_torch_core::crypto::KeyPair::from_seed([0xC6; 32]).unwrap(),
     )
+    .unwrap();
+    with_lock(&run_dir, |cap| {
+        pre_release_debit_dp_accountant(
+            cap,
+            &run_dir,
+            run_id,
+            2,
+            &"11".repeat(32),
+            &mut acc,
+            1.0,
+            0.5,
+            20,
+        )
+    })
     .unwrap();
     assert!(
         reconstruct_dp_accountant_from_committed_head(&bundle, &manifest_r1, dp_profile, false)
@@ -4138,7 +4156,7 @@ fn st15_verify_committed_head_rejects_newline_tail_snapshot_tamper_symlink_manif
     drop(session);
 
     let bundle = RunArtifactBundle::open(&run_dir).unwrap();
-    let signed_manifest = bundle.finalize_signed_manifest(&signer).unwrap();
+    let signed_manifest = finalize_signed(&bundle, &signer).unwrap();
     let manifest_sha = {
         use sha2::Digest;
         hex_lower(&sha2::Sha256::digest(
@@ -4147,7 +4165,10 @@ fn st15_verify_committed_head_rejects_newline_tail_snapshot_tamper_symlink_manif
     };
     let mut head = super::cas::read_committed_head_v1(&run_dir).unwrap();
     head.manifest_sha256 = manifest_sha;
-    super::cas::write_committed_head_v1(&run_dir, &head).unwrap();
+    with_lock(&run_dir, |cap| {
+        super::cas::write_committed_head_v1(cap, &run_dir, &head)
+    })
+    .unwrap();
 
     // 1. Appending `\n` to `datasets/materializations.ndjson` + tampering `datasets/lineage.json`
     //    MUST NOT activate crash-recovery snapshot exemption -> fails with InvalidData!
@@ -4248,7 +4269,7 @@ fn st15_bundle_create_rejects_dangling_symlink_and_verify_head_rejects_oversized
     #[cfg(windows)]
     let link_ok = std::os::windows::fs::symlink_dir(&missing_target, &symlink_run_dir).is_ok();
     if link_ok {
-        let err = RunArtifactBundle::create(&base, run_id).unwrap_err();
+        let err = create_bundle(&base, run_id).unwrap_err();
         assert_eq!(
             err.kind(),
             io::ErrorKind::InvalidData,
@@ -4296,7 +4317,7 @@ fn st15_bundle_create_rejects_dangling_symlink_and_verify_head_rejects_oversized
     drop(session);
 
     let bundle = RunArtifactBundle::open(&run_dir).unwrap();
-    let signed_manifest = bundle.finalize_signed_manifest(&signer).unwrap();
+    let signed_manifest = finalize_signed(&bundle, &signer).unwrap();
     let signed_bytes = serde_json::to_vec_pretty(&signed_manifest).unwrap();
     let signed_sha = {
         use sha2::Digest;
@@ -4304,9 +4325,19 @@ fn st15_bundle_create_rejects_dangling_symlink_and_verify_head_rejects_oversized
     };
     let mut head = super::cas::read_committed_head_v1(&run_dir).unwrap();
     head.manifest_sha256 = signed_sha;
-    super::cas::write_committed_head_v1(&run_dir, &head).unwrap();
-    super::cas::write_archived_generation_manifest_bytes(&run_dir, head.generation, &signed_bytes)
-        .unwrap();
+    with_lock(&run_dir, |cap| {
+        super::cas::write_committed_head_v1(cap, &run_dir, &head)
+    })
+    .unwrap();
+    with_lock(&run_dir, |cap| {
+        super::cas::write_archived_generation_manifest_bytes(
+            cap,
+            &run_dir,
+            head.generation,
+            &signed_bytes,
+        )
+    })
+    .unwrap();
 
     // 1. Oversized manifest.json (> MAX_MANIFEST_BYTES) MUST fail closed instead of unbounded streaming.
     let manifest_path = run_dir.join("manifest.json");
@@ -4546,7 +4577,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
         ..cert_profile
     };
 
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let run_dir = bundle.run_dir().to_path_buf();
     let signer = KeyPair::from_seed([0x91; 32]).unwrap();
 
@@ -4554,7 +4585,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
 
     // 1. Legacy unsealed pre_release_debit_dp_accountant MUST fail closed on a certified accountant.
     assert!(matches!(
-        pre_release_debit_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4563,7 +4595,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             1.0,
             0.5,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
@@ -4595,7 +4627,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     )
     .unwrap();
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4603,7 +4636,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut cert_acc,
             &test_outcome.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
@@ -4625,7 +4658,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
         .proof
         .is_production_certified_entropy());
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4633,7 +4667,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut cert_acc,
             &explicit_cohort_os_noise.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
@@ -4661,7 +4695,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
         .proof
         .is_production_certified_entropy());
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4669,7 +4704,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut cert_acc,
             &os_cohort_explicit_noise.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
@@ -4693,7 +4728,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     // Passing an experimental accountant to pre_release_debit_verified_dp_accountant MUST fail closed.
     let mut exp_acc = RdpAccountantV1::new(exp_profile).unwrap();
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4701,7 +4737,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut exp_acc,
             &os_outcome_r1.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
@@ -4728,7 +4764,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     )
     .unwrap();
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4736,7 +4773,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut tiny_budget_acc,
             &tiny_budget_outcome.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(CryptoError::PrivacyBudgetExhausted))
     ));
     assert_eq!(tiny_budget_acc.committed_rounds(), 0);
@@ -4744,7 +4781,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
 
     // Wrong run_id, wrong round_id, wrong parent_digest, uppercase hex, wrong profile all fail closed.
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             other_run_id,
             1,
@@ -4752,13 +4790,14 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut cert_acc,
             &os_outcome_r1.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
     ));
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             2,
@@ -4766,13 +4805,14 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut cert_acc,
             &os_outcome_r1.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
     ));
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4780,13 +4820,14 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut cert_acc,
             &os_outcome_r1.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
     ));
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4794,7 +4835,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut cert_acc,
             &os_outcome_r1.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Io(_))
     ));
     let mut wrong_profile_acc = RdpAccountantV1::new_verified_mechanism(DpMechanismProfileV1 {
@@ -4803,7 +4844,8 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     })
     .unwrap();
     assert!(matches!(
-        pre_release_debit_verified_dp_accountant(
+        with_lock(&run_dir, |cap| pre_release_debit_verified_dp_accountant(
+            cap,
             &run_dir,
             run_id,
             1,
@@ -4811,7 +4853,7 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
             &mut wrong_profile_acc,
             &os_outcome_r1.proof,
             1_000,
-        ),
+        )),
         Err(CryptoErrorOrIo::Crypto(
             CryptoError::InvalidPrivacyParameter
         ))
@@ -4821,22 +4863,25 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     // 4. Valid certified OS CSPRNG debit succeeds and records guarantees_differential_privacy = true.
     //    Before round-1 debit, finalize an initial empty manifest (`manifest_r0`, without `dp/ledger.ndjson`)
     //    to also verify the `None` branch of `reconstruct_dp_accountant_from_committed_head`.
-    let manifest_r0 = bundle.finalize_signed_manifest(&signer).unwrap();
+    let manifest_r0 = finalize_signed(&bundle, &signer).unwrap();
     let empty_restored =
         reconstruct_dp_accountant_from_committed_head(&bundle, &manifest_r0, cert_profile, false)
             .unwrap();
     assert!(empty_restored.guarantees_differential_privacy());
     assert_eq!(empty_restored.committed_rounds(), 0);
 
-    let (newly_appended, entry1) = pre_release_debit_verified_dp_accountant(
-        &run_dir,
-        run_id,
-        1,
-        &parent_hex,
-        &mut cert_acc,
-        &os_outcome_r1.proof,
-        1_000,
-    )
+    let (newly_appended, entry1) = with_lock(&run_dir, |cap| {
+        pre_release_debit_verified_dp_accountant(
+            cap,
+            &run_dir,
+            run_id,
+            1,
+            &parent_hex,
+            &mut cert_acc,
+            &os_outcome_r1.proof,
+            1_000,
+        )
+    })
     .unwrap();
     assert!(newly_appended);
     assert!(entry1.profile_identity.guarantees_differential_privacy);
@@ -4864,19 +4909,45 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
 
     // Idempotent retry on duplicate `receipt_id`/`attempt_id` returns `Ok(false)` when all fields agree,
     // and fails closed on any conflicting payload field (Amendment C Case 8).
-    assert!(!append_dp_release_record_v2_durable(&run_dir, &entry1).unwrap());
+    assert!(
+        !with_lock(&run_dir, |cap| append_dp_release_record_v2_durable(
+            cap, &run_dir, &entry1
+        ))
+        .unwrap()
+    );
     let mut conflicting_q = entry1.clone();
     conflicting_q.subsampling_rate_q_hex = encode_f64_canonical_le_hex(0.75).unwrap();
-    assert!(append_dp_release_record_v2_durable(&run_dir, &conflicting_q).is_err());
+    assert!(
+        with_lock(&run_dir, |cap| append_dp_release_record_v2_durable(
+            cap,
+            &run_dir,
+            &conflicting_q
+        ))
+        .is_err()
+    );
     let mut conflicting_parent = entry1.clone();
     conflicting_parent.parent_digest_hex = other_parent_hex.clone();
-    assert!(append_dp_release_record_v2_durable(&run_dir, &conflicting_parent).is_err());
+    assert!(
+        with_lock(&run_dir, |cap| append_dp_release_record_v2_durable(
+            cap,
+            &run_dir,
+            &conflicting_parent
+        ))
+        .is_err()
+    );
     let mut conflicting_attempt = entry1.clone();
     conflicting_attempt.receipt_id = hex_lower(&[0xEE; 32]);
-    assert!(append_dp_release_record_v2_durable(&run_dir, &conflicting_attempt).is_err());
+    assert!(
+        with_lock(&run_dir, |cap| append_dp_release_record_v2_durable(
+            cap,
+            &run_dir,
+            &conflicting_attempt
+        ))
+        .is_err()
+    );
 
     // Seal signed manifest covering round 1, then verify strict bundle reconstruction & classification segregation.
-    let manifest_r1 = bundle.finalize_signed_manifest(&signer).unwrap();
+    let manifest_r1 = finalize_signed(&bundle, &signer).unwrap();
     let verified_r1 = bundle
         .verify_and_load(&TrustPolicy::strict_with_key(*signer.public_key()))
         .unwrap();
@@ -4908,15 +4979,18 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     )
     .unwrap();
     assert!(os_outcome_r2.proof.is_production_certified_entropy());
-    let (newly_appended2, entry2) = pre_release_debit_verified_dp_accountant(
-        &run_dir,
-        run_id,
-        2,
-        &parent_hex,
-        &mut cert_acc,
-        &os_outcome_r2.proof,
-        2_000,
-    )
+    let (newly_appended2, entry2) = with_lock(&run_dir, |cap| {
+        pre_release_debit_verified_dp_accountant(
+            cap,
+            &run_dir,
+            run_id,
+            2,
+            &parent_hex,
+            &mut cert_acc,
+            &os_outcome_r2.proof,
+            2_000,
+        )
+    })
     .unwrap();
     assert!(newly_appended2);
     assert_eq!(entry2.committed_rounds, 2);
@@ -4943,7 +5017,12 @@ fn wave16b2_certified_dp_ledger_enforces_sealed_proof_binding_classification_seg
     mixed_exp.profile_identity.guarantees_differential_privacy = false;
     mixed_exp.profile_identity.accounting_classification =
         EXPERIMENTAL_DP_CLASSIFICATION_V1.to_string();
-    assert!(append_dp_release_record_v2_durable(&run_dir, &mixed_exp).is_err());
+    assert!(
+        with_lock(&run_dir, |cap| append_dp_release_record_v2_durable(
+            cap, &run_dir, &mixed_exp
+        ))
+        .is_err()
+    );
 
     // 7. Parse validation rejects tampered epsilon/alpha, mismatched bool/string pairs, ExampleLevel verified,
     //    out-of-range sigma_z noise_multiplier, non-monotonic committed_rounds, decreasing RDP orders,
@@ -5135,9 +5214,9 @@ fn t_schema_check_raw_manifest_and_ref_siblings() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0xD0; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let signer = KeyPair::from_seed([0xD1; 32]).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
     let on_disk = fs::read(bundle.run_dir().join("manifest.json")).unwrap();
     let verified = bundle
         .verify_and_load(&TrustPolicy::strict_with_key(*signer.public_key()))
@@ -5183,9 +5262,9 @@ fn m06_manifest_parser_rejects_duplicate_keys_at_top_entry_and_signature_levels(
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0xD2; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let signer = KeyPair::from_seed([0xD3; 32]).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
     let strict = TrustPolicy::strict_with_key(*signer.public_key());
     let manifest_path = bundle.run_dir().join("manifest.json");
     let mcp =
@@ -5280,9 +5359,9 @@ fn m06_manifest_parser_rejects_unknown_fields_at_top_entry_and_signature_levels(
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0xD4; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let signer = KeyPair::from_seed([0xD5; 32]).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
     let strict = TrustPolicy::strict_with_key(*signer.public_key());
     let manifest_path = bundle.run_dir().join("manifest.json");
     let compact = m06_compact_manifest_string(&bundle);
@@ -5388,13 +5467,16 @@ fn m06_verify_committed_head_routes_active_and_archived_manifests_through_canoni
     drop(session);
 
     let bundle = RunArtifactBundle::open(&run_dir).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
     let manifest_path = run_dir.join("manifest.json");
     let pretty = fs::read(&manifest_path).unwrap();
     let pin_head = |bytes: &[u8]| -> u64 {
         let mut head = super::cas::read_committed_head_v1(&run_dir).unwrap();
         head.manifest_sha256 = hex_lower(&Sha256::digest(bytes));
-        super::cas::write_committed_head_v1(&run_dir, &head).unwrap();
+        with_lock(&run_dir, |cap| {
+            super::cas::write_committed_head_v1(cap, &run_dir, &head)
+        })
+        .unwrap();
         head.generation
     };
 
@@ -5427,11 +5509,14 @@ fn m06_verify_committed_head_routes_active_and_archived_manifests_through_canoni
         // Archived (crash-recovery) branch: the active manifest no longer matches the pin, the
         // archived generation manifest does.
         fs::write(&manifest_path, &pretty).unwrap();
-        super::cas::write_archived_generation_manifest_bytes(
-            &run_dir,
-            generation,
-            variant.as_bytes(),
-        )
+        with_lock(&run_dir, |cap| {
+            super::cas::write_archived_generation_manifest_bytes(
+                cap,
+                &run_dir,
+                generation,
+                variant.as_bytes(),
+            )
+        })
         .unwrap();
         let err = bundle.verify_committed_head(&strict).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}: {err}");
@@ -5440,7 +5525,10 @@ fn m06_verify_committed_head_routes_active_and_archived_manifests_through_canoni
 
     // Positive control (archived branch): canonical archived bytes pinned, active bytes differ.
     let generation = pin_head(&pretty);
-    super::cas::write_archived_generation_manifest_bytes(&run_dir, generation, &pretty).unwrap();
+    with_lock(&run_dir, |cap| {
+        super::cas::write_archived_generation_manifest_bytes(cap, &run_dir, generation, &pretty)
+    })
+    .unwrap();
     let compact = serde_json::to_vec(&parse_manifest_v1_bytes(&pretty).unwrap()).unwrap();
     fs::write(&manifest_path, &compact).unwrap();
     bundle
@@ -5459,7 +5547,7 @@ fn m06_nested_manifest_json_artifact_is_hashed_and_tamper_detected() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0xD9; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let run_dir = bundle.run_dir().to_path_buf();
     let signer = KeyPair::from_seed([0xDA; 32]).unwrap();
     let strict = TrustPolicy::strict_with_key(*signer.public_key());
@@ -5472,7 +5560,7 @@ fn m06_nested_manifest_json_artifact_is_hashed_and_tamper_detected() {
     fs::create_dir_all(deep.parent().unwrap()).unwrap();
     fs::write(&deep, b"[]").unwrap();
 
-    let signed = bundle.finalize_signed_manifest(&signer).unwrap();
+    let signed = finalize_signed(&bundle, &signer).unwrap();
     let paths: BTreeSet<&str> = signed.entries.iter().map(|e| e.path.as_str()).collect();
     assert!(paths.contains("sub/manifest.json"), "{paths:?}");
     assert!(paths.contains("artifacts/deep/manifest.json"), "{paths:?}");
@@ -5508,7 +5596,7 @@ fn m06_nested_manifest_json_artifact_is_hashed_and_tamper_detected() {
 
     // Verification never accepts the bundle-root manifest itself as an entry.
     fs::write(&nested, nested_bytes).unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     bundle.validate_manifest().unwrap();
     let manifest_path = run_dir.join("manifest.json");
     let mut m_json: serde_json::Value =
@@ -5586,7 +5674,7 @@ fn m06_legacy_manifests_still_verify_and_manifest_size_boundary() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0xDB; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let manifest_path = bundle.run_dir().join("manifest.json");
     let signer = KeyPair::from_seed([0xDC; 32]).unwrap();
     let strict = TrustPolicy::strict_with_key(*signer.public_key());
@@ -5638,7 +5726,7 @@ fn m06_legacy_manifests_still_verify_and_manifest_size_boundary() {
 
     // 5. Writer/reader parity: a re-finalized signed manifest verifies strictly.
     fs::write(&manifest_path, &legacy).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
     bundle.verify_and_load(&strict).unwrap();
 
     let _ = fs::remove_dir_all(&base);
@@ -5704,7 +5792,7 @@ fn m06_tagent_unique_key_parser_rejects_nested_escaped_duplicates_and_framing_va
     let base = temp_dir("m06_tagent_framing");
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
-    let bundle = RunArtifactBundle::create(&base, RunId::from_bytes([0xE0; 16])).unwrap();
+    let bundle = create_bundle(&base, RunId::from_bytes([0xE0; 16])).unwrap();
     let manifest_path = bundle.run_dir().join("manifest.json");
     let raw = fs::read(&manifest_path).unwrap();
     let mut crlf = Vec::new();
@@ -5752,11 +5840,11 @@ fn m06_tagent_writer_self_check_rejects_oversized_manifest_before_any_write() {
     let base = temp_dir("m06_tagent_writer_self_check");
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
-    let bundle = RunArtifactBundle::create(&base, RunId::from_bytes([0xE1; 16])).unwrap();
+    let bundle = create_bundle(&base, RunId::from_bytes([0xE1; 16])).unwrap();
     let run_dir = bundle.run_dir().to_path_buf();
     let signer = KeyPair::from_seed([0xE2; 32]).unwrap();
     let strict = TrustPolicy::strict_with_key(*signer.public_key());
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
     let manifest_path = run_dir.join("manifest.json");
     let committed = fs::read(&manifest_path).unwrap();
 
@@ -5771,9 +5859,9 @@ fn m06_tagent_writer_self_check_rejects_oversized_manifest_before_any_write() {
 
     for signed in [true, false] {
         let err = if signed {
-            bundle.finalize_signed_manifest(&signer).map(|_| ())
+            finalize_signed(&bundle, &signer)
         } else {
-            bundle.finalize_manifest()
+            finalize_unsigned(&bundle)
         }
         .expect_err("writer must refuse a manifest the canonical reader would reject");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
@@ -6340,7 +6428,7 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
     // 1. `.bundle.lock` symlink / reparse point MUST fail closed before `try_lock` or truncation.
     {
         let run_id = RunId::from_bytes([0xE1; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let bundle = create_bundle(&base, run_id).unwrap();
         let lock_path = bundle.run_dir().join(BUNDLE_LOCK_FILE_NAME);
         let outside_victim = base.join("lock_victim.txt");
         let sentinel = b"SENSITIVE_VICTIM_BYTES_DO_NOT_TRUNCATE";
@@ -6389,7 +6477,7 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
     //    `RunArtifactBundle::open`, `BundleLockGuard::acquire`, and `DataOpsSession::open`.
     {
         let run_id = RunId::from_bytes([0xE2; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let bundle = create_bundle(&base, run_id).unwrap();
         let alias_root = base.join("runs").join("symlink_run_root");
         create_test_dir_link_or_junction(bundle.run_dir(), &alias_root);
         let alias_with_trailing_slash = PathBuf::from(format!("{}/", alias_root.display()));
@@ -6435,7 +6523,7 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
         fs::create_dir_all(&outside_runs).unwrap();
         let runs_link = create_base.join("runs");
         create_test_dir_link_or_junction(&outside_runs, &runs_link);
-        let err = RunArtifactBundle::create(&create_base, RunId::from_bytes([0xE3; 16]))
+        let err = create_bundle(&create_base, RunId::from_bytes([0xE3; 16]))
             .expect_err("create must reject symlinked/junctioned base/runs");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert!(
@@ -6450,7 +6538,7 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
     //    `read_bytes_bounded_confined`), and `finalize_manifest`.
     {
         let run_id = RunId::from_bytes([0xE4; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let bundle = create_bundle(&base, run_id).unwrap();
         let payload = b"cas-ancestor-escape-payload";
         let digest: [u8; 32] = Sha256::digest(payload).into();
         let hex_digest = hex_lower(&digest);
@@ -6474,8 +6562,7 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
         let b_err = read_bytes_bounded_confined(bundle.run_dir(), &rel, MAX_SINGLE_ARTIFACT_BYTES)
             .expect_err("read_bytes_bounded_confined must reject symlinked/junctioned blobs/");
         assert_eq!(b_err.kind(), io::ErrorKind::InvalidData, "{b_err}");
-        let f_err = bundle
-            .finalize_manifest()
+        let f_err = finalize_unsigned(&bundle)
             .expect_err("finalize_manifest must fail closed on symlinked/junctioned blobs/");
         assert_eq!(f_err.kind(), io::ErrorKind::InvalidData, "{f_err}");
         remove_test_dir_link(&blobs_dir);
@@ -6505,7 +6592,7 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
     //    across DataOps, checkpoints, DP ledger, and manifest verification.
     {
         let run_id = RunId::from_bytes([0xE5; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let bundle = create_bundle(&base, run_id).unwrap();
 
         // 5a. `checkpoints/` replaced by symlink/junction.
         let outside_ckpt = base.join("outside_checkpoints");
@@ -6523,15 +6610,21 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
             committed_unix_nanos: 1,
         };
         assert_eq!(
-            write_committed_head_v1(bundle.run_dir(), &head)
-                .unwrap_err()
-                .kind(),
+            with_lock(bundle.run_dir(), |cap| write_committed_head_v1(
+                cap,
+                bundle.run_dir(),
+                &head
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(
-            write_archived_generation_manifest_bytes(bundle.run_dir(), 1, b"{}")
-                .unwrap_err()
-                .kind(),
+            with_lock(bundle.run_dir(), |cap| {
+                write_archived_generation_manifest_bytes(cap, bundle.run_dir(), 1, b"{}")
+            })
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         let rstate = RoundResumeStateV1 {
@@ -6547,9 +6640,13 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
             committed_unix_nanos: 1,
         };
         assert_eq!(
-            write_round_resume_state(bundle.run_dir(), &rstate)
-                .unwrap_err()
-                .kind(),
+            with_lock(bundle.run_dir(), |cap| write_round_resume_state(
+                cap,
+                bundle.run_dir(),
+                &rstate
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(
@@ -6587,7 +6684,10 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
                 resume_state_cas_uri: format!("cas://sha256/{}", "b".repeat(64)),
                 committed_unix_nanos: 1,
             };
-            write_committed_head_v1(bundle.run_dir(), &head_arch).unwrap();
+            with_lock(bundle.run_dir(), |cap| {
+                write_committed_head_v1(cap, bundle.run_dir(), &head_arch)
+            })
+            .unwrap();
             let arch_dir = bundle.run_dir().join("checkpoints").join("manifests");
             create_test_dir_link_or_junction(&outside_arch, &arch_dir);
             let orig_manifest_backup = valid_manifest_bytes;
@@ -6661,10 +6761,10 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
             io::ErrorKind::InvalidData
         );
         assert_eq!(
-            bundle
-                .write_dataset_registry(&DatasetRegistryV1::default())
-                .unwrap_err()
-                .kind(),
+            with_lock(bundle.run_dir(), |cap| bundle
+                .write_dataset_registry(cap, &DatasetRegistryV1::default()))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(
@@ -6683,7 +6783,7 @@ fn t_bundle_lock_and_ancestor_dir_symlink_clobber_rejected() {
     // 6. Regular-file ancestor (non-symlink) reports non-directory ancestor error, NOT symlink.
     {
         let run_id = RunId::from_bytes([0xE6; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let bundle = create_bundle(&base, run_id).unwrap();
         fs::write(
             bundle
                 .run_dir()
@@ -6836,7 +6936,7 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xE7; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let manifest_path = bundle.run_dir().join("manifest.json");
     let baseline: ManifestV1 = read_json(&manifest_path).unwrap();
 
@@ -6980,7 +7080,10 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
             resume_state_cas_uri: format!("cas://sha256/{}", "d".repeat(64)),
             committed_unix_nanos: 1,
         };
-        write_committed_head_v1(bundle.run_dir(), &head).unwrap();
+        with_lock(bundle.run_dir(), |cap| {
+            write_committed_head_v1(cap, bundle.run_dir(), &head)
+        })
+        .unwrap();
         let err = bundle
             .verify_committed_head(&TrustPolicy::LegacyPermissive)
             .expect_err("verify_committed_head must reject case-folded duplicate entries");
@@ -6993,10 +7096,10 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
     {
         let b_id = RunId::from_bytes([0xE8; 16]);
         let case_base = base.join("finalize_uppercase_manifest_alias");
-        let b = RunArtifactBundle::create(&case_base, b_id).unwrap();
+        let b = create_bundle(&case_base, b_id).unwrap();
         fs::remove_file(b.run_dir().join("manifest.json")).unwrap();
         fs::write(b.run_dir().join("MANIFEST.JSON"), b"{}").unwrap();
-        let err = b.finalize_manifest().unwrap_err();
+        let err = finalize_unsigned(&b).unwrap_err();
         assert_eq!(
             err.kind(),
             io::ErrorKind::InvalidData,
@@ -7012,9 +7115,9 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
         for bad_name in ["CON.txt", "trailing."] {
             let b_id = RunId::from_bytes([0xE9; 16]);
             let case_base = base.join(format!("unix_finalize_{}", bad_name.replace('.', "_")));
-            let b = RunArtifactBundle::create(&case_base, b_id).unwrap();
+            let b = create_bundle(&case_base, b_id).unwrap();
             fs::write(b.run_dir().join(bad_name), b"bad").unwrap();
-            let err = b.finalize_manifest().unwrap_err();
+            let err = finalize_unsigned(&b).unwrap_err();
             assert_eq!(
                 err.kind(),
                 io::ErrorKind::InvalidData,
@@ -7025,7 +7128,7 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
         // insensitive macOS APFS does not falsely panic.
         let b_id = RunId::from_bytes([0xEA; 16]);
         let case_base = base.join("unix_finalize_case_dup");
-        let b = RunArtifactBundle::create(&case_base, b_id).unwrap();
+        let b = create_bundle(&case_base, b_id).unwrap();
         let artifacts_dir = b.run_dir().join("artifacts");
         fs::write(artifacts_dir.join("Foo.txt"), b"1").unwrap();
         fs::write(artifacts_dir.join("foo.txt"), b"2").unwrap();
@@ -7034,20 +7137,18 @@ fn t_portable_manifest_paths_windows_reserved_trailing_root_aliases_and_case_col
             .filter_map(Result::ok)
             .count();
         if distinct_count == 2 {
-            let err = b
-                .finalize_manifest()
+            let err = finalize_unsigned(&b)
                 .expect_err("finalize_manifest must reject case-folded duplicate files");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
 
-            let b2 = RunArtifactBundle::create(
+            let b2 = create_bundle(
                 base.join("unix_finalize_manifest_dir_prefix"),
                 RunId::from_bytes([0xEB; 16]),
             )
             .unwrap();
             fs::create_dir_all(b2.run_dir().join("MANIFEST.JSON")).unwrap();
             fs::write(b2.run_dir().join("MANIFEST.JSON").join("evil.txt"), b"x").unwrap();
-            let err2 = b2
-                .finalize_manifest()
+            let err2 = finalize_unsigned(&b2)
                 .expect_err("finalize_manifest must reject MANIFEST.JSON/ prefix dir");
             assert_eq!(err2.kind(), io::ErrorKind::InvalidData, "{err2}");
         }
@@ -7077,7 +7178,7 @@ fn t_f4c_cas_concurrent_identical_writers_and_reader_visibility() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xF1; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let run_dir = Arc::new(bundle.run_dir().to_path_buf());
 
     for round in 0..8u8 {
@@ -7158,7 +7259,7 @@ fn t_f4c_cas_concurrent_identical_writers_and_reader_visibility() {
         );
     }
 
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     bundle
         .verify_and_load(&TrustPolicy::LegacyPermissive)
         .unwrap();
@@ -7178,7 +7279,7 @@ fn t_f4c_cas_corrupt_target_untouched_and_fault_no_rename_fallback() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xF2; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let cas_dir = bundle.run_dir().join("blobs").join("sha256");
 
     for (idx, fault_kind) in [io::ErrorKind::Unsupported, io::ErrorKind::PermissionDenied]
@@ -7266,7 +7367,7 @@ fn t_f4c_cas_post_publish_dir_sync_failure_retains_blob_and_retry_succeeds() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xF3; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     fs::remove_dir_all(bundle.run_dir().join("blobs")).unwrap();
 
     let payload = b"rev05-durability-and-post-publish-sync-payload";
@@ -7347,7 +7448,7 @@ fn t_rev06_staging_collision_preserves_unowned_file_on_atomic_write_and_cas() {
     );
 
     let run_id = RunId::from_bytes([0xF4; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let cas_dir = bundle.run_dir().join("blobs").join("sha256");
     let foreign_staging = cas_dir.join(".staging.foreign_owner.tmp");
     fs::write(&foreign_staging, unowned_sentinel).unwrap();
@@ -7380,7 +7481,7 @@ fn t_f4c_orphaned_hard_link_staging_readable_and_strictly_scoped() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xF5; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let cas_dir = bundle.run_dir().join("blobs").join("sha256");
 
     let payload = b"immutable-cas-with-orphaned-f4c-hardlink";
@@ -7417,7 +7518,7 @@ fn t_f4c_orphaned_hard_link_staging_readable_and_strictly_scoped() {
     )
     .unwrap();
 
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     let verified = bundle
         .verify_and_load(&TrustPolicy::LegacyPermissive)
         .unwrap();
@@ -7494,7 +7595,7 @@ fn t_f4c_unix_creation_mode_respects_umask() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xF6; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let payload = b"unix-umask-mode-check-payload";
     let digest: [u8; 32] = Sha256::digest(payload).into();
     let blob_path = write_once_cas_blob(bundle.run_dir(), &digest, payload).unwrap();
@@ -7537,7 +7638,7 @@ fn t_f4c_windows_restricted_acl_and_readonly_no_clobber() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xF7; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let cas_dir = bundle.run_dir().join("blobs").join("sha256");
 
     // 1. Corrupt read-only existing CAS target (both pre-check AND live `MoveFileExW(..., 0)`
@@ -7854,7 +7955,7 @@ fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias
     // 1. `.bundle.lock` hard-linked to external file -> rejected BEFORE truncation (`set_len(0)`).
     {
         let b_dir = base.join("lock_case");
-        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD1; 16])).unwrap();
+        let bundle = create_bundle(&b_dir, RunId::from_bytes([0xD1; 16])).unwrap();
         let outside_secret = base.join("outside_secret.txt");
         let secret_bytes = b"external-secret-must-never-be-truncated-by-bundle-lock";
         fs::write(&outside_secret, secret_bytes).unwrap();
@@ -7882,7 +7983,7 @@ fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias
     // 2. Mutable NDJSON (`events.ndjson`) hard-linked -> rejected before append.
     {
         let b_dir = base.join("ndjson_case");
-        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD2; 16])).unwrap();
+        let bundle = create_bundle(&b_dir, RunId::from_bytes([0xD2; 16])).unwrap();
         let outside_ndjson = base.join("outside_events_alias.ndjson");
         let orig = b"{\"sentinel\":true}\n";
         fs::write(&outside_ndjson, orig).unwrap();
@@ -7890,16 +7991,20 @@ fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias
         fs::remove_file(&events_path).unwrap();
         fs::hard_link(&outside_ndjson, &events_path).unwrap();
 
-        let err = bundle
-            .append_event(&EventRecord {
-                schema_version: 1,
-                ts_unix_nanos: 1,
-                trace_id: TraceId::from_bytes([0xD2; 16]),
-                span_id: None,
-                name: "hardlink_probe".to_string(),
-                attrs: AttrMap::new(),
-            })
-            .expect_err("hard-linked events.ndjson must be rejected before append");
+        let err = with_lock(bundle.run_dir(), |cap| {
+            bundle.append_event(
+                cap,
+                &EventRecord {
+                    schema_version: 1,
+                    ts_unix_nanos: 1,
+                    trace_id: TraceId::from_bytes([0xD2; 16]),
+                    span_id: None,
+                    name: "hardlink_probe".to_string(),
+                    attrs: AttrMap::new(),
+                },
+            )
+        })
+        .expect_err("hard-linked events.ndjson must be rejected before append");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&outside_ndjson).unwrap(), orig);
     }
@@ -7907,14 +8012,15 @@ fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias
     // 3. Mutable control file (`datasets/registry.json`) hard-linked -> rejected before replace.
     {
         let b_dir = base.join("control_case");
-        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD3; 16])).unwrap();
+        let bundle = create_bundle(&b_dir, RunId::from_bytes([0xD3; 16])).unwrap();
         let outside_reg = base.join("outside_reg_alias.json");
         let reg_path = bundle.run_dir().join("datasets").join("registry.json");
         fs::hard_link(&reg_path, &outside_reg).unwrap();
 
-        let err = bundle
-            .write_dataset_registry(&DatasetRegistryV1::default())
-            .expect_err("hard-linked datasets/registry.json must be rejected");
+        let err = with_lock(bundle.run_dir(), |cap| {
+            bundle.write_dataset_registry(cap, &DatasetRegistryV1::default())
+        })
+        .expect_err("hard-linked datasets/registry.json must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -7922,20 +8028,19 @@ fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias
     //    AND two distinct `blobs/sha256/*` entries!) rejected on finalize AND verify.
     {
         let b_dir = base.join("alias_artifact_case");
-        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD4; 16])).unwrap();
+        let bundle = create_bundle(&b_dir, RunId::from_bytes([0xD4; 16])).unwrap();
         let a_path = bundle.run_dir().join("artifacts").join("a.json");
         let b_path = bundle.run_dir().join("artifacts").join("b.json");
         fs::write(&a_path, b"{}").unwrap();
         fs::hard_link(&a_path, &b_path).unwrap();
 
-        let err = bundle
-            .finalize_manifest()
+        let err = finalize_unsigned(&bundle)
             .expect_err("hard-linked artifact pair must fail finalize_manifest");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
     {
         let b_dir = base.join("alias_cas_case");
-        let bundle = RunArtifactBundle::create(&b_dir, RunId::from_bytes([0xD5; 16])).unwrap();
+        let bundle = create_bundle(&b_dir, RunId::from_bytes([0xD5; 16])).unwrap();
         let payload = b"cas-alias-payload";
         let digest: [u8; 32] = Sha256::digest(payload).into();
         let hex_a = hex_lower(&digest);
@@ -7946,7 +8051,7 @@ fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias
         let blob_b = bundle.run_dir().join("blobs").join("sha256").join(&hex_b);
         fs::hard_link(&blob_a, &blob_b).unwrap();
 
-        let err_fin = bundle.finalize_manifest().expect_err(
+        let err_fin = finalize_unsigned(&bundle).expect_err(
             "two distinct CAS paths sharing one file object must fail finalize_manifest",
         );
         assert_eq!(err_fin.kind(), io::ErrorKind::InvalidData);
@@ -7997,7 +8102,10 @@ fn t_rev03_cross_os_hard_link_rejected_on_lock_ndjson_control_and_manifest_alias
             resume_state_cas_uri: format!("cas://sha256/{hex_a}"),
             committed_unix_nanos: 1,
         };
-        write_committed_head_v1(bundle.run_dir(), &head).unwrap();
+        with_lock(bundle.run_dir(), |cap| {
+            write_committed_head_v1(cap, bundle.run_dir(), &head)
+        })
+        .unwrap();
         let err_head = bundle
             .verify_committed_head(&TrustPolicy::LegacyPermissive)
             .expect_err(
@@ -8110,7 +8218,7 @@ fn t_rev08_strict_portable_ascii_paths_and_unicode_logical_metadata() {
     fs::create_dir_all(&unicode_root).unwrap();
 
     let run_id = RunId::from_bytes([0xD6; 16]);
-    let bundle = RunArtifactBundle::create(&unicode_root, run_id).unwrap();
+    let bundle = create_bundle(&unicode_root, run_id).unwrap();
     let mut reg = DatasetRegistryV1::default();
     reg.datasets.push(DatasetEntryV1 {
         asset_key: "dataset/caf\u{00E9}_\u{03A3}_v1".to_string(),
@@ -8129,8 +8237,11 @@ fn t_rev08_strict_portable_ascii_paths_and_unicode_logical_metadata() {
         license_flags: vec!["Apache-2.0".to_string()],
         pii_tags: vec![],
     });
-    bundle.write_dataset_registry(&reg).unwrap();
-    bundle.finalize_manifest().unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_dataset_registry(cap, &reg)
+    })
+    .unwrap();
+    finalize_unsigned(&bundle).unwrap();
     let verified = bundle
         .verify_and_load(&TrustPolicy::LegacyPermissive)
         .unwrap();
@@ -8158,7 +8269,7 @@ fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0xE9; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let cas_dir = bundle.run_dir().join("blobs/sha256");
 
     // 1. Direct `write_once_cas_blob` rejects `MAX_SINGLE_ARTIFACT_BYTES + 1` BEFORE hashing or
@@ -8197,9 +8308,10 @@ fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
                 seq.end()
             }
         }
-        let err = put_json_cas_blob(bundle.run_dir(), &OversizedJsonStream).expect_err(
-            "put_json_cas_blob must reject serialized JSON > MAX_SINGLE_ARTIFACT_BYTES",
-        );
+        let err = with_lock(bundle.run_dir(), |cap| {
+            put_json_cas_blob(cap, bundle.run_dir(), &OversizedJsonStream)
+        })
+        .expect_err("put_json_cas_blob must reject serialized JSON > MAX_SINGLE_ARTIFACT_BYTES");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("exceeds maximum"),
@@ -8211,8 +8323,10 @@ fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
     {
         // 8,000,000 floats (~32 MiB input) serialize to >72 MiB JSON -> rejected by BoundedVecWriter.
         let center = vec![1.234_567_9_f32; 8_000_000];
-        let err = put_cclip_center_v1(bundle.run_dir(), &center)
-            .expect_err("put_cclip_center_v1 must reject oversized JSON payload");
+        let err = with_lock(bundle.run_dir(), |cap| {
+            put_cclip_center_v1(cap, bundle.run_dir(), &center)
+        })
+        .expect_err("put_cclip_center_v1 must reject oversized JSON payload");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("exceeds maximum"),
@@ -8252,8 +8366,10 @@ fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
         let model = OversizedModel {
             params: vec![0.0f32; param_count],
         };
-        let err_ckpt = put_checkpoint_model(bundle.run_dir(), &model)
-            .expect_err("put_checkpoint_model must reject > MAX_SINGLE_ARTIFACT_BYTES model");
+        let err_ckpt = with_lock(bundle.run_dir(), |cap| {
+            put_checkpoint_model(cap, bundle.run_dir(), &model)
+        })
+        .expect_err("put_checkpoint_model must reject > MAX_SINGLE_ARTIFACT_BYTES model");
         assert_eq!(err_ckpt.kind(), io::ErrorKind::InvalidInput);
         assert!(err_ckpt.to_string().contains("exceeds maximum"));
 
@@ -8263,8 +8379,10 @@ fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
             (limits.max_total_data_bytes as u64) > MAX_SINGLE_ARTIFACT_BYTES,
             "default SafeTensors limit exceeds single-artifact ceiling, proving CAS clamp is necessary"
         );
-        let err_st = put_safetensors_checkpoint_v1(bundle.run_dir(), &model, &schema, &limits)
-            .expect_err("put_safetensors_checkpoint_v1 must reject > MAX_SINGLE_ARTIFACT_BYTES");
+        let err_st = with_lock(bundle.run_dir(), |cap| {
+            put_safetensors_checkpoint_v1(cap, bundle.run_dir(), &model, &schema, &limits)
+        })
+        .expect_err("put_safetensors_checkpoint_v1 must reject > MAX_SINGLE_ARTIFACT_BYTES");
         assert_eq!(err_st.kind(), io::ErrorKind::InvalidInput);
         assert!(err_st.to_string().contains("exceeds maximum"));
     }
@@ -8294,8 +8412,7 @@ fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
             .expect_err("verify_cas_uri_exists must reject oversized CAS file");
         assert_eq!(err_verify.kind(), io::ErrorKind::InvalidData);
 
-        let err_manifest = bundle
-            .finalize_manifest()
+        let err_manifest = finalize_unsigned(&bundle)
             .expect_err("finalize_manifest must reject oversized artifact before committing");
         assert_eq!(err_manifest.kind(), io::ErrorKind::InvalidData);
         assert!(
@@ -8315,7 +8432,7 @@ fn t_rev19_cas_writer_enforces_single_artifact_limit_before_publish() {
         leftovers.is_empty(),
         "expected empty cas_dir after rejected oversized writes, found {leftovers:?}"
     );
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     bundle.validate_manifest().unwrap();
 
     let _ = fs::remove_dir_all(&base);
@@ -8330,7 +8447,7 @@ fn t_rev05_cas_ancestor_dir_sync_failure_retry_establishes_full_chain_durability
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0xEA; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let run_dir = bundle.run_dir().to_path_buf();
     let blobs_dir = run_dir.join("blobs");
     let cas_dir = blobs_dir.join("sha256");

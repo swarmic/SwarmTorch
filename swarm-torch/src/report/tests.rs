@@ -1,7 +1,10 @@
 use super::*;
+use crate::artifacts::test_support::{
+    create_bundle, finalize_signed, finalize_unsigned, with_lock,
+};
 use crate::artifacts::{
     ArtifactWriteProfile, DataOpsSession, LockAcquisitionPolicy, ManifestRefreshPolicy,
-    RunArtifactBundle, RunArtifactSink, SnapshotProfile,
+    RunArtifactSink, SnapshotProfile,
 };
 use crate::report::render::{render_html, render_timeline};
 use std::fs;
@@ -409,7 +412,7 @@ fn report_loads_materialization_v1_and_v2() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([77u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let node_id = TraceId::from_bytes([2u8; 16]);
 
@@ -427,7 +430,10 @@ fn report_loads_materialization_v1_and_v2() {
         quality_flags: None,
         unsafe_surface: false,
     };
-    bundle.append_materialization(&v1).unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization(cap, &v1)
+    })
+    .unwrap();
 
     let v2 = MaterializationRecordV2 {
         schema_version: MATERIALIZATION_SCHEMA_V2,
@@ -454,8 +460,11 @@ fn report_loads_materialization_v1_and_v2() {
         error_code: None,
         quality: None,
     };
-    bundle.append_materialization_v2(&v2).unwrap();
-    bundle.finalize_manifest().unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization_v2(cap, &v2)
+    })
+    .unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let report = load_report(bundle.run_dir()).unwrap();
     assert_eq!(report.materializations.len(), 2);
@@ -485,7 +494,7 @@ fn report_loads_record_with_and_without_applied_transforms() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([79u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let node_id = TraceId::from_bytes([3u8; 16]);
 
     let no_transforms = MaterializationRecordV2 {
@@ -513,7 +522,10 @@ fn report_loads_record_with_and_without_applied_transforms() {
         error_code: None,
         quality: None,
     };
-    bundle.append_materialization_v2(&no_transforms).unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization_v2(cap, &no_transforms)
+    })
+    .unwrap();
 
     let with_transforms = MaterializationRecordV2 {
         schema_version: MATERIALIZATION_SCHEMA_V2,
@@ -544,8 +556,11 @@ fn report_loads_record_with_and_without_applied_transforms() {
         error_code: None,
         quality: None,
     };
-    bundle.append_materialization_v2(&with_transforms).unwrap();
-    bundle.finalize_manifest().unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization_v2(cap, &with_transforms)
+    })
+    .unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let report = load_report(bundle.run_dir()).unwrap();
     assert_eq!(report.materializations.len(), 2);
@@ -563,7 +578,7 @@ fn mid_run_report_succeeds_with_manifest_always_policy() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([88u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
     let profile = ArtifactWriteProfile {
         snapshot_profile: SnapshotProfile::streaming(100),
         manifest_policy: ManifestRefreshPolicy::Always,
@@ -633,7 +648,7 @@ fn load_report_backward_compatible_after_artifacts_module_split() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([89u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let node_id = TraceId::from_bytes([7u8; 16]);
     let v1 = MaterializationRecordV1 {
@@ -650,8 +665,11 @@ fn load_report_backward_compatible_after_artifacts_module_split() {
         quality_flags: None,
         unsafe_surface: false,
     };
-    bundle.append_materialization(&v1).unwrap();
-    bundle.finalize_manifest().unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization(cap, &v1)
+    })
+    .unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let report = load_report(bundle.run_dir()).unwrap();
     assert_eq!(report.materializations.len(), 1);
@@ -671,7 +689,7 @@ fn load_report_with_warnings_emits_descriptor_bounds_violations() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([90u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let oversized_entry = DatasetEntryV1 {
         asset_key: "dataset://ns/oversized".to_string(),
@@ -690,13 +708,17 @@ fn load_report_with_warnings_emits_descriptor_bounds_violations() {
         license_flags: vec![],
         pii_tags: vec![],
     };
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1 {
-            schema_version: 1,
-            datasets: vec![oversized_entry],
-        })
-        .unwrap();
-    bundle.finalize_manifest().unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_dataset_registry(
+            cap,
+            &DatasetRegistryV1 {
+                schema_version: 1,
+                datasets: vec![oversized_entry],
+            },
+        )
+    })
+    .unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let (_report, warnings) = load_report_with_warnings(bundle.run_dir()).unwrap();
     assert!(
@@ -723,42 +745,50 @@ fn load_report_with_warnings_prefers_replay_on_snapshot_pair_mismatch() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([91u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     // Snapshot has "old" dataset.
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1 {
-            schema_version: 1,
-            datasets: vec![DatasetEntryV1 {
-                asset_key: "dataset://ns/old".to_string(),
-                fingerprint_v0: "1".repeat(64),
-                source_fingerprint_v0: "2".repeat(64),
-                schema_hash_v0: "3".repeat(64),
-                recipe_hash_v0: "4".repeat(64),
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_dataset_registry(
+            cap,
+            &DatasetRegistryV1 {
+                schema_version: 1,
+                datasets: vec![DatasetEntryV1 {
+                    asset_key: "dataset://ns/old".to_string(),
+                    fingerprint_v0: "1".repeat(64),
+                    source_fingerprint_v0: "2".repeat(64),
+                    schema_hash_v0: "3".repeat(64),
+                    recipe_hash_v0: "4".repeat(64),
+                    trust: TrustClass::Trusted,
+                    source: None,
+                    schema: None,
+                    license_flags: vec![],
+                    pii_tags: vec![],
+                }],
+            },
+        )
+    })
+    .unwrap();
+
+    // NDJSON update has "new" dataset.
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_registry_update(
+            cap,
+            &DatasetEntryV1 {
+                asset_key: "dataset://ns/new".to_string(),
+                fingerprint_v0: "a".repeat(64),
+                source_fingerprint_v0: "b".repeat(64),
+                schema_hash_v0: "c".repeat(64),
+                recipe_hash_v0: "d".repeat(64),
                 trust: TrustClass::Trusted,
                 source: None,
                 schema: None,
                 license_flags: vec![],
                 pii_tags: vec![],
-            }],
-        })
-        .unwrap();
-
-    // NDJSON update has "new" dataset.
-    bundle
-        .append_registry_update(&DatasetEntryV1 {
-            asset_key: "dataset://ns/new".to_string(),
-            fingerprint_v0: "a".repeat(64),
-            source_fingerprint_v0: "b".repeat(64),
-            schema_hash_v0: "c".repeat(64),
-            recipe_hash_v0: "d".repeat(64),
-            trust: TrustClass::Trusted,
-            source: None,
-            schema: None,
-            license_flags: vec![],
-            pii_tags: vec![],
-        })
-        .unwrap();
+            },
+        )
+    })
+    .unwrap();
 
     // Write mismatched pair commit marker to force replay preference.
     let marker_path = bundle
@@ -776,7 +806,7 @@ fn load_report_with_warnings_prefers_replay_on_snapshot_pair_mismatch() {
         .unwrap(),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let (report, warnings) = load_report_with_warnings(bundle.run_dir()).unwrap();
     assert!(
@@ -820,28 +850,32 @@ fn load_report_ignores_unlisted_snapshot_pair_commit_and_prevents_toctou() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([92u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1 {
-            schema_version: 1,
-            datasets: vec![DatasetEntryV1 {
-                asset_key: "dataset://ns/trusted_snap".to_string(),
-                fingerprint_v0: "1".repeat(64),
-                source_fingerprint_v0: "2".repeat(64),
-                schema_hash_v0: "3".repeat(64),
-                recipe_hash_v0: "4".repeat(64),
-                trust: TrustClass::Trusted,
-                source: None,
-                schema: None,
-                license_flags: vec![],
-                pii_tags: vec![],
-            }],
-        })
-        .unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_dataset_registry(
+            cap,
+            &DatasetRegistryV1 {
+                schema_version: 1,
+                datasets: vec![DatasetEntryV1 {
+                    asset_key: "dataset://ns/trusted_snap".to_string(),
+                    fingerprint_v0: "1".repeat(64),
+                    source_fingerprint_v0: "2".repeat(64),
+                    schema_hash_v0: "3".repeat(64),
+                    recipe_hash_v0: "4".repeat(64),
+                    trust: TrustClass::Trusted,
+                    source: None,
+                    schema: None,
+                    license_flags: vec![],
+                    pii_tags: vec![],
+                }],
+            },
+        )
+    })
+    .unwrap();
 
     let signer = KeyPair::from_seed([0x33; 32]).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
 
     // Inject an UNLISTED `datasets/snapshot_pair_commit.json` AFTER manifest signing!
     let marker_path = bundle
@@ -910,7 +944,7 @@ fn generate_report_with_policy_enforces_strict_signature_and_surfaces_dp_classif
     let run_id = RunId::from_bytes([0x66; 16]);
     let signer = KeyPair::from_seed([0x77; 32]).unwrap();
     let wrong_signer = KeyPair::from_seed([0x78; 32]).unwrap();
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let dp_profile = DpMechanismProfileV1 {
         clipping_radius_tau: 1.0,
@@ -923,19 +957,22 @@ fn generate_report_with_policy_enforces_strict_signature_and_surfaces_dp_classif
         classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
     };
     let mut acc = RdpAccountantV1::new(dp_profile).unwrap();
-    pre_release_debit_dp_accountant(
-        bundle.run_dir(),
-        run_id,
-        1,
-        &"a".repeat(64),
-        &mut acc,
-        1.0,
-        0.5,
-        2_000,
-    )
+    with_lock(bundle.run_dir(), |cap| {
+        pre_release_debit_dp_accountant(
+            cap,
+            bundle.run_dir(),
+            run_id,
+            1,
+            &"a".repeat(64),
+            &mut acc,
+            1.0,
+            0.5,
+            2_000,
+        )
+    })
     .unwrap();
 
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
 
     let html_out = base.join("strict_report.html");
     let json_out = base.join("strict_report.json");
@@ -977,7 +1014,7 @@ fn load_report_rejects_invalid_graph_or_non_finite_metric_and_render_refuses_sym
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0x67; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     // 1a. Corrupt `graph.json` with an oversized node_key (`validate_node_v1` must reject).
     let oversized_key_graph = GraphV1 {
@@ -995,7 +1032,7 @@ fn load_report_rejects_invalid_graph_or_non_finite_metric_and_render_refuses_sym
         serde_json::to_vec_pretty(&oversized_key_graph).unwrap(),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     let err = load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
         .expect_err("oversized graph node_key must fail report load");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -1015,13 +1052,16 @@ fn load_report_rejects_invalid_graph_or_non_finite_metric_and_render_refuses_sym
         serde_json::to_vec_pretty(&dup_key_graph).unwrap(),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     let err = load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
         .expect_err("duplicate graph node_key must fail report load");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
     // 2. Restore valid graph, then inject `schema_version: 99` metric -> must fail closed.
-    bundle.write_graph(&GraphV1::default()).unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_graph_unlocked(cap, &GraphV1::default())
+    })
+    .unwrap();
     fs::write(
         bundle.run_dir().join("metrics.ndjson"),
         format!(
@@ -1030,14 +1070,14 @@ fn load_report_rejects_invalid_graph_or_non_finite_metric_and_render_refuses_sym
         ),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     let err = load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
         .expect_err("unsupported metric schema_version must fail report load");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
     // 3. Valid empty metrics + report render refuses existing output symlink on HTML and JSON targets.
     fs::write(bundle.run_dir().join("metrics.ndjson"), b"").unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let outside_target = base.join("outside_sink.txt");
     fs::write(&outside_target, b"keep-me").unwrap();
@@ -1080,8 +1120,11 @@ fn load_report_rejects_bad_span_event_schema_and_oversized_unit() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([0x68; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    bundle.write_graph(&GraphV1::default()).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_graph_unlocked(cap, &GraphV1::default())
+    })
+    .unwrap();
 
     // 1. Bad schema_version in spans.ndjson -> fail closed.
     fs::write(
@@ -1093,7 +1136,7 @@ fn load_report_rejects_bad_span_event_schema_and_oversized_unit() {
         ),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     assert_eq!(
         load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
             .unwrap_err()
@@ -1111,7 +1154,7 @@ fn load_report_rejects_bad_span_event_schema_and_oversized_unit() {
         ),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     assert_eq!(
         load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
             .unwrap_err()
@@ -1130,7 +1173,7 @@ fn load_report_rejects_bad_span_event_schema_and_oversized_unit() {
         ),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     assert_eq!(
         load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
             .unwrap_err()
@@ -1149,7 +1192,7 @@ fn load_report_rejects_bad_span_event_schema_and_oversized_unit() {
         serde_json::to_vec_pretty(&bad_ver_graph).unwrap(),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     assert_eq!(
         load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
             .unwrap_err()
@@ -1170,7 +1213,7 @@ fn load_report_rejects_bad_span_event_schema_and_oversized_unit() {
         serde_json::to_vec_pretty(&bad_id_graph).unwrap(),
     )
     .unwrap();
-    bundle.finalize_manifest().unwrap();
+    finalize_unsigned(&bundle).unwrap();
     assert_eq!(
         load_report_with_policy(bundle.run_dir(), &TrustPolicy::LegacyPermissive)
             .unwrap_err()
@@ -1192,7 +1235,7 @@ fn load_report_with_warnings_surfaces_all_four_descriptor_bounds_violations() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([95u8; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let bundle = create_bundle(&base, run_id).unwrap();
 
     let mk_entry = |asset_key: &str, source: SourceDescriptorV0| DatasetEntryV1 {
         asset_key: asset_key.to_string(),
@@ -1207,68 +1250,74 @@ fn load_report_with_warnings_surfaces_all_four_descriptor_bounds_violations() {
         pii_tags: vec![],
     };
 
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1 {
-            schema_version: 1,
-            datasets: vec![
-                mk_entry(
-                    "dataset://ns/bad_uri",
-                    SourceDescriptorV0 {
-                        uri: "x".repeat(MAX_SOURCE_URI_LEN + 1),
-                        content_type: "text/plain".to_string(),
-                        auth_mode: AuthModeMarker::None,
-                        etag_or_version: None,
-                    },
-                ),
-                mk_entry(
-                    "dataset://ns/bad_etag",
-                    SourceDescriptorV0 {
-                        uri: "s3://b/k".to_string(),
-                        content_type: "text/plain".to_string(),
-                        auth_mode: AuthModeMarker::None,
-                        etag_or_version: Some("e".repeat(MAX_ETAG_OR_VERSION_LEN + 1)),
-                    },
-                ),
-                mk_entry(
-                    "dataset://ns/bad_ct",
-                    SourceDescriptorV0 {
-                        uri: "s3://b/k".to_string(),
-                        content_type: "c".repeat(MAX_SOURCE_CONTENT_TYPE_LEN + 1),
-                        auth_mode: AuthModeMarker::None,
-                        etag_or_version: None,
-                    },
-                ),
-                mk_entry(
-                    "dataset://ns/bad_auth",
-                    SourceDescriptorV0 {
-                        uri: "s3://b/k".to_string(),
-                        content_type: "text/plain".to_string(),
-                        auth_mode: AuthModeMarker::Custom("m".repeat(MAX_AUTH_MODE_CUSTOM_LEN + 1)),
-                        etag_or_version: None,
-                    },
-                ),
-                mk_entry(
-                    "dataset://ns/empty_uri",
-                    SourceDescriptorV0 {
-                        uri: String::new(),
-                        content_type: "text/plain".to_string(),
-                        auth_mode: AuthModeMarker::None,
-                        etag_or_version: None,
-                    },
-                ),
-                mk_entry(
-                    "dataset://ns/empty_ct",
-                    SourceDescriptorV0 {
-                        uri: "s3://b/k".to_string(),
-                        content_type: String::new(),
-                        auth_mode: AuthModeMarker::None,
-                        etag_or_version: None,
-                    },
-                ),
-            ],
-        })
-        .unwrap();
-    bundle.finalize_manifest().unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_dataset_registry(
+            cap,
+            &DatasetRegistryV1 {
+                schema_version: 1,
+                datasets: vec![
+                    mk_entry(
+                        "dataset://ns/bad_uri",
+                        SourceDescriptorV0 {
+                            uri: "x".repeat(MAX_SOURCE_URI_LEN + 1),
+                            content_type: "text/plain".to_string(),
+                            auth_mode: AuthModeMarker::None,
+                            etag_or_version: None,
+                        },
+                    ),
+                    mk_entry(
+                        "dataset://ns/bad_etag",
+                        SourceDescriptorV0 {
+                            uri: "s3://b/k".to_string(),
+                            content_type: "text/plain".to_string(),
+                            auth_mode: AuthModeMarker::None,
+                            etag_or_version: Some("e".repeat(MAX_ETAG_OR_VERSION_LEN + 1)),
+                        },
+                    ),
+                    mk_entry(
+                        "dataset://ns/bad_ct",
+                        SourceDescriptorV0 {
+                            uri: "s3://b/k".to_string(),
+                            content_type: "c".repeat(MAX_SOURCE_CONTENT_TYPE_LEN + 1),
+                            auth_mode: AuthModeMarker::None,
+                            etag_or_version: None,
+                        },
+                    ),
+                    mk_entry(
+                        "dataset://ns/bad_auth",
+                        SourceDescriptorV0 {
+                            uri: "s3://b/k".to_string(),
+                            content_type: "text/plain".to_string(),
+                            auth_mode: AuthModeMarker::Custom(
+                                "m".repeat(MAX_AUTH_MODE_CUSTOM_LEN + 1),
+                            ),
+                            etag_or_version: None,
+                        },
+                    ),
+                    mk_entry(
+                        "dataset://ns/empty_uri",
+                        SourceDescriptorV0 {
+                            uri: String::new(),
+                            content_type: "text/plain".to_string(),
+                            auth_mode: AuthModeMarker::None,
+                            etag_or_version: None,
+                        },
+                    ),
+                    mk_entry(
+                        "dataset://ns/empty_ct",
+                        SourceDescriptorV0 {
+                            uri: "s3://b/k".to_string(),
+                            content_type: String::new(),
+                            auth_mode: AuthModeMarker::None,
+                            etag_or_version: None,
+                        },
+                    ),
+                ],
+            },
+        )
+    })
+    .unwrap();
+    finalize_unsigned(&bundle).unwrap();
 
     let (_report, warnings) = load_report_with_warnings(bundle.run_dir()).unwrap();
     for expected in [
@@ -1322,58 +1371,66 @@ fn wave17b2_report_truthfully_surfaces_certified_and_experimental_dp_assurance_w
     fs::create_dir_all(&cert_base).unwrap();
     let run_id = RunId::from_bytes([0x91; 16]);
     let signer = KeyPair::from_seed([0x92; 32]).unwrap();
-    let bundle = RunArtifactBundle::create(&cert_base, run_id).unwrap();
+    let bundle = create_bundle(&cert_base, run_id).unwrap();
 
     // Add a bounds-exceeding source descriptor (triggers LoadWarning) + a failed materialization with error_code.
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1 {
-            schema_version: DATAOPS_SCHEMA_V1,
-            datasets: vec![DatasetEntryV1 {
-                asset_key: "dataset://ns/oversized_src".to_string(),
-                fingerprint_v0: "1".repeat(64),
-                source_fingerprint_v0: "4".repeat(64),
-                schema_hash_v0: "5".repeat(64),
-                recipe_hash_v0: "6".repeat(64),
-                trust: TrustClass::Trusted,
-                source: Some(SourceDescriptorV0 {
-                    uri: format!("https://example.test/{}", "a".repeat(MAX_SOURCE_URI_LEN)),
-                    content_type: "text/csv".to_string(),
-                    auth_mode: AuthModeMarker::None,
-                    etag_or_version: None,
-                }),
-                schema: None,
-                license_flags: vec![],
-                pii_tags: vec![],
-            }],
-        })
-        .unwrap();
-    bundle
-        .append_materialization_v2(&MaterializationRecordV2 {
-            schema_version: MATERIALIZATION_SCHEMA_V2,
-            record_seq: 1,
-            ts_unix_nanos: 5_000,
-            asset_key: "dataset://ns/failed_asset".to_string(),
-            fingerprint_v0: "2".repeat(64),
-            node_id: TraceId::from_bytes([0x44; 16]),
-            node_def_hash: "3".repeat(64),
-            op_type: "validate".to_string(),
-            input_asset_keys: vec![],
-            input_fingerprints_v0: vec![],
-            rows: None,
-            bytes: None,
-            duration_ms: Some(12),
-            cache_decision: CacheDecisionV0::Miss,
-            cache_reason: None,
-            cache_key_v0: None,
-            cache_hit: Some(false),
-            unsafe_surface: false,
-            unsafe_reasons: vec![],
-            applied_transforms: vec![],
-            status: MaterializationStatusV0::Error,
-            error_code: Some("ERR_SCHEMA_<MISMATCH>".to_string()),
-            quality: None,
-        })
-        .unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.write_dataset_registry(
+            cap,
+            &DatasetRegistryV1 {
+                schema_version: DATAOPS_SCHEMA_V1,
+                datasets: vec![DatasetEntryV1 {
+                    asset_key: "dataset://ns/oversized_src".to_string(),
+                    fingerprint_v0: "1".repeat(64),
+                    source_fingerprint_v0: "4".repeat(64),
+                    schema_hash_v0: "5".repeat(64),
+                    recipe_hash_v0: "6".repeat(64),
+                    trust: TrustClass::Trusted,
+                    source: Some(SourceDescriptorV0 {
+                        uri: format!("https://example.test/{}", "a".repeat(MAX_SOURCE_URI_LEN)),
+                        content_type: "text/csv".to_string(),
+                        auth_mode: AuthModeMarker::None,
+                        etag_or_version: None,
+                    }),
+                    schema: None,
+                    license_flags: vec![],
+                    pii_tags: vec![],
+                }],
+            },
+        )
+    })
+    .unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization_v2(
+            cap,
+            &MaterializationRecordV2 {
+                schema_version: MATERIALIZATION_SCHEMA_V2,
+                record_seq: 1,
+                ts_unix_nanos: 5_000,
+                asset_key: "dataset://ns/failed_asset".to_string(),
+                fingerprint_v0: "2".repeat(64),
+                node_id: TraceId::from_bytes([0x44; 16]),
+                node_def_hash: "3".repeat(64),
+                op_type: "validate".to_string(),
+                input_asset_keys: vec![],
+                input_fingerprints_v0: vec![],
+                rows: None,
+                bytes: None,
+                duration_ms: Some(12),
+                cache_decision: CacheDecisionV0::Miss,
+                cache_reason: None,
+                cache_key_v0: None,
+                cache_hit: Some(false),
+                unsafe_surface: false,
+                unsafe_reasons: vec![],
+                applied_transforms: vec![],
+                status: MaterializationStatusV0::Error,
+                error_code: Some("ERR_SCHEMA_<MISMATCH>".to_string()),
+                quality: None,
+            },
+        )
+    })
+    .unwrap();
 
     let cert_profile = DpMechanismProfileV1 {
         unit: DpUnitV1::ClientLevel,
@@ -1404,17 +1461,20 @@ fn wave17b2_report_truthfully_surfaces_certified_and_experimental_dp_assurance_w
     )
     .unwrap();
     let mut cert_acc = RdpAccountantV1::new_verified_mechanism(cert_profile).unwrap();
-    pre_release_debit_verified_dp_accountant(
-        bundle.run_dir(),
-        run_id,
-        1,
-        &parent_hex,
-        &mut cert_acc,
-        &outcome.proof,
-        6_000,
-    )
+    with_lock(bundle.run_dir(), |cap| {
+        pre_release_debit_verified_dp_accountant(
+            cap,
+            bundle.run_dir(),
+            run_id,
+            1,
+            &parent_hex,
+            &mut cert_acc,
+            &outcome.proof,
+            6_000,
+        )
+    })
     .unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
 
     let strict_policy = TrustPolicy::strict_with_key(*signer.public_key());
     let html_out = cert_base.join("cert_report.html");
@@ -1542,24 +1602,27 @@ fn wave17b2_report_truthfully_surfaces_certified_and_experimental_dp_assurance_w
     let exp_base = temp_dir("wave17b2_report_experimental_dp");
     let _ = fs::remove_dir_all(&exp_base);
     fs::create_dir_all(&exp_base).unwrap();
-    let exp_bundle = RunArtifactBundle::create(&exp_base, RunId::from_bytes([0x93; 16])).unwrap();
+    let exp_bundle = create_bundle(&exp_base, RunId::from_bytes([0x93; 16])).unwrap();
     let exp_profile = DpMechanismProfileV1 {
         classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
         ..cert_profile
     };
     let mut exp_acc = RdpAccountantV1::new(exp_profile).unwrap();
-    pre_release_debit_dp_accountant(
-        exp_bundle.run_dir(),
-        RunId::from_bytes([0x93; 16]),
-        1,
-        &parent_hex,
-        &mut exp_acc,
-        1.0,
-        0.5,
-        7_000,
-    )
+    with_lock(exp_bundle.run_dir(), |cap| {
+        pre_release_debit_dp_accountant(
+            cap,
+            exp_bundle.run_dir(),
+            RunId::from_bytes([0x93; 16]),
+            1,
+            &parent_hex,
+            &mut exp_acc,
+            1.0,
+            0.5,
+            7_000,
+        )
+    })
     .unwrap();
-    exp_bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&exp_bundle, &signer).unwrap();
     let (exp_report, _) = load_report_with_policy(exp_bundle.run_dir(), &strict_policy).unwrap();
     let exp_dp = exp_report.dp_assurance.as_ref().unwrap();
     assert!(!exp_dp.guarantees_differential_privacy);
@@ -1626,37 +1689,41 @@ fn wave17b2_report_outward_format_boundaries_empty_ledger_legacy_v1_warn_and_ski
     fs::create_dir_all(&empty_base).unwrap();
     let signer = KeyPair::from_seed([0x94; 32]).unwrap();
     let strict_policy = TrustPolicy::strict_with_key(*signer.public_key());
-    let bundle = RunArtifactBundle::create(&empty_base, RunId::from_bytes([0x95; 16])).unwrap();
+    let bundle = create_bundle(&empty_base, RunId::from_bytes([0x95; 16])).unwrap();
     fs::create_dir_all(bundle.run_dir().join("dp")).unwrap();
     fs::write(bundle.run_dir().join(DP_LEDGER_REL_PATH), b"").unwrap();
-    bundle
-        .append_materialization_v2(&MaterializationRecordV2 {
-            schema_version: MATERIALIZATION_SCHEMA_V2,
-            record_seq: 1,
-            ts_unix_nanos: 1_000,
-            asset_key: "dataset://ns/skipped_asset".to_string(),
-            fingerprint_v0: "7".repeat(64),
-            node_id: TraceId::from_bytes([0x55; 16]),
-            node_def_hash: "8".repeat(64),
-            op_type: "filter".to_string(),
-            input_asset_keys: vec![],
-            input_fingerprints_v0: vec![],
-            rows: None,
-            bytes: None,
-            duration_ms: None,
-            cache_decision: CacheDecisionV0::Bypass,
-            cache_reason: None,
-            cache_key_v0: None,
-            cache_hit: Some(false),
-            unsafe_surface: false,
-            unsafe_reasons: vec![],
-            applied_transforms: vec![],
-            status: MaterializationStatusV0::Skipped,
-            error_code: None,
-            quality: None,
-        })
-        .unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    with_lock(bundle.run_dir(), |cap| {
+        bundle.append_materialization_v2(
+            cap,
+            &MaterializationRecordV2 {
+                schema_version: MATERIALIZATION_SCHEMA_V2,
+                record_seq: 1,
+                ts_unix_nanos: 1_000,
+                asset_key: "dataset://ns/skipped_asset".to_string(),
+                fingerprint_v0: "7".repeat(64),
+                node_id: TraceId::from_bytes([0x55; 16]),
+                node_def_hash: "8".repeat(64),
+                op_type: "filter".to_string(),
+                input_asset_keys: vec![],
+                input_fingerprints_v0: vec![],
+                rows: None,
+                bytes: None,
+                duration_ms: None,
+                cache_decision: CacheDecisionV0::Bypass,
+                cache_reason: None,
+                cache_key_v0: None,
+                cache_hit: Some(false),
+                unsafe_surface: false,
+                unsafe_reasons: vec![],
+                applied_transforms: vec![],
+                status: MaterializationStatusV0::Skipped,
+                error_code: None,
+                quality: None,
+            },
+        )
+    })
+    .unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
 
     let (empty_report, _) = load_report_with_policy(bundle.run_dir(), &strict_policy).unwrap();
     assert!(empty_report.dp_assurance.is_none());
@@ -1688,7 +1755,7 @@ fn wave17b2_report_outward_format_boundaries_empty_ledger_legacy_v1_warn_and_ski
     let v1_base = temp_dir("wave17b2_legacy_v1_report");
     let _ = fs::remove_dir_all(&v1_base);
     fs::create_dir_all(&v1_base).unwrap();
-    let v1_bundle = RunArtifactBundle::create(&v1_base, RunId::from_bytes([0x96; 16])).unwrap();
+    let v1_bundle = create_bundle(&v1_base, RunId::from_bytes([0x96; 16])).unwrap();
     let under_orders = [1e-12; RDP_GRID_LEN];
     let (under_eps, under_alpha) =
         convert_rdp_to_approx_dp_v1(&under_orders, 1e-5, DpConversionFormulaV1::Balle2020Tight)
@@ -1719,7 +1786,7 @@ fn wave17b2_report_outward_format_boundaries_empty_ledger_legacy_v1_warn_and_ski
         format!("{}\n", serde_json::to_string(&legacy_entry).unwrap()),
     )
     .unwrap();
-    v1_bundle.finalize_signed_manifest(&signer).unwrap();
+    finalize_signed(&v1_bundle, &signer).unwrap();
 
     let (v1_report, _) = load_report_with_policy(v1_bundle.run_dir(), &strict_policy).unwrap();
     let v1_dp = v1_report.dp_assurance.as_ref().unwrap();

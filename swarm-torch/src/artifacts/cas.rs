@@ -23,6 +23,7 @@ use super::io::{
     parse_json_slice, read_and_hash_bounded_from_file, read_bytes_bounded_from_file,
     write_json_pretty_atomic_confined, write_once_cas_blob, MAX_SINGLE_ARTIFACT_BYTES,
 };
+use super::lock::BundleWriteCap;
 
 /// Domain tag for deterministic checkpoint recipe keys (`ADR-0023` §2.2).
 pub const CHECKPOINT_RECIPE_DOMAIN_TAG_V1: &[u8] = b"swarmtorch.checkpoint.recipe.v1";
@@ -386,11 +387,14 @@ impl io::Write for BoundedVecWriter {
 }
 
 /// Serialize `model` via [`swarm_torch_models::ModelState`] and publish it to
-/// `runs/<run_id>/blobs/sha256/<hex_digest>` using write-once atomic semantics.
-pub fn put_checkpoint_model<M: SwarmModel>(
+/// `runs/<run_id>/blobs/sha256/<hex_digest>` using write-once atomic semantics under a verified
+/// [`BundleWriteCap`] (`REV-01`, `REV-16`).
+pub(crate) fn put_checkpoint_model<M: SwarmModel>(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     model: &M,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    cap.verify_target(run_dir)?;
     let params = model.parameters();
     check_f32_binary_payload_fits_cas(params.len(), "checkpoint model")?;
     for &p in params {
@@ -574,8 +578,14 @@ pub fn verify_cas_uri_exists(
     Ok(blob_path)
 }
 
-/// Atomically persist [`RoundResumeStateV1`] under `checkpoints/round_resume_state.json`.
-pub fn write_round_resume_state(run_dir: &Path, state: &RoundResumeStateV1) -> io::Result<()> {
+/// Atomically persist [`RoundResumeStateV1`] under `checkpoints/round_resume_state.json`
+/// under a verified [`BundleWriteCap`] (`REV-01`, `REV-16`).
+pub(crate) fn write_round_resume_state(
+    cap: &BundleWriteCap<'_>,
+    run_dir: &Path,
+    state: &RoundResumeStateV1,
+) -> io::Result<()> {
+    cap.verify_target(run_dir)?;
     write_json_pretty_atomic_confined(run_dir, Path::new(ROUND_RESUME_STATE_REL_PATH), state)
 }
 
@@ -627,11 +637,14 @@ pub(crate) fn is_unhashed_checkpoint_head_rel_path(rel: &str) -> bool {
         || rel.starts_with(CHECKPOINT_MANIFESTS_DIR_REL_PREFIX)
 }
 
-/// Persist canonical JSON bytes for `value` into write-once CAS storage (`blobs/sha256/<hex>`).
+/// Persist canonical JSON bytes for `value` into write-once CAS storage (`blobs/sha256/<hex>`)
+/// under a verified [`BundleWriteCap`] (`REV-01`, `REV-16`).
 pub(crate) fn put_json_cas_blob<T: serde::Serialize>(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     value: &T,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    cap.verify_target(run_dir)?;
     let mut writer = BoundedVecWriter::new(MAX_SINGLE_ARTIFACT_BYTES);
     serde_json::to_writer(&mut writer, value).map_err(|e| {
         if e.is_io() {
@@ -659,12 +672,28 @@ pub(crate) fn get_verified_json_cas_blob<T: serde::de::DeserializeOwned>(
     parse_json_slice(&bytes)
 }
 
-/// Persist [`OptimizerStateSnapshotV1`] into write-once CAS storage (`ST-04`).
-pub fn put_optimizer_state_snapshot_v1(
+/// Store raw `bytes` (a graph node's output) as a write-once CAS blob. Returns the SHA-256 in hex,
+/// the `cas://sha256/` URI and the length (`REV-01`, `REV-16`).
+pub(crate) fn put_cas_bytes(
+    cap: &BundleWriteCap<'_>,
+    run_dir: &Path,
+    bytes: &[u8],
+) -> io::Result<(String, String, u64)> {
+    cap.verify_target(run_dir)?;
+    let digest = CheckpointContentDigestV1::from_bytes_slice(bytes);
+    write_once_cas_blob(run_dir, digest.as_bytes(), bytes)?;
+    let hex = digest.to_hex();
+    let uri = format!("cas://sha256/{hex}");
+    Ok((hex, uri, bytes.len() as u64))
+}
+
+/// Persist [`OptimizerStateSnapshotV1`] into write-once CAS storage (`ST-04`, `REV-01`, `REV-16`).
+pub(crate) fn put_optimizer_state_snapshot_v1(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     snapshot: &OptimizerStateSnapshotV1,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
-    put_json_cas_blob(run_dir, snapshot)
+    put_json_cas_blob(cap, run_dir, snapshot)
 }
 
 /// Load and hash-verify [`OptimizerStateSnapshotV1`] from CAS (`ST-04`).
@@ -682,11 +711,14 @@ struct CenteredClippingCenterBlobRef<'a> {
     center: &'a [f32],
 }
 
-/// Persist a [`swarm_torch_core::aggregation::CenteredClipping`] center vector into write-once CAS storage (`ST-04`).
-pub fn put_cclip_center_v1(
+/// Persist a [`swarm_torch_core::aggregation::CenteredClipping`] center vector into write-once
+/// CAS storage (`ST-04`, `REV-01`, `REV-16`).
+pub(crate) fn put_cclip_center_v1(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     center: &[f32],
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    cap.verify_target(run_dir)?;
     // Every JSON f32 element occupies at least 2 bytes (e.g. `0,` / `0]`).
     let min_json_bytes = u64::try_from(center.len())
         .ok()
@@ -715,7 +747,7 @@ pub fn put_cclip_center_v1(
         schema_version: CCLIP_CENTER_BLOB_SCHEMA_V1,
         center,
     };
-    put_json_cas_blob(run_dir, &blob)
+    put_json_cas_blob(cap, run_dir, &blob)
 }
 
 /// Load and validate a [`swarm_torch_core::aggregation::CenteredClipping`] center vector from CAS (`ST-04`).
@@ -760,11 +792,13 @@ struct HistoricalAnchorsBlobRef<'a> {
     anchors: &'a BTreeMap<u64, Vec<f32>>,
 }
 
-/// Persist bounded historical parameter anchors (`round_id -> weights`) into CAS (`ST-04`).
-pub fn put_historical_anchors_v1(
+/// Persist bounded historical parameter anchors (`round_id -> weights`) into CAS (`ST-04`, `REV-01`, `REV-16`).
+pub(crate) fn put_historical_anchors_v1(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     anchors: &BTreeMap<u64, Vec<f32>>,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    cap.verify_target(run_dir)?;
     let mut min_json_bytes: u64 = 0;
     for weights in anchors.values() {
         let entry_min = u64::try_from(weights.len())
@@ -801,7 +835,7 @@ pub fn put_historical_anchors_v1(
         schema_version: HISTORICAL_ANCHORS_BLOB_SCHEMA_V1,
         anchors,
     };
-    put_json_cas_blob(run_dir, &blob)
+    put_json_cas_blob(cap, run_dir, &blob)
 }
 
 /// Load and validate bounded historical parameter anchors from CAS (`ST-04`).
@@ -846,12 +880,13 @@ pub fn get_verified_historical_anchors_v1(
     Ok(blob.anchors)
 }
 
-/// Persist [`CoordinatorResumeStateV2`] into write-once CAS storage (`ST-04`).
-pub fn put_coordinator_resume_state_v2(
+/// Persist [`CoordinatorResumeStateV2`] into write-once CAS storage (`ST-04`, `REV-01`, `REV-16`).
+pub(crate) fn put_coordinator_resume_state_v2(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     state: &CoordinatorResumeStateV2,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
-    put_json_cas_blob(run_dir, state)
+    put_json_cas_blob(cap, run_dir, state)
 }
 
 /// Load and schema/digest-validate [`CoordinatorResumeStateV2`] from CAS URI (`ST-04`).
@@ -880,18 +915,26 @@ pub fn get_verified_coordinator_resume_state_v2(
     Ok((state, expected_digest))
 }
 
-/// Atomically persist [`CommittedHeadV1`] under `checkpoints/committed_head.json` (`ST-04`).
-pub fn write_committed_head_v1(run_dir: &Path, head: &CommittedHeadV1) -> io::Result<()> {
+/// Atomically persist [`CommittedHeadV1`] under `checkpoints/committed_head.json` under a
+/// verified [`BundleWriteCap`] (`ST-04`, `REV-01`, `REV-16`).
+pub(crate) fn write_committed_head_v1(
+    cap: &BundleWriteCap<'_>,
+    run_dir: &Path,
+    head: &CommittedHeadV1,
+) -> io::Result<()> {
+    cap.verify_target(run_dir)?;
     write_json_pretty_atomic_confined(run_dir, Path::new(COMMITTED_HEAD_REL_PATH), head)
 }
 
 /// Archive raw bytes of a generation's finalized `manifest.json` outside manifest entry hashing
-/// (`ST-04` crash recovery before `committed_head.json` update).
+/// (`ST-04` crash recovery before `committed_head.json` update) under a verified [`BundleWriteCap`].
 pub(crate) fn write_archived_generation_manifest_bytes(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     generation: u64,
     manifest_bytes: &[u8],
 ) -> io::Result<()> {
+    cap.verify_target(run_dir)?;
     let rel = committed_manifest_archive_rel_path(generation);
     atomic_write_confined(run_dir, Path::new(&rel), manifest_bytes)
 }
@@ -948,13 +991,16 @@ fn effective_cas_safetensors_limits(
 }
 
 /// Export `model` as a `SwarmTorchCheckpointV1` SafeTensors v1 binary payload (`ADR-0024` §3, `W11-04`)
-/// and publish it to `runs/<run_id>/blobs/sha256/<hex_digest>` using write-once atomic semantics.
-pub fn put_safetensors_checkpoint_v1<M: SwarmModel>(
+/// and publish it to `runs/<run_id>/blobs/sha256/<hex_digest>` using write-once atomic semantics
+/// under a verified [`BundleWriteCap`] (`REV-01`, `REV-16`).
+pub(crate) fn put_safetensors_checkpoint_v1<M: SwarmModel>(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     model: &M,
     schema: &swarm_torch_models::safetensors_v1::ModelTensorSchemaV1,
     limits: &swarm_torch_models::safetensors_v1::SafeTensorsLimitsV1,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    cap.verify_target(run_dir)?;
     check_f32_binary_payload_fits_cas(model.parameters().len(), "SafeTensors checkpoint")?;
     let effective_limits = effective_cas_safetensors_limits(limits);
     let bytes = swarm_torch_models::safetensors_v1::export_safetensors_checkpoint_v1(
@@ -968,13 +1014,16 @@ pub fn put_safetensors_checkpoint_v1<M: SwarmModel>(
 
 /// Export `model` as a `SwarmTorchCheckpointV1` SafeTensors v1 payload using an explicit
 /// [`swarm_torch_models::safetensors_v1::ModelFlatTensorLayoutV1`] (`[W | b]` / `[W1 | b1 | W2 | b2]`)
-/// and publish it to `runs/<run_id>/blobs/sha256/<hex_digest>`.
-pub fn put_safetensors_checkpoint_with_layout_v1<M: SwarmModel>(
+/// and publish it to `runs/<run_id>/blobs/sha256/<hex_digest>` under a verified [`BundleWriteCap`]
+/// (`REV-01`, `REV-16`).
+pub(crate) fn put_safetensors_checkpoint_with_layout_v1<M: SwarmModel>(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     model: &M,
     layout: &swarm_torch_models::safetensors_v1::ModelFlatTensorLayoutV1,
     limits: &swarm_torch_models::safetensors_v1::SafeTensorsLimitsV1,
 ) -> io::Result<(CheckpointContentDigestV1, String, u64)> {
+    cap.verify_target(run_dir)?;
     check_f32_binary_payload_fits_cas(model.parameters().len(), "SafeTensors checkpoint")?;
     let effective_limits = effective_cas_safetensors_limits(limits);
     let bytes = swarm_torch_models::safetensors_v1::export_safetensors_checkpoint_with_layout_v1(
@@ -1083,9 +1132,16 @@ mod tests {
             .expect("valid linear layout");
         let limits = SafeTensorsLimitsV1::default();
 
+        let lock = super::super::lock::BundleLockGuard::acquire(
+            &temp_dir,
+            super::super::lock::LockAcquisitionPolicy::FailFast,
+        )
+        .expect("acquire bundle lock");
+        let cap = lock.write_cap(&temp_dir).expect("mint write cap");
         let (digest, uri, size_bytes) =
-            put_safetensors_checkpoint_with_layout_v1(&temp_dir, &model, &layout, &limits)
+            put_safetensors_checkpoint_with_layout_v1(&cap, &temp_dir, &model, &layout, &limits)
                 .expect("put_safetensors_checkpoint_with_layout_v1 must succeed");
+        drop(lock);
         assert!(uri.starts_with("cas://sha256/"));
         assert!(size_bytes > 8);
 

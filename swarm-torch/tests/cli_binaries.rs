@@ -50,7 +50,6 @@ fn create_signed_test_bundle(name: &str, signer_seed: u8) -> (PathBuf, PathBuf, 
     session.sink().write_graph(&GraphV1::default()).unwrap();
     session
         .sink()
-        .bundle()
         .append_metric(&MetricRecord {
             schema_version: 1,
             ts_unix_nanos: 1_000,

@@ -12,7 +12,7 @@ use rmcp::model::{CallToolRequestParams, ErrorCode, ReadResourceRequestParams};
 use rmcp::service::ServiceError;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleClient, ServiceExt};
-use swarm_torch::artifacts::RunArtifactBundle;
+use swarm_torch::artifacts::{ArtifactWriteProfile, LockAcquisitionPolicy, RunArtifactSink};
 use swarm_torch::core::crypto::KeyPair;
 use swarm_torch::core::dataops::{DatasetLineageV1, DatasetRegistryV1};
 use swarm_torch::core::observe::RunId;
@@ -65,26 +65,28 @@ async fn async_main() {
     let _temp_guard = TempDirGuard(base.clone());
 
     let run_id = RunId::from_bytes([0x62; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).expect("create bundle");
-    bundle
-        .write_graph(&GraphV1 {
-            schema_version: 1,
-            graph_id: Some("rmcp-os-pipe-test".to_string()),
-            nodes: vec![],
-            edges: vec![],
-        })
-        .expect("write graph");
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1::default())
+    let sink = RunArtifactSink::create_locked(
+        &base,
+        run_id,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .expect("create bundle");
+    sink.write_graph(&GraphV1 {
+        schema_version: 1,
+        graph_id: Some("rmcp-os-pipe-test".to_string()),
+        nodes: vec![],
+        edges: vec![],
+    })
+    .expect("write graph");
+    sink.write_dataset_registry(&DatasetRegistryV1::default())
         .expect("write registry");
-    bundle
-        .write_dataset_lineage(&DatasetLineageV1::default())
+    sink.write_dataset_lineage(&DatasetLineageV1::default())
         .expect("write lineage");
     let signer = KeyPair::from_seed([0x37; 32]).expect("signer");
-    bundle
-        .finalize_signed_manifest(&signer)
+    sink.seal_and_finalize(Some(&signer))
         .expect("finalize signed manifest");
-    let run_dir: PathBuf = bundle.run_dir().to_path_buf();
+    let run_dir: PathBuf = sink.bundle().run_dir().to_path_buf();
     let run_id_hex = format!("{run_id}");
 
     let exe = std::env::current_exe().expect("current_exe");

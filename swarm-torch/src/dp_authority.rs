@@ -47,14 +47,16 @@ use swarm_torch_core::observe::RunId;
 use swarm_torch_core::traits::{GradientUpdate, PeerId};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::artifacts::lock::BundleWriteCap;
 use crate::artifacts::{
     append_ndjson_with_policy, decode_hex_exact, hex_lower, open_regular_no_symlink,
     parse_json_slice, parse_ndjson_slice_bounded, project_dp_debit_authorization_v2_durable,
     read_bytes_bounded, read_committed_head_v1, read_validated_dp_ledger_v2, reject_if_symlink,
     reject_path_or_parent_symlink, sync_parent_dir, write_bytes_atomic_no_symlink,
     write_json_pretty_atomic, CanonicalDpProfileIdentityV2, DpDebitAuthorizationV1,
-    DpExecutionAttestationV1, DurabilityPolicyV1, RunArtifactBundle, TrustPolicy, MAX_NDJSON_LINES,
-    MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES,
+    DpExecutionAttestationV1, DurabilityPolicyV1, LockAcquisitionPolicy, RunArtifactBundle,
+    RunArtifactSink, TrustPolicy, MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES,
+    MAX_SINGLE_ARTIFACT_BYTES,
 };
 
 /// Schema identifier for signed hash-chained private authority journal records.
@@ -3284,14 +3286,14 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
     }
 
     /// Idempotently project all contiguous domain-wide spend authorizations (`1..=target_auth.spend_sequence`)
-    /// from the independent private spend anchor into `run_dir/dp/ledger.ndjson` (`[C3]`, `[H3]`).
+    /// from the independent private spend anchor into `run_dir/dp/ledger.ndjson` (`[C3]`, `[H3]`, `REV-01`).
     ///
     /// Because [`DpDebitAuthorizationV1`] contains only sanitized accounting metadata (never private
     /// cohort membership, raw updates, or participant counts), projecting prior domain spends keeps
     /// every lineage bundle's `dp/ledger.ndjson` contiguous (`1..=T`) and bit-exact under `AddUpper_v`.
-    pub fn project_domain_ledger_v2_durable(
+    fn project_domain_ledger_v2_durable(
         &self,
-        run_dir: &Path,
+        public_bundle: LockedPublicBundle<'_>,
         target_auth: &DpDebitAuthorizationV1,
         target_abandoned_override: Option<bool>,
         allow_existing_non_abandoned_self: bool,
@@ -3307,14 +3309,16 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                 },
             ));
         }
-        project_ordered_domain_authorizations_v2(
-            run_dir,
+        let target_override = Some((
+            target_auth.attempt_id.as_str(),
+            target_abandoned_override.unwrap_or(target_auth.abandoned_attempt),
+            allow_existing_non_abandoned_self,
+        ));
+        project_ordered_domain_authorizations_v2_with_cap(
+            public_bundle.cap,
+            public_bundle.bundle.run_dir(),
             &ordered,
-            Some((
-                target_auth.attempt_id.as_str(),
-                target_abandoned_override.unwrap_or(target_auth.abandoned_attempt),
-                allow_existing_non_abandoned_self,
-            )),
+            target_override,
         )
     }
 
@@ -3454,7 +3458,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         &mut self,
         tip: &DpAuthorityJournalRecordV1,
         reason: DpAuthorityHaltReasonV1,
-        public_run_dir: Option<&Path>,
+        public_bundle: Option<LockedPublicBundle<'_>>,
         allow_existing_non_abandoned_self: bool,
         ts_unix_ns: u64,
     ) -> Result<DpAuthorityHaltReasonV1, DpAuthorityError> {
@@ -3494,9 +3498,9 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                 &self.creds,
                 ts_unix_ns,
             )?;
-            if let Some(run_dir) = public_run_dir {
+            if let Some(target) = public_bundle {
                 self.project_domain_ledger_v2_durable(
-                    run_dir,
+                    target,
                     ab,
                     Some(true),
                     allow_existing_non_abandoned_self,
@@ -3509,10 +3513,78 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
     /// Load, cryptographically verify, reconcile against the independent spend anchor and optional
     /// public run bundle under `trust_policy`, and apply the frozen `DpRecoveryProfileV1`
     /// state-machine rules (`Amendment D`, Plan Addendum #1 & #2).
+    ///
+    /// `public_run_dir` is locked (`FailFast`) before any private record changes and stays locked
+    /// until recovery ends, so the bundle that is checked is the bundle that is updated. If the
+    /// lock is taken, this returns `WouldBlock` in every state, with no effect, and can be retried.
+    /// A bundle of another run is refused, also with no effect.
+    ///
+    /// A process that has this bundle open in a [`DataOpsSession`](crate::artifacts::DataOpsSession)
+    /// or [`RunArtifactSink`] already holds that lock and must call
+    /// [`Self::recover_and_reconcile_with_sink`] instead.
     pub fn recover_and_reconcile(
         &mut self,
         expected_authorized_peers: &[PeerId],
         public_run_dir: Option<&Path>,
+        trust_policy: &TrustPolicy,
+        ts_unix_ns: u64,
+    ) -> Result<DpRecoveryOutcomeV1, DpAuthorityError> {
+        let Some(run_dir) = public_run_dir else {
+            return self.recover_and_reconcile_inner(
+                expected_authorized_peers,
+                None,
+                trust_policy,
+                ts_unix_ns,
+            );
+        };
+        let lock =
+            RunArtifactBundle::open(run_dir)?.acquire_lock(LockAcquisitionPolicy::FailFast)?;
+        let cap = lock.write_cap(run_dir)?;
+        // Read the run id again now that nobody else can change the folder.
+        let bundle = RunArtifactBundle::open(run_dir)?;
+        self.recover_and_reconcile_inner(
+            expected_authorized_peers,
+            Some(LockedPublicBundle {
+                bundle: &bundle,
+                cap: &cap,
+            }),
+            trust_policy,
+            ts_unix_ns,
+        )
+    }
+
+    /// [`Self::recover_and_reconcile`] for a process that already has the bundle open: uses the
+    /// lock `public_sink` owns (`REV-01`, `REV-16`). The sink accepts no other write until recovery
+    /// ends. A sealed sink returns `PermissionDenied` before any private record changes.
+    pub fn recover_and_reconcile_with_sink(
+        &mut self,
+        expected_authorized_peers: &[PeerId],
+        public_sink: Option<&RunArtifactSink>,
+        trust_policy: &TrustPolicy,
+        ts_unix_ns: u64,
+    ) -> Result<DpRecoveryOutcomeV1, DpAuthorityError> {
+        let Some(sink) = public_sink else {
+            return self.recover_and_reconcile_inner(
+                expected_authorized_peers,
+                None,
+                trust_policy,
+                ts_unix_ns,
+            );
+        };
+        sink.with_write_cap(|bundle, cap| {
+            self.recover_and_reconcile_inner(
+                expected_authorized_peers,
+                Some(LockedPublicBundle { bundle, cap }),
+                trust_policy,
+                ts_unix_ns,
+            )
+        })
+    }
+
+    fn recover_and_reconcile_inner(
+        &mut self,
+        expected_authorized_peers: &[PeerId],
+        public_bundle: Option<LockedPublicBundle<'_>>,
         trust_policy: &TrustPolicy,
         ts_unix_ns: u64,
     ) -> Result<DpRecoveryOutcomeV1, DpAuthorityError> {
@@ -3588,6 +3660,17 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             prev_spend_seq = rec.spend_sequence;
             prev_ownership_gen = rec.ownership.generation;
             expected_prev = rec.record_digest_hex.clone();
+        }
+
+        // Spend of this run must never be written into another run's ledger.
+        if let Some(public) = public_bundle {
+            let found = public.bundle.run_id();
+            if found != frozen_run_id {
+                return Err(DpAuthorityError::InvalidStateTransition {
+                    expected: format!("public bundle of run {frozen_run_id}"),
+                    actual: format!("public bundle of run {found}"),
+                });
+            }
         }
 
         // Rehydrate authority-frozen per-round minimum cutoff policies from the verified journal
@@ -4000,8 +4083,8 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         detail: "SpentAbandoned missing debit_authorization".to_string(),
                     })
                 })?;
-                if let Some(run_dir) = public_run_dir {
-                    self.project_domain_ledger_v2_durable(run_dir, &auth, Some(true), false)?;
+                if let Some(target) = public_bundle {
+                    self.project_domain_ledger_v2_durable(target, &auth, Some(true), false)?;
                 }
                 Ok(DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(
                     AbandonedAttemptRecoveryV1 {
@@ -4021,7 +4104,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         DpAuthorityHaltReasonV1::FrozenMidRoundHaltPolicy {
                             crashed_state: "attempt_sampled".to_string(),
                         },
-                        public_run_dir,
+                        public_bundle,
                         false,
                         ts_unix_ns,
                     )?;
@@ -4043,7 +4126,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                     })?;
                     let mut ab_auth = auth.clone();
                     ab_auth.abandoned_attempt = true;
-                    self.transition_to_spent_abandoned(&tip, &auth, public_run_dir, ts_unix_ns)?;
+                    self.transition_to_spent_abandoned(&tip, &auth, public_bundle, ts_unix_ns)?;
                     return Ok(DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(
                         AbandonedAttemptRecoveryV1 {
                             abandoned_attempt_id: attempt_id,
@@ -4315,7 +4398,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         DpAuthorityHaltReasonV1::FrozenMidRoundHaltPolicy {
                             crashed_state: "debit_durable".to_string(),
                         },
-                        public_run_dir,
+                        public_bundle,
                         false,
                         ts_unix_ns,
                     )?;
@@ -4324,7 +4407,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                 let attempt_id = auth.attempt_id.clone();
                 let mut ab_auth = auth.clone();
                 ab_auth.abandoned_attempt = true;
-                self.transition_to_spent_abandoned(&tip, &auth, public_run_dir, ts_unix_ns)?;
+                self.transition_to_spent_abandoned(&tip, &auth, public_bundle, ts_unix_ns)?;
                 Ok(DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(
                     AbandonedAttemptRecoveryV1 {
                         abandoned_attempt_id: attempt_id,
@@ -4478,7 +4561,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                             crashed_state: "sanitized_durable_post_sanitization_boundary"
                                 .to_string(),
                         },
-                        public_run_dir,
+                        public_bundle,
                         false,
                         ts_unix_ns,
                     )?;
@@ -4613,7 +4696,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                 // `trust_policy` to verify whether authoritative public publication already
                 // committed this exact `checkpoint_digest_hex` (`[H4]`)!
                 let mut already_published_manifest_sha: Option<(u64, String)> = None;
-                if let Some(run_dir) = public_run_dir {
+                if let Some(run_dir) = public_bundle.map(|b| b.bundle.run_dir()) {
                     match read_committed_head_v1(run_dir) {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                         Err(e) => {
@@ -4764,7 +4847,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                         DpAuthorityHaltReasonV1::FrozenMidRoundHaltPolicy {
                             crashed_state: "publication_ready_before_publish".to_string(),
                         },
-                        public_run_dir,
+                        public_bundle,
                         true,
                         ts_unix_ns,
                     )?;
@@ -4790,7 +4873,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         &mut self,
         tip: &DpAuthorityJournalRecordV1,
         auth: &DpDebitAuthorizationV1,
-        public_run_dir: Option<&Path>,
+        public_bundle: Option<LockedPublicBundle<'_>>,
         ts_unix_ns: u64,
     ) -> Result<DpAuthorityJournalRecordV1, DpAuthorityError> {
         let mut next = tip.clone();
@@ -4821,8 +4904,8 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
             ts_unix_ns,
         )?;
         self.tip = Some(next.clone());
-        if let Some(run_dir) = public_run_dir {
-            self.project_domain_ledger_v2_durable(run_dir, &abandoned_auth, Some(true), false)?;
+        if let Some(target) = public_bundle {
+            self.project_domain_ledger_v2_durable(target, &abandoned_auth, Some(true), false)?;
         }
         // Clean up transient private cohort/update blobs for abandoned attempt + any orphaned V1 blobs.
         if let Some(ref c_ref) = tip.cohort_blob_ref {
@@ -4837,9 +4920,42 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         Ok(next)
     }
 
+    /// Every spend in the public ledger must also be in the private anchor.
+    ///
+    /// Rows from elsewhere (a migrated legacy ledger, or rounds run without this authority) cannot
+    /// be continued: the new spend would not follow them, so it could be paid for but never
+    /// published. Checked before any budget is reserved or spent.
+    fn check_public_spend_is_ours(
+        &self,
+        tip: &DpAuthorityJournalRecordV1,
+        run_dir: &Path,
+    ) -> Result<(), DpAuthorityError> {
+        let public = read_validated_dp_ledger_v2(run_dir)?;
+        if public.entries_v1_view.is_empty() {
+            return Ok(());
+        }
+        let anchor = self
+            .spend_anchor
+            .load_anchor(&tip.privacy_domain_id_hex, self.creds.public_key_bytes())?;
+        let known = |attempt_id: &str| {
+            let anchor = anchor.as_ref();
+            anchor.is_some_and(|a| a.committed_attempts.contains_key(attempt_id))
+        };
+        // A legacy v1 ledger has no v2 rows, so no row of it can be known.
+        if !public.entries_v2.is_empty() && public.entries_v2.iter().all(|e| known(&e.attempt_id)) {
+            return Ok(());
+        }
+        Err(DpAuthorityError::InvalidStateTransition {
+            expected: "a public DP ledger written by this private authority".to_string(),
+            actual: "dp/ledger.ndjson has spends that the private spend anchor does not know"
+                .to_string(),
+        })
+    }
+
     /// Begin a new certified DP attempt (`Configured`/`Committed`/`SpentAbandoned` -> `AttemptSampled`).
     ///
     /// Enforces:
+    /// - A public ledger without spends unknown to the private anchor, if `public_run_dir` is given,
     /// - Max 1 unresolved attempt per lineage,
     /// - Domain-wide atomic budget reservation (or immediate permanent debit under `ChargeAtSampling*`),
     /// - Fresh OS CSPRNG `attempt_id` and `SampledDpCohortV1`,
@@ -4930,6 +5046,9 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
                 });
             }
         }
+        if let Some(run_dir) = public_run_dir {
+            self.check_public_spend_is_ours(&tip, run_dir)?;
+        }
         let attempt_id = hex_lower(&os_random_32_nonzero()?);
 
         // Domain-wide atomic reservation OR immediate permanent charge depending on frozen profile!
@@ -4937,7 +5056,6 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
         // only once the attempt reaches an immutable terminal outcome (`SpentAbandoned` or
         // publication commit), preventing premature external timing disclosure and ensuring
         // `abandoned_attempt` never conflicts on crash recovery (`Amendment D` §3).
-        let _ = public_run_dir;
         let reserved_uncommitted = !tip.recovery_profile.charges_at_sampling();
         let (debit_auth, spend_sequence, committed_rounds, cum_orders_hex) =
             if tip.recovery_profile.charges_at_sampling() {
@@ -6142,6 +6260,14 @@ fn ordered_authorizations_from_anchor(
     Ok(ordered)
 }
 
+/// A public bundle whose lock is already held. Recovery accepts nothing else, so it cannot reach a
+/// public write and only then find out that the bundle is busy.
+#[derive(Clone, Copy)]
+struct LockedPublicBundle<'a> {
+    bundle: &'a RunArtifactBundle,
+    cap: &'a BundleWriteCap<'a>,
+}
+
 /// Idempotently project an ordered contiguous slice of domain-wide [`DpDebitAuthorizationV1`]
 /// records into `run_dir/dp/ledger.ndjson` (`[C3]`, `[H3]`).
 ///
@@ -6153,11 +6279,13 @@ fn ordered_authorizations_from_anchor(
 ///   shared domain anchor (or when `allow_existing_non_abandoned_self` is set for a `PublicationReady`
 ///   crash after interrupted Step 2a), an existing `abandoned_attempt == false` row with identical
 ///   accounting fields is accepted without rewriting append-only ledger history.
-pub(crate) fn project_ordered_domain_authorizations_v2(
+pub(crate) fn project_ordered_domain_authorizations_v2_with_cap(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     ordered_auths: &[DpDebitAuthorizationV1],
     target_override: Option<(&str, bool, bool)>,
 ) -> Result<(), DpAuthorityError> {
+    cap.verify_target(run_dir)?;
     if ordered_auths.is_empty() {
         return Ok(());
     }
@@ -6207,7 +6335,8 @@ pub(crate) fn project_ordered_domain_authorizations_v2(
             }
             continue;
         }
-        let _ = project_dp_debit_authorization_v2_durable(run_dir, auth, Some(abandoned_flag))?;
+        let _ =
+            project_dp_debit_authorization_v2_durable(cap, run_dir, auth, Some(abandoned_flag))?;
     }
     Ok(())
 }

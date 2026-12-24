@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use swarm_torch::artifacts::{
-    DataOpsSession, LockAcquisitionPolicy, OutputSpec, RunArtifactBundle, RunArtifactSink,
+    ArtifactWriteProfile, DataOpsSession, LockAcquisitionPolicy, OutputSpec, RunArtifactSink,
     TrustPolicy,
 };
 use swarm_torch::report;
@@ -83,8 +83,16 @@ fn main() {
     std::fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xAB; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
-    println!("✓ Bundle created: {}", bundle.run_dir().display());
+    let sink = Arc::new(
+        RunArtifactSink::create_locked(
+            &base,
+            run_id,
+            ArtifactWriteProfile::default(),
+            LockAcquisitionPolicy::FailFast,
+        )
+        .unwrap(),
+    );
+    println!("✓ Bundle created: {}", sink.bundle().run_dir().display());
 
     // --- Build graph nodes ---
     let ingest_node = make_node(
@@ -125,8 +133,6 @@ fn main() {
         ..Default::default()
     };
 
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
     sink.write_graph(&graph).unwrap();
     println!("✓ graph.json written ({} nodes)", graph.nodes.len());
 

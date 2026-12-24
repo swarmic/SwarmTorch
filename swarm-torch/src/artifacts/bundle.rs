@@ -26,19 +26,20 @@ use super::cas::{
 };
 use super::dp_ledger::DP_LEDGER_REL_PATH;
 use super::io::{
-    append_ndjson_confined, atomic_write_confined, collect_files_recursive, decode_hex_exact,
-    ensure_dir_confined, ensure_file_confined, hard_link_policy_for_rel_path,
-    has_symlink_or_reparse_along, hex_lower, is_portable_ascii_segment_byte,
-    is_reserved_staging_folded_segments, open_confined_regular_read_with_stats,
-    open_confined_sync_handle, parse_json_slice, parse_json_value_unique_keys,
-    parse_ndjson_slice_bounded, path_is_present_confined, path_is_present_no_symlink,
-    read_and_hash_bounded_from_file, read_bytes_bounded_confined, read_bytes_bounded_from_file,
-    read_json_confined, reject_if_symlink, rel_path_string, sha256_and_stats_confined,
-    sync_parent_dir, validate_bundle_root, write_json_pretty_atomic_confined, DurabilityPolicyV1,
-    FileObjectIdentityV1, OpenedFileStats, MAX_MANIFEST_BYTES, MAX_MANIFEST_SEGMENT_LEN,
-    MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
+    append_ndjson_confined, atomic_write_confined, collect_files_recursive,
+    create_dir_exclusive_confined, decode_hex_exact, ensure_dir_confined, ensure_file_confined,
+    hard_link_policy_for_rel_path, has_symlink_or_reparse_along, hex_lower,
+    is_portable_ascii_segment_byte, is_reserved_staging_folded_segments,
+    open_confined_regular_read_with_stats, open_confined_sync_handle, parse_json_slice,
+    parse_json_value_unique_keys, parse_ndjson_slice_bounded, path_is_present_confined,
+    path_is_present_no_symlink, read_and_hash_bounded_from_file, read_bytes_bounded_confined,
+    read_bytes_bounded_from_file, read_json_confined, reject_if_symlink, rel_path_string,
+    sha256_and_stats_confined, sync_parent_dir, validate_bundle_root,
+    write_json_pretty_atomic_confined, DurabilityPolicyV1, FileObjectIdentityV1, OpenedFileStats,
+    MAX_MANIFEST_BYTES, MAX_MANIFEST_SEGMENT_LEN, MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES,
+    MAX_SINGLE_ARTIFACT_BYTES, MAX_TOTAL_BUNDLE_BYTES,
 };
-use super::lock::{BundleLockGuard, LockAcquisitionPolicy, BUNDLE_LOCK_FILE_NAME};
+use super::lock::{BundleLockGuard, BundleWriteCap, LockAcquisitionPolicy, BUNDLE_LOCK_FILE_NAME};
 use super::record_validation_error_to_io;
 use super::schema_check::{validate_json_value_against_schema, MANIFEST_SCHEMA_JSON};
 use super::session::{SnapshotPairCommitV1, SNAPSHOT_PAIR_SCHEMA_V1};
@@ -352,7 +353,8 @@ pub fn verify_manifest_signature_v1(
     Ok((signer_pk, sig_block.signed_unix_nanos))
 }
 
-/// A writer/validator for a single run artifact bundle (`runs/<run_id>/...`).
+/// Reads and verifies a single run artifact bundle (`runs/<run_id>/...`). To change one, use
+/// [`RunArtifactSink`](super::RunArtifactSink) or [`DataOpsSession`](super::DataOpsSession).
 #[derive(Debug, Clone)]
 pub struct RunArtifactBundle {
     run_dir: PathBuf,
@@ -371,14 +373,21 @@ impl RunArtifactBundle {
         })
     }
 
-    /// Create a new bundle directory at `<base>/runs/<run_id>/` with baseline v1 files.
-    pub fn create(base: impl AsRef<Path>, run_id: RunId) -> io::Result<Self> {
-        Self::create_locked(base, run_id, LockAcquisitionPolicy::FailFast).map(|(bundle, _)| bundle)
-    }
-
-    /// [`Self::create`] that returns the `.bundle.lock` guard taken (per `lock_policy`) before the
-    /// first baseline file is written, so a caller can keep one continuous hold from creation to
-    /// its own ownership with no window for a second writer (`H-03`).
+    /// Internal exclusive creator returning the `.bundle.lock` guard taken (per `lock_policy`)
+    /// before the first baseline file is written, so a caller (`RunArtifactSink::create_locked` /
+    /// `DataOpsSession::create`) can keep one continuous hold from creation to its own ownership
+    /// with no window for a second writer (`H-03`, `REV-15`).
+    ///
+    /// **Exclusive creation & partial-init disposition (`REV-15`):**
+    /// - Shared ancestor `runs/` uses idempotent [`ensure_dir_confined`].
+    /// - The final `<run_id>` directory uses non-idempotent [`create_dir_exclusive_confined`], so
+    ///   concurrent creators racing on the same `RunId` (even under `BoundedWait`) can never both
+    ///   enter initialization or clobber an existing bundle: exactly one succeeds and all losers
+    ///   fail closed with `AlreadyExists` (or `InvalidData` on symlink/reparse point).
+    /// - If a creator crashes after `<run_id>` is created but before baseline files finish, the
+    ///   incomplete directory is left intact and never destructively auto-cleaned; subsequent
+    ///   `create` attempts fail closed with `AlreadyExists` until explicitly remediated or retried
+    ///   under a fresh `RunId`.
     pub(crate) fn create_locked(
         base: impl AsRef<Path>,
         run_id: RunId,
@@ -400,21 +409,13 @@ impl RunArtifactBundle {
 
         let run_id_hex = run_id.to_string();
         let runs_dir = ensure_dir_confined(base_path, Path::new("runs"))?;
-        let run_dir = runs_dir.join(&run_id_hex);
-
-        if path_is_present_no_symlink(&run_dir)? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "run artifact bundle already exists",
-            ));
-        }
-
-        let run_dir = ensure_dir_confined(&runs_dir, Path::new(&run_id_hex))?;
+        let run_dir = create_dir_exclusive_confined(&runs_dir, &run_id_hex)?;
         let _ = ensure_dir_confined(&run_dir, Path::new("datasets"))?;
         let _ = ensure_dir_confined(&run_dir, Path::new("artifacts"))?;
         let _ = ensure_dir_confined(&run_dir, Path::new("blobs/sha256"))?;
 
         let lock = BundleLockGuard::acquire(&run_dir, lock_policy)?;
+        let cap = lock.write_cap(&run_dir)?;
 
         // Baseline JSON files.
         let now = SystemTime::now()
@@ -456,8 +457,8 @@ impl RunArtifactBundle {
         ensure_file_confined(&run_dir, Path::new("datasets/lineage_edges.ndjson"))?;
 
         let bundle = Self { run_dir, run_id };
-        // Emit an initial manifest while holding the lock.
-        bundle.finalize_manifest_unlocked(None)?;
+        // Emit an initial manifest while holding the verified lock capability.
+        bundle.finalize_manifest_unlocked(&cap, None)?;
         Ok((bundle, lock))
     }
 
@@ -474,15 +475,14 @@ impl RunArtifactBundle {
         BundleLockGuard::acquire(&self.run_dir, policy).map_err(io::Error::from)
     }
 
-    /// Write (replace) `graph.json` with a normalized graph.
-    ///
-    /// Validates node field bounds (M-09) and computes derived fields (`node_id`, `node_def_hash`).
-    pub fn write_graph(&self, graph: &GraphV1) -> io::Result<()> {
-        let _lock = self.acquire_lock(LockAcquisitionPolicy::default())?;
-        self.write_graph_unlocked(graph)
-    }
-
-    pub(crate) fn write_graph_unlocked(&self, graph: &GraphV1) -> io::Result<()> {
+    /// Write (replace) `graph.json` with a normalized graph under a verified [`BundleWriteCap`]
+    /// (`REV-01`, `REV-16`).
+    pub(crate) fn write_graph_unlocked(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        graph: &GraphV1,
+    ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         let mut g = graph.clone();
         for node in &g.nodes {
             validate_node_v1(node)
@@ -503,41 +503,59 @@ impl RunArtifactBundle {
         write_json_pretty_atomic_confined(&self.run_dir, Path::new("graph.json"), &normalized)
     }
 
-    pub fn append_span(&self, span: &SpanRecord) -> io::Result<()> {
-        self.append_span_with_durability(span, DurabilityPolicyV1::SyncAtCommit)
+    pub(crate) fn append_span(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        span: &SpanRecord,
+    ) -> io::Result<()> {
+        self.append_span_with_durability(cap, span, DurabilityPolicyV1::SyncAtCommit)
     }
 
-    pub fn append_span_with_durability(
+    pub(crate) fn append_span_with_durability(
         &self,
+        cap: &BundleWriteCap<'_>,
         span: &SpanRecord,
         durability: DurabilityPolicyV1,
     ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         validate_span_record(span).map_err(record_validation_error_to_io)?;
         append_ndjson_confined(&self.run_dir, Path::new("spans.ndjson"), span, durability)
     }
 
-    pub fn append_event(&self, event: &EventRecord) -> io::Result<()> {
-        self.append_event_with_durability(event, DurabilityPolicyV1::SyncAtCommit)
+    pub(crate) fn append_event(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        event: &EventRecord,
+    ) -> io::Result<()> {
+        self.append_event_with_durability(cap, event, DurabilityPolicyV1::SyncAtCommit)
     }
 
-    pub fn append_event_with_durability(
+    pub(crate) fn append_event_with_durability(
         &self,
+        cap: &BundleWriteCap<'_>,
         event: &EventRecord,
         durability: DurabilityPolicyV1,
     ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         validate_event_record(event).map_err(record_validation_error_to_io)?;
         append_ndjson_confined(&self.run_dir, Path::new("events.ndjson"), event, durability)
     }
 
-    pub fn append_metric(&self, metric: &MetricRecord) -> io::Result<()> {
-        self.append_metric_with_durability(metric, DurabilityPolicyV1::SyncAtCommit)
+    pub(crate) fn append_metric(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        metric: &MetricRecord,
+    ) -> io::Result<()> {
+        self.append_metric_with_durability(cap, metric, DurabilityPolicyV1::SyncAtCommit)
     }
 
-    pub fn append_metric_with_durability(
+    pub(crate) fn append_metric_with_durability(
         &self,
+        cap: &BundleWriteCap<'_>,
         metric: &MetricRecord,
         durability: DurabilityPolicyV1,
     ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         validate_metric_record(metric).map_err(record_validation_error_to_io)?;
         append_ndjson_confined(
             &self.run_dir,
@@ -547,10 +565,12 @@ impl RunArtifactBundle {
         )
     }
 
-    pub fn append_materialization(
+    pub(crate) fn append_materialization(
         &self,
+        cap: &BundleWriteCap<'_>,
         materialization: &MaterializationRecordV1,
     ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         append_ndjson_confined(
             &self.run_dir,
             Path::new("datasets/materializations.ndjson"),
@@ -559,10 +579,12 @@ impl RunArtifactBundle {
         )
     }
 
-    pub fn append_materialization_v2(
+    pub(crate) fn append_materialization_v2(
         &self,
+        cap: &BundleWriteCap<'_>,
         materialization: &MaterializationRecordV2,
     ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         append_ndjson_confined(
             &self.run_dir,
             Path::new("datasets/materializations.ndjson"),
@@ -571,7 +593,12 @@ impl RunArtifactBundle {
         )
     }
 
-    pub fn append_registry_update(&self, dataset: &DatasetEntryV1) -> io::Result<()> {
+    pub(crate) fn append_registry_update(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        dataset: &DatasetEntryV1,
+    ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         append_ndjson_confined(
             &self.run_dir,
             Path::new("datasets/registry_updates.ndjson"),
@@ -583,7 +610,12 @@ impl RunArtifactBundle {
     /// Atomically replace `datasets/registry_updates.ndjson` with the current active entries
     /// (for example after `invalidate_node_outputs` removes stale outputs so crash-recovery or
     /// `load_report` replay cannot resurrect invalidated assets).
-    pub fn rewrite_registry_updates(&self, entries: &[DatasetEntryV1]) -> io::Result<()> {
+    pub(crate) fn rewrite_registry_updates(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        entries: &[DatasetEntryV1],
+    ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         let mut buf = Vec::new();
         for entry in entries {
             let line = serde_json::to_vec(entry).map_err(io::Error::other)?;
@@ -597,7 +629,12 @@ impl RunArtifactBundle {
         )
     }
 
-    pub fn append_lineage_edge_update(&self, edge: &LineageEdgeV1) -> io::Result<()> {
+    pub(crate) fn append_lineage_edge_update(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        edge: &LineageEdgeV1,
+    ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         append_ndjson_confined(
             &self.run_dir,
             Path::new("datasets/lineage_edges.ndjson"),
@@ -606,7 +643,12 @@ impl RunArtifactBundle {
         )
     }
 
-    pub fn write_dataset_registry(&self, registry: &DatasetRegistryV1) -> io::Result<()> {
+    pub(crate) fn write_dataset_registry(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        registry: &DatasetRegistryV1,
+    ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         write_json_pretty_atomic_confined(
             &self.run_dir,
             Path::new("datasets/registry.json"),
@@ -614,7 +656,12 @@ impl RunArtifactBundle {
         )
     }
 
-    pub fn write_dataset_lineage(&self, lineage: &DatasetLineageV1) -> io::Result<()> {
+    pub(crate) fn write_dataset_lineage(
+        &self,
+        cap: &BundleWriteCap<'_>,
+        lineage: &DatasetLineageV1,
+    ) -> io::Result<()> {
+        cap.verify_target(&self.run_dir)?;
         write_json_pretty_atomic_confined(
             &self.run_dir,
             Path::new("datasets/lineage.json"),
@@ -624,7 +671,7 @@ impl RunArtifactBundle {
 
     /// Durability hook: flush and sync all required v1 files and `dp/ledger.ndjson` (if present),
     /// propagating any I/O failure (`ADR-0023` §2.2, `ST-05`).
-    pub fn sync_required_v1(&self) -> io::Result<()> {
+    pub(crate) fn sync_required_v1(&self) -> io::Result<()> {
         validate_bundle_root(&self.run_dir)?;
         for rel in required_paths_v1() {
             let f = open_confined_sync_handle(&self.run_dir, Path::new(rel))?;
@@ -641,32 +688,23 @@ impl RunArtifactBundle {
         Ok(())
     }
 
-    /// (Re)compute and write an unsigned `manifest.json` for all current files in the bundle.
-    pub fn finalize_manifest(&self) -> io::Result<()> {
-        let _lock = self.acquire_lock(LockAcquisitionPolicy::default())?;
-        self.finalize_manifest_unlocked(None).map(|_| ())
-    }
-
-    /// (Re)compute, sign with `signer`, and write `manifest.json` (`ADR-0023` §3.1, `W10-02`).
-    pub fn finalize_signed_manifest(&self, signer: &KeyPair) -> io::Result<ManifestV1> {
-        let _lock = self.acquire_lock(LockAcquisitionPolicy::default())?;
-        self.finalize_manifest_unlocked(Some(signer))
-    }
-
-    /// Internal manifest writer for callers that already hold a [`BundleLockGuard`].
+    /// Internal manifest writer for callers holding a verified [`BundleWriteCap`].
     pub(crate) fn finalize_manifest_unlocked(
         &self,
+        cap: &BundleWriteCap<'_>,
         signer: Option<&KeyPair>,
     ) -> io::Result<ManifestV1> {
-        let (manifest, _, _) = self.finalize_manifest_with_sha256_unlocked(signer)?;
+        let (manifest, _, _) = self.finalize_manifest_with_sha256_unlocked(cap, signer)?;
         Ok(manifest)
     }
 
     /// Internal manifest writer returning `(ManifestV1, raw_json_bytes, manifest_sha256_hex)`.
     pub(crate) fn finalize_manifest_with_sha256_unlocked(
         &self,
+        cap: &BundleWriteCap<'_>,
         signer: Option<&KeyPair>,
     ) -> io::Result<(ManifestV1, Vec<u8>, String)> {
+        cap.verify_target(&self.run_dir)?;
         validate_bundle_root(&self.run_dir)?;
         let canonical_root = self.run_dir.canonicalize()?;
 

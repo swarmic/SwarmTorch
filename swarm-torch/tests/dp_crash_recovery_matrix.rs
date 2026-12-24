@@ -12,7 +12,7 @@
 //! - Narrow authenticated recovery rehydration forgery rejection (`swarm-torch-core::dp`), and
 //! - Real child-process OS termination (`TerminateProcess` / `SIGKILL`) across live crash seams.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use swarm_torch::artifacts::{
     read_committed_head_v1, read_validated_dp_ledger_v2, ArtifactWriteProfile,
     CheckpointContentDigestV1, CommittedHeadV1, CoordinatorResumeStateV2, DataOpsSession,
     DpAuthorityBindingModeV1, LockAcquisitionPolicy, ManifestEntryV1, ManifestV1,
-    RunArtifactBundle, TrustPolicy, DP_LEDGER_REL_PATH,
+    RunArtifactBundle, RunArtifactSink, TrustPolicy, DP_LEDGER_REL_PATH,
 };
 use swarm_torch::coordinator::{
     compute_optimizer_snapshot_digest_hex, encode_dense_update_payload_v2,
@@ -569,9 +569,9 @@ fn plan_addendum_1_spend_anchor_rollback_and_domain_concurrency() {
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let outcome = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_a),
+                Some(sess_a.sink()),
                 &TrustPolicy::LegacyPermissive,
                 2_300,
             )
@@ -959,7 +959,12 @@ fn plan_addendum_2_full_4x4_profile_crash_matrix() {
                 CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
             );
             let recovery = ctrl2
-                .recover_and_reconcile(&peer_ids, Some(&bundle_dir), &strict_policy, 11_000)
+                .recover_and_reconcile_with_sink(
+                    &peer_ids,
+                    Some(session2.sink()),
+                    &strict_policy,
+                    11_000,
+                )
                 .unwrap();
 
             match (recovery_profile, crash_pos) {
@@ -1311,9 +1316,9 @@ fn amendment_d_cases_1_through_14_conformance() {
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let rec = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(session.sink()),
                 &TrustPolicy::strict_with_key(manifest_pubkey),
                 1_050,
             )
@@ -1440,9 +1445,9 @@ fn amendment_d_cases_1_through_14_conformance() {
                 .unwrap(),
         );
         let DpRecoveryOutcomeV1::ResumeCollection(resumed) = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(session.sink()),
                 &TrustPolicy::strict_with_key(manifest_pubkey),
                 1_200 + restart_idx,
             )
@@ -1477,9 +1482,9 @@ fn amendment_d_cases_1_through_14_conformance() {
             CoordinatorOwnershipGenerationV1::new(1, [99u8; 32]).unwrap(),
         );
         assert!(matches!(
-            stale_ctrl.recover_and_reconcile(
+            stale_ctrl.recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(session.sink()),
                 &TrustPolicy::strict_with_key(manifest_pubkey),
                 1_250
             ),
@@ -1502,9 +1507,9 @@ fn amendment_d_cases_1_through_14_conformance() {
             CoordinatorOwnershipGenerationV1::new(10, [10u8; 32]).unwrap(),
         );
         let _ = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(session.sink()),
                 &TrustPolicy::strict_with_key(manifest_pubkey),
                 1_300,
             )
@@ -1530,9 +1535,9 @@ fn amendment_d_cases_1_through_14_conformance() {
             CoordinatorOwnershipGenerationV1::new(11, [11u8; 32]).unwrap(),
         );
         let DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(ab) = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(session.sink()),
                 &TrustPolicy::strict_with_key(manifest_pubkey),
                 1_320,
             )
@@ -1617,7 +1622,7 @@ fn amendment_d_cases_1_through_14_conformance() {
         assert_eq!(opt.step_count, 0);
 
         let DpRecoveryOutcomeV1::ResumePostProcessing(san2) = ctrl
-            .recover_and_reconcile(&peer_ids, Some(&bundle_dir), &strict_policy, 1_420)
+            .recover_and_reconcile_with_sink(&peer_ids, Some(sess_r.sink()), &strict_policy, 1_420)
             .unwrap()
         else {
             panic!("expected ResumePostProcessing after Case 8 staging crash");
@@ -1638,7 +1643,7 @@ fn amendment_d_cases_1_through_14_conformance() {
         assert_eq!(opt.step_count, 0);
 
         let DpRecoveryOutcomeV1::RedeliverPublication(pub_rec) = ctrl
-            .recover_and_reconcile(&peer_ids, Some(&bundle_dir), &strict_policy, 1_440)
+            .recover_and_reconcile_with_sink(&peer_ids, Some(sess_r.sink()), &strict_policy, 1_440)
             .unwrap()
         else {
             panic!("expected RedeliverPublication after Case 9 crash");
@@ -2229,6 +2234,289 @@ fn plan_addendum_5_1_cross_coordinator_token_rejected_all_protocols() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// Every file below `dir` with its bytes. Lock files are skipped: Windows refuses to read them
+/// while held, and they carry no state.
+fn private_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(private_files(&path));
+        } else if !path.to_string_lossy().ends_with(".lock") {
+            out.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    out
+}
+
+/// Recovery refuses a bundle that is busy, sealed or of another run before it changes any private
+/// record or that other run (`REV-01`).
+///
+/// A retry with the right bundle must then do everything: record the spend in the public ledger and
+/// remove the abandoned attempt's private files.
+#[test]
+fn t_recovery_refuses_a_busy_sealed_or_foreign_bundle_and_retry_completes() {
+    let halt =
+        |charge_at_sampling| DpRecoveryProfileV1::HaltAfterMidRoundCrash { charge_at_sampling };
+    let after_sampling = DpAuthorityFaultHookV1::FailAfterSampledCommit;
+    let after_debit = DpAuthorityFaultHookV1::FailAfterDebitBeforeSanitized;
+    let deferred = DpRecoveryProfileV1::ResumeWithDeferredExpenditure;
+    let mut problems = Vec::new();
+
+    for (n, (label, profile, crash, abandoned_spends)) in [
+        ("resumable, nothing to write", deferred, after_sampling, 0),
+        ("abandons after a debit", deferred, after_debit, 1),
+        ("halts after a debit", halt(false), after_debit, 1),
+        ("halts, charged at sampling", halt(true), after_sampling, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for blocker in [
+            "path while a session is open",
+            "sealed sink",
+            "path of another run",
+            "sink of another run",
+        ] {
+            let mut fail = |what: String| problems.push(format!("[{label}; {blocker}] {what}"));
+            let base = unique_test_dir("recovery_lock_order");
+            let (auth_dir, anchor_dir) = (base.join("auth"), base.join("anchor"));
+            let creds = DpAuthorityCredentialsV1::from_master_seed([0x71; 32]).unwrap();
+            let peers = make_cohort(4);
+            let peer_ids: Vec<PeerId> = peers.iter().map(|p| p.peer_id).collect();
+            let dp_profile = certified_dp_profile(20.0);
+            let run_id = RunId::from_bytes([0x71 + n as u8; 16]);
+            let cutoff = DpCollectionCutoffV1 {
+                clock_epoch_id: 1,
+                deadline_unix_secs: 1_000,
+            };
+            let (mut session, mut coord, bundle_dir) = init_certified_bundle_and_coord(
+                &base.join("bundle"),
+                run_id,
+                &peers,
+                dp_profile,
+                1.0,
+                UpdateKindV1::GradientV1,
+                None,
+            );
+            let controller = |generation: u64| {
+                DpAttemptControllerV1::new(
+                    FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &bundle_dir).unwrap(),
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &bundle_dir, &auth_dir)
+                        .unwrap(),
+                    creds.clone(),
+                    CoordinatorOwnershipGenerationV1::new(generation, [generation as u8; 32])
+                        .unwrap(),
+                )
+            };
+
+            // Crash at the chosen point.
+            let mut ctrl = controller(1);
+            ctrl.configure_genesis(
+                sha256_bytes(&[0x71, n as u8]),
+                run_id,
+                dp_profile,
+                1.0,
+                profile,
+                &coord.parent_digest().to_hex(),
+                None,
+                1_000,
+            )
+            .unwrap();
+            ctrl.set_fault_hook(Some(crash));
+            if let Ok(attempt) =
+                coord.begin_dp_attempt_with_authority(&mut ctrl, cutoff, None, &session, 1_100)
+            {
+                assert!(coord
+                    .finalize_dp_round_with_authority::<_, NoopFitness, _, _>(
+                        &mut ctrl,
+                        &attempt,
+                        clock_at_cutoff(cutoff),
+                        Some(&mut CountingOptimizer::new(0.1)),
+                        None,
+                        &mut session,
+                        1_200,
+                    )
+                    .is_err());
+            }
+            drop(ctrl);
+
+            // Recover without being able to write to the bundle.
+            let mut ctrl = controller(2);
+            let before = (private_files(&auth_dir), private_files(&anchor_dir));
+            let policy = TrustPolicy::LegacyPermissive;
+            let other = DataOpsSession::create(
+                base.join("other"),
+                RunId::from_bytes([0xF0; 16]),
+                ArtifactWriteProfile::default(),
+                LockAcquisitionPolicy::FailFast,
+            )
+            .unwrap();
+            let other_dir = other.sink().bundle().run_dir().to_path_buf();
+            let other_before = private_files(&other_dir);
+            let blocked = match blocker {
+                "sealed sink" => {
+                    session.sink().seal().unwrap();
+                    let sink = Some(session.sink().as_ref());
+                    ctrl.recover_and_reconcile_with_sink(&peer_ids, sink, &policy, 2_000)
+                }
+                "sink of another run" => {
+                    let sink = Some(other.sink().as_ref());
+                    ctrl.recover_and_reconcile_with_sink(&peer_ids, sink, &policy, 2_000)
+                }
+                "path of another run" => {
+                    drop(other);
+                    ctrl.recover_and_reconcile(&peer_ids, Some(&other_dir), &policy, 2_000)
+                }
+                _ => ctrl.recover_and_reconcile(&peer_ids, Some(&bundle_dir), &policy, 2_000),
+            };
+            use std::io::ErrorKind::{PermissionDenied, WouldBlock};
+            match (blocker, blocked) {
+                ("path while a session is open", Err(DpAuthorityError::Io(e)))
+                    if e.kind() == WouldBlock => {}
+                ("sealed sink", Err(DpAuthorityError::Io(e))) if e.kind() == PermissionDenied => {}
+                (
+                    "path of another run" | "sink of another run",
+                    Err(DpAuthorityError::InvalidStateTransition { .. }),
+                ) => {}
+                (_, other) => fail(format!("not refused as it should be: {other:?}")),
+            }
+            if private_files(&other_dir) != other_before {
+                fail("another run's bundle changed".to_string());
+            }
+            if (private_files(&auth_dir), private_files(&anchor_dir)) != before {
+                fail("private records changed although recovery failed".to_string());
+            }
+
+            // Retry with the bundle available: everything that was missed must now happen.
+            drop(session);
+            match ctrl.recover_and_reconcile(&peer_ids, Some(&bundle_dir), &policy, 3_000) {
+                Ok(
+                    DpRecoveryOutcomeV1::ResumeCollection(_)
+                    | DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(_)
+                    | DpRecoveryOutcomeV1::Halted(
+                        DpAuthorityHaltReasonV1::FrozenMidRoundHaltPolicy { .. },
+                    ),
+                ) => {}
+                other => fail(format!("retry: {other:?}")),
+            }
+            let ledger = bundle_dir.join(DP_LEDGER_REL_PATH);
+            let recorded = if ledger.exists() {
+                let ledger = read_validated_dp_ledger_v2(&bundle_dir).unwrap();
+                ledger.abandoned_attempt_count
+            } else {
+                0
+            };
+            if recorded != abandoned_spends {
+                fail(format!(
+                    "public ledger shows {recorded} abandoned spends, expected {abandoned_spends}"
+                ));
+            }
+            if label == "abandons after a debit" {
+                let blobs = private_files(&auth_dir.join("blobs"));
+                if !blobs.is_empty() {
+                    fail(format!("{} private blobs left on disk", blobs.len()));
+                }
+            }
+            drop(ctrl);
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// A private authority must not spend on a run whose public ledger it cannot continue: the spend
+/// could never be published. The authority that wrote the ledger can go on.
+#[test]
+fn t_attempt_is_refused_before_any_spend_if_the_public_ledger_is_not_ours() {
+    let base = unique_test_dir("foreign_ledger");
+    let creds = DpAuthorityCredentialsV1::from_master_seed([0x7A; 32]).unwrap();
+    let peers = make_cohort(4);
+    let peer_ids: Vec<PeerId> = peers.iter().map(|p| p.peer_id).collect();
+    let dp_profile = certified_dp_profile(20.0);
+    let run_id = RunId::from_bytes([0x7A; 16]);
+    let cutoff = DpCollectionCutoffV1 {
+        clock_epoch_id: 1,
+        deadline_unix_secs: 1_000,
+    };
+    let (session, mut coord, bundle_dir) = init_certified_bundle_and_coord(
+        &base.join("bundle"),
+        run_id,
+        &peers,
+        dp_profile,
+        1.0,
+        UpdateKindV1::GradientV1,
+        None,
+    );
+    let parent = coord.parent_digest().to_hex();
+    // This profile spends as soon as an attempt starts.
+    let authority = |name: &str, domain: u8| {
+        let (auth, anchor) = (base.join(name), base.join(format!("{name}_anchor")));
+        let mut ctrl = DpAttemptControllerV1::new(
+            FileDpAuthorityStoreV1::open_exclusive(&auth, &bundle_dir).unwrap(),
+            FileDpSpendAnchorStoreV1::open_disjoint(&anchor, &bundle_dir, &auth).unwrap(),
+            creds.clone(),
+            CoordinatorOwnershipGenerationV1::new(1, [1; 32]).unwrap(),
+        );
+        ctrl.configure_genesis(
+            [domain; 32],
+            run_id,
+            dp_profile,
+            1.0,
+            DpRecoveryProfileV1::ChargeAtSamplingLowRetention,
+            &parent,
+            None,
+            1_000,
+        )
+        .unwrap();
+        ctrl
+    };
+
+    // The first authority abandons an attempt, which puts one spend in the public ledger.
+    let mut first = authority("first", 1);
+    coord
+        .begin_dp_attempt_with_authority(&mut first, cutoff, None, &session, 1_100)
+        .unwrap();
+    first
+        .recover_and_reconcile_with_sink(
+            &peer_ids,
+            Some(session.sink()),
+            &TrustPolicy::LegacyPermissive,
+            1_200,
+        )
+        .unwrap();
+    let ledger = read_validated_dp_ledger_v2(&bundle_dir).unwrap();
+    assert_eq!(ledger.entries_v2.len(), 1);
+
+    let mut second = authority("second", 2);
+    let private = || {
+        (
+            private_files(&base.join("second")),
+            private_files(&base.join("second_anchor")),
+        )
+    };
+    let before = private();
+    let begin = |ctrl: &mut DpAttemptControllerV1<_, _>| {
+        ctrl.begin_attempt(
+            1,
+            &peer_ids,
+            &parent,
+            None,
+            cutoff,
+            Some(&bundle_dir),
+            1_300,
+        )
+        .map(|_| ())
+    };
+    assert!(matches!(
+        begin(&mut second),
+        Err(DpAuthorityError::InvalidStateTransition { .. })
+    ));
+    assert_eq!(private(), before, "nothing was spent or recorded");
+    begin(&mut first).unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
 /// Real Child-Process OS Termination (`TerminateProcess` on Windows / `SIGKILL` on Unix)
 /// verifying durable private authority recovery and automatic kernel lock cleanup across live
 /// OS-kill crash seams (`Amendment D` §3).
@@ -2403,9 +2691,9 @@ fn real_os_process_kill_recovery_across_crash_seams() {
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let outcome = ctrl2
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(sess2.sink()),
                 &TrustPolicy::LegacyPermissive,
                 6_000,
             )
@@ -2600,9 +2888,9 @@ fn t_c1_resumed_attempt_retransmission_is_duplicate_ack_and_wrong_attempt_preser
         CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
     );
     let DpRecoveryOutcomeV1::ResumeCollection(resumed) = ctrl2
-        .recover_and_reconcile(
+        .recover_and_reconcile_with_sink(
             &peer_ids,
-            Some(&bundle_dir),
+            Some(session2.sink()),
             &TrustPolicy::LegacyPermissive,
             1_200,
         )
@@ -2716,9 +3004,9 @@ fn t_c2_double_restart_from_spent_abandoned_succeeds_without_divergence() {
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(ab1) = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(session.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_300,
             )
@@ -2741,9 +3029,9 @@ fn t_c2_double_restart_from_spent_abandoned_succeeds_without_divergence() {
             CoordinatorOwnershipGenerationV1::new(3, [3u8; 32]).unwrap(),
         );
         let DpRecoveryOutcomeV1::AbandonedNeedsFreshAttempt(ab2) = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(session.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_400,
             )
@@ -2889,9 +3177,9 @@ fn t_c3_and_c4c_multi_lineage_interleaved_projection_and_no_false_halt() {
     );
     assert!(matches!(
         ctrl_a2
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_a),
+                Some(sess_a.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_060
             )
@@ -2912,9 +3200,9 @@ fn t_c3_and_c4c_multi_lineage_interleaved_projection_and_no_false_halt() {
     );
     assert!(matches!(
         ctrl_b2
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_b),
+                Some(sess_b.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_070
             )
@@ -3049,9 +3337,9 @@ fn t_c4_anchor_rollback_charge_at_sampling_sanitized_rollback_and_split_brain() 
             CoordinatorOwnershipGenerationV1::new(1, [99u8; 32]).unwrap(),
         );
         assert!(matches!(
-            split_ctrl.recover_and_reconcile(
+            split_ctrl.recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(sess.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_250
             ),
@@ -3080,9 +3368,9 @@ fn t_c4_anchor_rollback_charge_at_sampling_sanitized_rollback_and_split_brain() 
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let res = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(sess.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_300,
             )
@@ -3112,9 +3400,9 @@ fn t_c4_anchor_rollback_charge_at_sampling_sanitized_rollback_and_split_brain() 
             CoordinatorOwnershipGenerationV1::new(3, [3u8; 32]).unwrap(),
         );
         let res = ctrl
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bundle_dir),
+                Some(sess.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_400,
             )
@@ -3221,9 +3509,9 @@ fn t_h1_high_precision_float_recovery_roundtrip_1e23() {
         CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
     );
     let DpRecoveryOutcomeV1::ResumePostProcessing(san) = ctrl2
-        .recover_and_reconcile(
+        .recover_and_reconcile_with_sink(
             &peer_ids,
-            Some(&bundle_dir),
+            Some(sess.sink()),
             &TrustPolicy::LegacyPermissive,
             1_300,
         )
@@ -3268,9 +3556,9 @@ fn t_h1_high_precision_float_recovery_roundtrip_1e23() {
         )
         .is_err());
     let DpRecoveryOutcomeV1::RedeliverPublication(pub_rec) = ctrl2
-        .recover_and_reconcile(
+        .recover_and_reconcile_with_sink(
             &peer_ids,
-            Some(&bundle_dir),
+            Some(sess.sink()),
             &TrustPolicy::LegacyPermissive,
             1_500,
         )
@@ -3439,7 +3727,12 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
             round_id: 1,
             ..read_committed_head_v1(&bdir).unwrap()
         };
-        swarm_torch::artifacts::write_committed_head_v1(&bdir, &forged).unwrap();
+        // An attacker writes the file directly; no public API will do it for them.
+        fs::write(
+            bdir.join(swarm_torch::artifacts::COMMITTED_HEAD_REL_PATH),
+            serde_json::to_vec_pretty(&forged).unwrap(),
+        )
+        .unwrap();
         drop(ctrl);
 
         let store2 = FileDpAuthorityStoreV1::open_exclusive(&adir, &bdir).unwrap();
@@ -3451,9 +3744,9 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let outcome = ctrl2
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bdir),
+                Some(sess.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_300,
             )
@@ -3722,9 +4015,9 @@ fn t_h2_h4_h5_m1_m2_targeted_authority_regressions() {
             let DpRecoveryOutcomeV1::ReadyForNextRound {
                 equivocated_peers, ..
             } = ctrl_m1_r
-                .recover_and_reconcile(
+                .recover_and_reconcile_with_sink(
                     &peer_ids,
-                    Some(&bdir_m1),
+                    Some(sess_m1_r.sink()),
                     &TrustPolicy::LegacyPermissive,
                     1_300,
                 )
@@ -4032,9 +4325,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
             CoordinatorOwnershipGenerationV1::new(2, [3u8; 32]).unwrap(),
         );
         let rec_b = ctrl_b2
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bdir_b),
+                Some(sess_b.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_400,
             )
@@ -4440,9 +4733,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let DpRecoveryOutcomeV1::RedeliverPublication(pkg) = ctrl_p
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&bdir),
+                Some(sess.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_250,
             )
@@ -4473,9 +4766,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
         );
         assert!(matches!(
             ctrl_r2
-                .recover_and_reconcile(
+                .recover_and_reconcile_with_sink(
                     &peer_ids,
-                    Some(&bdir),
+                    Some(sess.sink()),
                     &TrustPolicy::LegacyPermissive,
                     1_300
                 )
@@ -4499,9 +4792,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
         );
         assert!(matches!(
             ctrl_r3
-                .recover_and_reconcile(
+                .recover_and_reconcile_with_sink(
                     &peer_ids,
-                    Some(&bdir),
+                    Some(sess.sink()),
                     &TrustPolicy::LegacyPermissive,
                     1_500
                 )
@@ -4561,9 +4854,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
         );
         assert!(matches!(
             ctrl_s1_b
-                .recover_and_reconcile(
+                .recover_and_reconcile_with_sink(
                     &peer_ids,
-                    Some(&bdir_s1),
+                    Some(sess_s1.sink()),
                     &TrustPolicy::LegacyPermissive,
                     1_200,
                 )
@@ -4581,9 +4874,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
         );
         assert!(matches!(
             ctrl_s1_c
-                .recover_and_reconcile(
+                .recover_and_reconcile_with_sink(
                     &peer_ids,
-                    Some(&bdir_s1),
+                    Some(sess_s1.sink()),
                     &TrustPolicy::LegacyPermissive,
                     1_300,
                 )
@@ -4671,9 +4964,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
         );
         assert!(matches!(
             ctrl_y2
-                .recover_and_reconcile(
+                .recover_and_reconcile_with_sink(
                     &peer_ids,
-                    Some(&bdir_y),
+                    Some(sy.sink()),
                     &TrustPolicy::LegacyPermissive,
                     1_010,
                 )
@@ -4693,9 +4986,9 @@ fn t_f01_to_f06_dp_authority_and_coordinator_signoff_regressions() {
         );
         assert!(matches!(
             ctrl_y3
-                .recover_and_reconcile(
+                .recover_and_reconcile_with_sink(
                     &peer_ids,
-                    Some(&bdir_y),
+                    Some(sy.sink()),
                     &TrustPolicy::LegacyPermissive,
                     1_030,
                 )
@@ -5524,9 +5817,9 @@ fn t_t1_c02_internal_cutoff_and_authorized_min_policy_enforced() {
         CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
     );
     let DpRecoveryOutcomeV1::ResumeCollection(resumed) = ctrl_r
-        .recover_and_reconcile(
+        .recover_and_reconcile_with_sink(
             &peer_ids,
-            Some(&run_dir),
+            Some(sess_r.sink()),
             &TrustPolicy::LegacyPermissive,
             1_200,
         )
@@ -5693,9 +5986,9 @@ fn t_t1_c02_internal_cutoff_and_authorized_min_policy_enforced() {
             CoordinatorOwnershipGenerationV1::new(2, [2u8; 32]).unwrap(),
         );
         let outcome = ctrl_b3_r
-            .recover_and_reconcile(
+            .recover_and_reconcile_with_sink(
                 &peer_ids,
-                Some(&rdir_b3),
+                Some(sess_b3_r.sink()),
                 &TrustPolicy::LegacyPermissive,
                 1_200,
             )
@@ -6181,9 +6474,15 @@ fn dalek3_verifies_29f4b7ef_manifest_signature_and_persisted_dp_authority_recove
     let bdir = base.join("bundle");
     let adir = base.join("auth");
     let andir = base.join("anchor");
-    let bundle = RunArtifactBundle::create(&bdir, run_id).unwrap();
-    let run_dir = bundle.run_dir().to_path_buf();
-    drop(bundle);
+    let sink = RunArtifactSink::create_locked(
+        &bdir,
+        run_id,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let run_dir = sink.bundle().run_dir().to_path_buf();
+    drop(sink);
 
     fs::create_dir_all(adir.join("blobs")).unwrap();
     fs::create_dir_all(&andir).unwrap();

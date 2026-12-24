@@ -304,17 +304,15 @@ mod tests {
     use rmcp::service::ServiceError;
     use rmcp::ServiceExt;
     use std::fs;
-    use swarm_torch::artifacts::dp_ledger::pre_release_debit_dp_accountant;
-    use swarm_torch::artifacts::RunArtifactBundle;
+    use swarm_torch::artifacts::{
+        derive_dp_receipt_id, read_validated_dp_ledger_v2, ArtifactWriteProfile,
+        LockAcquisitionPolicy, RunArtifactSink, DP_LEDGER_REL_PATH,
+    };
     use swarm_torch::core::crypto::KeyPair;
     use swarm_torch::core::dataops::{
         CacheDecisionV0, DatasetEntryV1, DatasetLineageV1, DatasetRegistryV1, LineageEdgeV1,
         MaterializationRecordV2, MaterializationStatusV0, TransformAuditV0, TrustClass,
         UnsafeReasonV0,
-    };
-    use swarm_torch::core::dp::{
-        DpAdjacencyV1, DpConversionFormulaV1, DpMechanismProfileV1, DpUnitV1,
-        PrivacyAccountingClassificationV1, RdpAccountantV1,
     };
     use swarm_torch::core::observe::{AttrMap, MetricRecord, RunId, TraceId};
     use swarm_torch::core::run_graph::{
@@ -322,6 +320,10 @@ mod tests {
     };
 
     const JSONRPC_BUNDLE_VERIFICATION_FAILED: i32 = -32001;
+
+    /// One experimental debit (round 1, zero parent digest, tau 1.0, q 0.1) written by revision
+    /// `355460e`. Only the library can write ledger rows, so this fixture carries a real one.
+    const DP_LEDGER_ROW: &str = include_str!("../tests/fixtures/dp_ledger_row_355460e.ndjson");
 
     struct TempDirGuard(PathBuf);
 
@@ -346,7 +348,14 @@ mod tests {
         let guard = TempDirGuard(base.clone());
 
         let run_id = RunId::from_bytes([run_byte; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let sink = RunArtifactSink::create_locked(
+            &base,
+            run_id,
+            ArtifactWriteProfile::default(),
+            LockAcquisitionPolicy::FailFast,
+        )
+        .unwrap();
+        let run_dir = sink.bundle().run_dir().to_path_buf();
 
         let ingest = NodeV1 {
             node_key: "prep/ingest".to_string(),
@@ -401,7 +410,7 @@ mod tests {
         }
         .normalize()
         .unwrap();
-        bundle.write_graph(&graph).unwrap();
+        sink.write_graph(&graph).unwrap();
 
         let registry = DatasetRegistryV1 {
             schema_version: 1,
@@ -418,7 +427,7 @@ mod tests {
                 pii_tags: vec![],
             }],
         };
-        bundle.write_dataset_registry(&registry).unwrap();
+        sink.write_dataset_registry(&registry).unwrap();
 
         let lineage = DatasetLineageV1 {
             schema_version: 1,
@@ -429,79 +438,60 @@ mod tests {
                 op_kind: OpKind::Data,
             }],
         };
-        bundle.write_dataset_lineage(&lineage).unwrap();
+        sink.write_dataset_lineage(&lineage).unwrap();
 
-        bundle
-            .append_materialization_v2(&MaterializationRecordV2 {
-                schema_version: 2,
-                record_seq: 1,
-                ts_unix_nanos: 1_000,
-                asset_key: "dataset://ns/norm".to_string(),
-                fingerprint_v0: "ee".repeat(32),
-                node_id: node_id_from_key("ext/normalize"),
-                node_def_hash: "ff".repeat(32),
-                op_type: "wasm_transform".to_string(),
-                input_asset_keys: vec!["dataset://ns/raw".to_string()],
-                input_fingerprints_v0: vec!["aa".repeat(32)],
-                rows: Some(42),
-                bytes: Some(1024),
-                duration_ms: Some(3),
-                cache_decision: CacheDecisionV0::Miss,
-                cache_reason: Some("first_run".to_string()),
-                cache_key_v0: Some("01".repeat(32)),
-                cache_hit: Some(false),
-                unsafe_surface: true,
-                unsafe_reasons: vec![UnsafeReasonV0::UntrustedInput],
-                applied_transforms: vec![TransformAuditV0 {
-                    transform_name: "clip_normalize".to_string(),
-                    core_trusted: true,
-                    round_id: 1,
-                }],
-                status: MaterializationStatusV0::Ok,
-                error_code: None,
-                quality: None,
-            })
-            .unwrap();
-
-        bundle
-            .append_metric(&MetricRecord {
-                schema_version: 1,
-                ts_unix_nanos: 2_000,
-                trace_id: TraceId::from_bytes([run_byte; 16]),
-                span_id: None,
-                name: "dp.round_epsilon".to_string(),
-                value: 0.45,
-                unit: Some("epsilon".to_string()),
-                attrs: AttrMap::new(),
-            })
-            .unwrap();
-
-        let mut accountant = RdpAccountantV1::new(DpMechanismProfileV1 {
-            unit: DpUnitV1::ClientLevel,
-            adjacency: DpAdjacencyV1::AddRemoveOne,
-            clipping_radius_tau: 1.0,
-            noise_multiplier: 1.2,
-            target_delta: 1e-5,
-            max_epsilon: 3.0,
-            conversion_formula: DpConversionFormulaV1::Balle2020Tight,
-            classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
+        sink.append_materialization_v2(&MaterializationRecordV2 {
+            schema_version: 2,
+            record_seq: 1,
+            ts_unix_nanos: 1_000,
+            asset_key: "dataset://ns/norm".to_string(),
+            fingerprint_v0: "ee".repeat(32),
+            node_id: node_id_from_key("ext/normalize"),
+            node_def_hash: "ff".repeat(32),
+            op_type: "wasm_transform".to_string(),
+            input_asset_keys: vec!["dataset://ns/raw".to_string()],
+            input_fingerprints_v0: vec!["aa".repeat(32)],
+            rows: Some(42),
+            bytes: Some(1024),
+            duration_ms: Some(3),
+            cache_decision: CacheDecisionV0::Miss,
+            cache_reason: Some("first_run".to_string()),
+            cache_key_v0: Some("01".repeat(32)),
+            cache_hit: Some(false),
+            unsafe_surface: true,
+            unsafe_reasons: vec![UnsafeReasonV0::UntrustedInput],
+            applied_transforms: vec![TransformAuditV0 {
+                transform_name: "clip_normalize".to_string(),
+                core_trusted: true,
+                round_id: 1,
+            }],
+            status: MaterializationStatusV0::Ok,
+            error_code: None,
+            quality: None,
         })
         .unwrap();
-        pre_release_debit_dp_accountant(
-            bundle.run_dir(),
-            run_id,
-            1,
-            &"00".repeat(32),
-            &mut accountant,
-            1.0,
-            0.1,
-            2_500,
-        )
+
+        sink.append_metric(&MetricRecord {
+            schema_version: 1,
+            ts_unix_nanos: 2_000,
+            trace_id: TraceId::from_bytes([run_byte; 16]),
+            span_id: None,
+            name: "dp.round_epsilon".to_string(),
+            value: 0.45,
+            unit: Some("epsilon".to_string()),
+            attrs: AttrMap::new(),
+        })
         .unwrap();
 
+        let receipt = derive_dp_receipt_id(run_id, 1, &"00".repeat(32), 0);
+        let ledger_path = run_dir.join(DP_LEDGER_REL_PATH);
+        fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        fs::write(&ledger_path, DP_LEDGER_ROW.replace("{receipt}", &receipt)).unwrap();
+        let ledger = read_validated_dp_ledger_v2(&run_dir).unwrap();
+        assert_eq!(ledger.entries_v2.len(), 1);
+
         let signer = KeyPair::from_seed([key_seed; 32]).unwrap();
-        bundle.finalize_signed_manifest(&signer).unwrap();
-        let run_dir = bundle.run_dir().to_path_buf();
+        sink.seal_and_finalize(Some(&signer)).unwrap();
         let run_id_hex = format!("{run_id}");
         (guard, run_dir, signer, run_id_hex)
     }

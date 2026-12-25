@@ -844,7 +844,7 @@ fn emit_scheduler_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::test_support::create_bundle;
+    use crate::artifacts::test_support;
 
     use std::fs;
     use std::path::PathBuf;
@@ -857,7 +857,7 @@ mod tests {
         AssetRefV1, CachePolicyV0, CanonParams, EdgeV1, ExecutionTrust, OpKind,
     };
 
-    use crate::artifacts::{LockAcquisitionPolicy, RunArtifactSink};
+    use crate::artifacts::ArtifactWriteProfile;
     use crate::native_runner::{
         ColumnDtypeV1, ColumnSchemaV1, ColumnarTableV1, RunnerExecutionModeV1,
         CONTENT_TYPE_COLUMNAR_JSON_V1, CONTENT_TYPE_NDJSON,
@@ -924,10 +924,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let run_id = RunId::from_bytes([0x42; 16]);
-        let bundle = create_bundle(&base, run_id).unwrap();
-        let sink =
-            Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-        (base, DataOpsSession::new(sink))
+        let (_, session) =
+            test_support::create_session(&base, run_id, ArtifactWriteProfile::default());
+        (base, session)
     }
 
     fn register_source(session: &mut DataOpsSession, asset_key: &str) {

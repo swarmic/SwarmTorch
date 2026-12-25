@@ -305,14 +305,12 @@ mod tests {
     use rmcp::ServiceExt;
     use std::fs;
     use swarm_torch::artifacts::{
-        derive_dp_receipt_id, read_validated_dp_ledger_v2, ArtifactWriteProfile,
-        LockAcquisitionPolicy, RunArtifactSink, DP_LEDGER_REL_PATH,
+        derive_dp_receipt_id, read_validated_dp_ledger_v2, ArtifactWriteProfile, DataOpsSession,
+        LockAcquisitionPolicy, OutputSpec, DP_LEDGER_REL_PATH,
     };
     use swarm_torch::core::crypto::KeyPair;
     use swarm_torch::core::dataops::{
-        CacheDecisionV0, DatasetEntryV1, DatasetLineageV1, DatasetRegistryV1, LineageEdgeV1,
-        MaterializationRecordV2, MaterializationStatusV0, TransformAuditV0, TrustClass,
-        UnsafeReasonV0,
+        AuthModeMarker, CacheDecisionV0, SourceDescriptorV0, TransformAuditV0, TrustClass,
     };
     use swarm_torch::core::observe::{AttrMap, MetricRecord, RunId, TraceId};
     use swarm_torch::core::run_graph::{
@@ -348,13 +346,14 @@ mod tests {
         let guard = TempDirGuard(base.clone());
 
         let run_id = RunId::from_bytes([run_byte; 16]);
-        let sink = RunArtifactSink::create_locked(
+        let mut session = DataOpsSession::create(
             &base,
             run_id,
             ArtifactWriteProfile::default(),
             LockAcquisitionPolicy::FailFast,
         )
         .unwrap();
+        let sink = session.sink().clone();
         let run_dir = sink.bundle().run_dir().to_path_buf();
 
         let ingest = NodeV1 {
@@ -412,64 +411,40 @@ mod tests {
         .unwrap();
         sink.write_graph(&graph).unwrap();
 
-        let registry = DatasetRegistryV1 {
-            schema_version: 1,
-            datasets: vec![DatasetEntryV1 {
-                asset_key: "dataset://ns/raw".to_string(),
-                fingerprint_v0: "aa".repeat(32),
-                source_fingerprint_v0: "bb".repeat(32),
-                schema_hash_v0: "cc".repeat(32),
-                recipe_hash_v0: "dd".repeat(32),
-                trust: TrustClass::Untrusted,
-                source: None,
-                schema: None,
-                license_flags: vec![],
-                pii_tags: vec![],
-            }],
-        };
-        sink.write_dataset_registry(&registry).unwrap();
-
-        let lineage = DatasetLineageV1 {
-            schema_version: 1,
-            edges: vec![LineageEdgeV1 {
-                input_fingerprint_v0: "aa".repeat(32),
-                output_fingerprint_v0: "ee".repeat(32),
-                node_id: node_id_from_key("ext/normalize"),
-                op_kind: OpKind::Data,
-            }],
-        };
-        sink.write_dataset_lineage(&lineage).unwrap();
-
-        sink.append_materialization_v2(&MaterializationRecordV2 {
-            schema_version: 2,
-            record_seq: 1,
-            ts_unix_nanos: 1_000,
-            asset_key: "dataset://ns/norm".to_string(),
-            fingerprint_v0: "ee".repeat(32),
-            node_id: node_id_from_key("ext/normalize"),
-            node_def_hash: "ff".repeat(32),
-            op_type: "wasm_transform".to_string(),
-            input_asset_keys: vec!["dataset://ns/raw".to_string()],
-            input_fingerprints_v0: vec!["aa".repeat(32)],
-            rows: Some(42),
-            bytes: Some(1024),
-            duration_ms: Some(3),
-            cache_decision: CacheDecisionV0::Miss,
-            cache_reason: Some("first_run".to_string()),
-            cache_key_v0: Some("01".repeat(32)),
-            cache_hit: Some(false),
-            unsafe_surface: true,
-            unsafe_reasons: vec![UnsafeReasonV0::UntrustedInput],
-            applied_transforms: vec![TransformAuditV0 {
-                transform_name: "clip_normalize".to_string(),
-                core_trusted: true,
-                round_id: 1,
-            }],
-            status: MaterializationStatusV0::Ok,
-            error_code: None,
-            quality: None,
-        })
-        .unwrap();
+        let node = |key: &str| graph.nodes.iter().find(|n| n.node_key == key).unwrap();
+        session
+            .register_source(
+                "dataset://ns/raw",
+                TrustClass::Untrusted,
+                SourceDescriptorV0 {
+                    uri: "s3://bucket/raw.parquet".to_string(),
+                    content_type: "application/parquet".to_string(),
+                    auth_mode: AuthModeMarker::None,
+                    etag_or_version: None,
+                },
+                None,
+                node("prep/ingest"),
+            )
+            .unwrap();
+        session.record_transform_applied(&TransformAuditV0 {
+            transform_name: "clip_normalize".to_string(),
+            core_trusted: true,
+            round_id: 1,
+        });
+        session
+            .materialize_node_outputs(
+                node("ext/normalize"),
+                &[OutputSpec {
+                    asset_key: "dataset://ns/norm".to_string(),
+                    schema: None,
+                    rows: Some(42),
+                    bytes: Some(1024),
+                }],
+                1_000,
+                CacheDecisionV0::Miss,
+                3,
+            )
+            .unwrap();
 
         sink.append_metric(&MetricRecord {
             schema_version: 1,
@@ -491,7 +466,7 @@ mod tests {
         assert_eq!(ledger.entries_v2.len(), 1);
 
         let signer = KeyPair::from_seed([key_seed; 32]).unwrap();
-        sink.seal_and_finalize(Some(&signer)).unwrap();
+        session.commit_and_close(Some(&signer)).unwrap();
         let run_id_hex = format!("{run_id}");
         (guard, run_dir, signer, run_id_hex)
     }
@@ -702,7 +677,11 @@ mod tests {
             audit_sc["sandboxed_extension_nodes"],
             json!(["ext/normalize"])
         );
-        assert_eq!(audit_sc["untrusted_datasets"], json!(["dataset://ns/raw"]));
+        // The output of an untrusted input is untrusted too.
+        assert_eq!(
+            audit_sc["untrusted_datasets"],
+            json!(["dataset://ns/norm", "dataset://ns/raw"])
+        );
 
         let mut predict_args = serde_json::Map::new();
         predict_args.insert("node_key".to_string(), json!("ext/normalize"));

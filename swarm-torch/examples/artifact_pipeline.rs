@@ -12,8 +12,7 @@
 use std::sync::Arc;
 
 use swarm_torch::artifacts::{
-    ArtifactWriteProfile, DataOpsSession, LockAcquisitionPolicy, OutputSpec, RunArtifactSink,
-    TrustPolicy,
+    ArtifactWriteProfile, DataOpsSession, LockAcquisitionPolicy, OutputSpec, TrustPolicy,
 };
 use swarm_torch::report;
 
@@ -83,15 +82,14 @@ fn main() {
     std::fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0xAB; 16]);
-    let sink = Arc::new(
-        RunArtifactSink::create_locked(
-            &base,
-            run_id,
-            ArtifactWriteProfile::default(),
-            LockAcquisitionPolicy::FailFast,
-        )
-        .unwrap(),
-    );
+    let mut session = DataOpsSession::create(
+        &base,
+        run_id,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let sink = Arc::clone(session.sink());
     println!("✓ Bundle created: {}", sink.bundle().run_dir().display());
 
     // --- Build graph nodes ---
@@ -136,9 +134,7 @@ fn main() {
     sink.write_graph(&graph).unwrap();
     println!("✓ graph.json written ({} nodes)", graph.nodes.len());
 
-    // --- DataOps session ---
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
-
+    // --- DataOps ---
     // 1. Register source dataset as Trusted
     let source = SourceDescriptorV0 {
         uri: "s3://demo-bucket/raw.parquet".to_string(),

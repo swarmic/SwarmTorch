@@ -9,9 +9,11 @@ use swarm_torch_core::crypto::{
     KeyPair, MessageAuth, Signature, MANIFEST_ENTRIES_DOMAIN_TAG_V1,
     MANIFEST_SIGNATURE_DOMAIN_TAG_V1,
 };
+#[cfg(test)]
+use swarm_torch_core::dataops::MaterializationRecordV1;
 use swarm_torch_core::dataops::{
     DatasetEntryV1, DatasetLineageV1, DatasetRegistryV1, LineageEdgeV1,
-    MaterializationRecordCompat, MaterializationRecordV1, MaterializationRecordV2,
+    MaterializationRecordCompat, MaterializationRecordV2,
 };
 use swarm_torch_core::observe::{
     validate_event_record, validate_metric_record, validate_span_record, EventRecord, MetricRecord,
@@ -565,6 +567,8 @@ impl RunArtifactBundle {
         )
     }
 
+    /// Old v1 rows are still read, but only tests write them.
+    #[cfg(test)]
     pub(crate) fn append_materialization(
         &self,
         cap: &BundleWriteCap<'_>,
@@ -1677,6 +1681,46 @@ impl ManifestPathCollisionTracker {
 
 pub(crate) fn validate_manifest_path(path: &str) -> io::Result<()> {
     parse_validated_manifest_path(path).map(|_| ())
+}
+
+/// Fail with `InvalidInput` if `path` is inside a run folder (`REPORT-OVERWRITE`).
+///
+/// Looks at what the folders above `path` contain, not at how they are spelled, so links, `..`, short
+/// names and letter case make no difference. A run folder has a `.bundle.lock` or, if it was copied
+/// without one, a valid `run.json`.
+pub(crate) fn reject_path_inside_run_folder(path: &Path) -> io::Result<()> {
+    let full = std::path::absolute(path)?;
+    let mut above = full.ancestors().skip(1);
+    // Folders that do not exist yet hold nothing: start at the nearest one that does.
+    let real = loop {
+        let Some(folder) = above.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("no folder to write {} into", path.display()),
+            ));
+        };
+        match folder.canonicalize() {
+            Ok(real) => break real,
+            // `missing/..` would lead somewhere this loop never looks at.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && folder.file_name().is_some() => {}
+            Err(e) => return Err(e),
+        }
+    };
+    for folder in real.ancestors() {
+        if path_is_present_no_symlink(&folder.join(BUNDLE_LOCK_FILE_NAME))?
+            || RunArtifactBundle::open(folder).is_ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write {}: it is inside the run folder {}",
+                    path.display(),
+                    folder.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Open a manifest entry at `run_dir/rel` in a single confined non-following handle (`H-01`,

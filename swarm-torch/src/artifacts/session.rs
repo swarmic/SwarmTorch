@@ -160,14 +160,10 @@ pub struct DataOpsSession {
 }
 
 impl DataOpsSession {
-    /// Create a new session wrapping an artifact sink.
-    pub fn new(sink: Arc<RunArtifactSink>) -> Self {
-        let profile = sink.profile().snapshot_profile;
-        Self::with_profile(sink, profile)
-    }
-
-    /// Create a new session with an explicit snapshot profile.
-    pub fn with_profile(sink: Arc<RunArtifactSink>, snapshot_profile: SnapshotProfile) -> Self {
+    /// A session that knows no datasets. Only for a bundle just created under `sink`'s lock: on any
+    /// other, closing it would sign empty dataset files over the real ones. [`Self::open`] reads them.
+    fn empty(sink: Arc<RunArtifactSink>) -> Self {
+        let snapshot_profile = sink.profile().snapshot_profile;
         Self {
             sink,
             registry: BTreeMap::new(),
@@ -197,11 +193,8 @@ impl DataOpsSession {
         let (bundle, lock_guard) = RunArtifactBundle::create_locked(base_dir, run_id, lock_policy)?;
         #[cfg(test)]
         create_handoff_probe::run(bundle.run_dir());
-        let snapshot_profile = profile.snapshot_profile;
-        let sink = Arc::new(RunArtifactSink::with_profile_and_lock(
-            bundle, profile, lock_guard,
-        )?);
-        Ok(Self::with_profile(sink, snapshot_profile))
+        let sink = RunArtifactSink::with_profile_and_lock(bundle, profile, lock_guard)?;
+        Ok(Self::empty(Arc::new(sink)))
     }
 
     /// Open an existing run bundle directory, acquire an exclusive `.bundle.lock`, and

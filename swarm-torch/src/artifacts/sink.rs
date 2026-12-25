@@ -5,10 +5,6 @@ use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 use swarm_torch_core::crypto::KeyPair;
-use swarm_torch_core::dataops::{
-    DatasetEntryV1, DatasetLineageV1, DatasetRegistryV1, LineageEdgeV1, MaterializationRecordV1,
-    MaterializationRecordV2,
-};
 use swarm_torch_core::dp::{DpMechanismProfileV1, RdpAccountantV1, VerifiedDpMechanismRoundV1};
 use swarm_torch_core::observe::{
     validate_event_record, validate_metric_record, validate_span_record, EventRecord, MetricRecord,
@@ -120,6 +116,9 @@ enum ArchiveRewrite {
 /// [`super::DataOpsSession::create`] / [`super::DataOpsSession::open`]) until it is sealed or
 /// dropped. Every mutation executes under the in-process sink mutex AND a bundle-scoped
 /// `BundleWriteCap` minted from that owned lock guard, with seal and generation fencing.
+///
+/// The sink does not write dataset files (`datasets/`). Those come only from
+/// [`super::DataOpsSession`], which decides what is trusted.
 #[derive(Debug)]
 pub struct RunArtifactSink {
     bundle: RunArtifactBundle,
@@ -811,34 +810,6 @@ impl RunArtifactSink {
         durability: DurabilityPolicyV1,
     ) -> io::Result<()> {
         self.mutate(|bundle, cap| bundle.append_metric_with_durability(cap, metric, durability))
-    }
-
-    pub fn append_materialization(&self, m: &MaterializationRecordV1) -> io::Result<()> {
-        self.mutate(|bundle, cap| bundle.append_materialization(cap, m))
-    }
-
-    pub fn append_materialization_v2(&self, m: &MaterializationRecordV2) -> io::Result<()> {
-        self.mutate(|bundle, cap| bundle.append_materialization_v2(cap, m))
-    }
-
-    pub fn append_registry_update(&self, dataset: &DatasetEntryV1) -> io::Result<()> {
-        self.mutate(|bundle, cap| bundle.append_registry_update(cap, dataset))
-    }
-
-    pub fn rewrite_registry_updates(&self, entries: &[DatasetEntryV1]) -> io::Result<()> {
-        self.mutate(|bundle, cap| bundle.rewrite_registry_updates(cap, entries))
-    }
-
-    pub fn append_lineage_edge_update(&self, edge: &LineageEdgeV1) -> io::Result<()> {
-        self.mutate(|bundle, cap| bundle.append_lineage_edge_update(cap, edge))
-    }
-
-    pub fn write_dataset_registry(&self, r: &DatasetRegistryV1) -> io::Result<()> {
-        self.mutate(|bundle, cap| bundle.write_dataset_registry(cap, r))
-    }
-
-    pub fn write_dataset_lineage(&self, l: &DatasetLineageV1) -> io::Result<()> {
-        self.mutate(|bundle, cap| bundle.write_dataset_lineage(cap, l))
     }
 
     /// Recompute and write an unsigned `manifest.json` under the mutation lock.

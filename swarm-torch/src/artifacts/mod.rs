@@ -12,88 +12,14 @@
 //! [`DataOpsSession`][crate::artifacts::DataOpsSession], and coordinator/authority controllers) backed by a bundle-scoped exclusive
 //! `.bundle.lock` capability.
 //!
-//! Direct unguarded mutations are rejected at compile time:
-//!
-//! ```compile_fail
-//! use swarm_torch::artifacts::RunArtifactBundle;
-//! use swarm_torch_core::observe::RunId;
-//! let _ = RunArtifactBundle::create("/tmp/r", RunId::from_bytes([1u8; 16]));
-//! ```
-//!
-//! ```compile_fail
-//! use swarm_torch::artifacts::{RunArtifactBundle, RunArtifactSink};
-//! fn bad(b: RunArtifactBundle) { let _ = RunArtifactSink::new(b); }
-//! ```
-//!
-//! ```compile_fail
-//! use swarm_torch::artifacts::{ArtifactWriteProfile, RunArtifactBundle, RunArtifactSink};
-//! fn bad(b: RunArtifactBundle) {
-//!     let _ = RunArtifactSink::with_profile(b, ArtifactWriteProfile::default());
-//! }
-//! ```
-//!
-//! ```compile_fail
-//! use swarm_torch::artifacts::RunArtifactBundle;
-//! use swarm_torch_core::observe::MetricRecord;
-//! fn bad(b: &RunArtifactBundle, m: &MetricRecord) { let _ = b.append_metric(m); }
-//! ```
-//!
-//! ```compile_fail
-//! use swarm_torch::artifacts::RunArtifactBundle;
-//! fn bad(b: &RunArtifactBundle) { let _ = b.finalize_manifest(); }
-//! ```
-//!
-//! ```compile_fail
-//! use swarm_torch::artifacts::RunArtifactBundle;
-//! use swarm_torch_core::crypto::KeyPair;
-//! fn bad(b: &RunArtifactBundle, k: &KeyPair) { let _ = b.finalize_signed_manifest(k); }
-//! ```
-//!
-//! ```compile_fail
-//! use std::path::Path;
-//! use swarm_torch::artifacts::cas::{write_committed_head_v1, CommittedHeadV1};
-//! fn bad(p: &Path, h: &CommittedHeadV1) { let _ = write_committed_head_v1(p, h); }
-//! ```
-//!
-//! ```compile_fail
-//! use std::path::Path;
-//! use swarm_torch::artifacts::cas::{write_round_resume_state, RoundResumeStateV1};
-//! fn bad(p: &Path, s: &RoundResumeStateV1) { let _ = write_round_resume_state(p, s); }
-//! ```
-//!
-//! ```compile_fail
-//! use std::path::Path;
-//! use swarm_torch::artifacts::cas::put_checkpoint_model;
-//! use swarm_torch_models::simple::LinearModel;
-//! fn bad(p: &Path, m: &LinearModel) { let _ = put_checkpoint_model(p, m); }
-//! ```
-//!
-//! ```compile_fail
-//! use std::path::Path;
-//! use swarm_torch::artifacts::cas::put_safetensors_checkpoint_v1;
-//! use swarm_torch_models::safetensors_v1::{ModelTensorSchemaV1, SafeTensorsLimitsV1};
-//! use swarm_torch_models::simple::LinearModel;
-//! fn bad(p: &Path, m: &LinearModel, s: &ModelTensorSchemaV1, l: &SafeTensorsLimitsV1) {
-//!     let _ = put_safetensors_checkpoint_v1(p, m, s, l);
-//! }
-//! ```
-//!
-//! ```compile_fail
-//! use std::path::Path;
-//! use swarm_torch::artifacts::dp_ledger::{append_dp_release_record_v2_durable, DpLedgerEntryV2};
-//! fn bad(p: &Path, e: &DpLedgerEntryV2) { let _ = append_dp_release_record_v2_durable(p, e); }
-//! ```
-//!
-//! ```compile_fail
-//! use std::path::Path;
-//! use swarm_torch::artifacts::dp_ledger::{project_dp_debit_authorization_v2_durable, DpDebitAuthorizationV1};
-//! fn bad(p: &Path, a: &DpDebitAuthorizationV1) {
-//!     let _ = project_dp_debit_authorization_v2_durable(p, a, None);
-//! }
-//! ```
+//! Dataset files are confined further: only [`DataOpsSession`][crate::artifacts::DataOpsSession] writes them, because it decides
+//! which data is trusted. `closed_api.rs` checks that the functions that bypassed these rules stay out
+//! of the public API.
 
 mod bundle;
 pub mod cas;
+#[cfg(doctest)]
+mod closed_api;
 mod io;
 pub mod lock;
 pub mod schema_check;
@@ -102,6 +28,7 @@ mod sink;
 
 pub mod dp_ledger;
 
+pub(crate) use bundle::reject_path_inside_run_folder;
 pub use bundle::{
     compute_manifest_entries_hash_v1, sign_manifest_v1, verify_manifest_signature_v1,
     ManifestEntryV1, ManifestSignatureV1, ManifestV1, RunArtifactBundle, RunFileV1, TrustPolicy,
@@ -179,6 +106,7 @@ pub(crate) mod test_support {
     use std::fs;
     use std::io;
     use std::path::Path;
+    use std::sync::Arc;
     use std::time::SystemTime;
 
     use swarm_torch_core::crypto::KeyPair;
@@ -186,6 +114,7 @@ pub(crate) mod test_support {
 
     use super::bundle::{ManifestV1, RunArtifactBundle};
     use super::lock::{BundleLockGuard, BundleWriteCap, LockAcquisitionPolicy};
+    use super::{ArtifactWriteProfile, DataOpsSession, RunArtifactSink};
 
     /// Create a bundle and release its lock, leaving an unlocked directory for a test to inspect,
     /// damage or reopen. Production code always keeps the lock ([`RunArtifactSink::create_locked`]).
@@ -195,6 +124,17 @@ pub(crate) mod test_support {
     ) -> io::Result<RunArtifactBundle> {
         RunArtifactBundle::create_locked(base, run_id, LockAcquisitionPolicy::FailFast)
             .map(|(bundle, _lock)| bundle)
+    }
+
+    /// A session on a new bundle, and a second handle to its sink.
+    pub(crate) fn create_session(
+        base: impl AsRef<Path>,
+        run_id: RunId,
+        profile: ArtifactWriteProfile,
+    ) -> (Arc<RunArtifactSink>, DataOpsSession) {
+        let session =
+            DataOpsSession::create(base, run_id, profile, LockAcquisitionPolicy::FailFast).unwrap();
+        (Arc::clone(session.sink()), session)
     }
 
     /// Run `write` under a real `.bundle.lock` on `run_dir`, held only for this call, and return

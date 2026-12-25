@@ -1,72 +1,84 @@
 use std::cmp::Ordering;
+use std::io;
+use std::path::Path;
 
 use swarm_torch_core::run_graph::{GraphV1, NodeId};
 
-use super::load::{load_report, load_report_with_policy, LoadWarning};
+use super::load::{load_report_with_policy, LoadWarning};
 use super::model::{
     build_registry_trust_index, format_transform_names, format_unsafe_reasons,
     is_node_unsafe_with_index, materialization_status_label, Report,
 };
 use crate::artifacts::{
-    hex_lower, reject_path_or_parent_symlink, write_bytes_atomic_no_symlink, DpLedgerReplayModeV1,
-    TrustPolicy, VerificationStatus, VERIFIED_DP_CLASSIFICATION_V1,
+    hex_lower, reject_path_inside_run_folder, reject_path_or_parent_symlink,
+    write_bytes_atomic_no_symlink, DpLedgerReplayModeV1, TrustPolicy, VerificationStatus,
+    VERIFIED_DP_CLASSIFICATION_V1,
 };
 
+/// Generate an HTML report under [`TrustPolicy::LegacyPermissive`].
+///
+/// The output rules of [`generate_report_with_policy`] apply.
 pub fn generate_report_html(
-    run_dir: impl AsRef<std::path::Path>,
-    out_path: impl AsRef<std::path::Path>,
-) -> std::io::Result<()> {
-    let report = load_report(run_dir)?;
-    let html = render_html(&report);
-    write_bytes_atomic_no_symlink(out_path.as_ref(), html.as_bytes())
+    run_dir: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
+) -> io::Result<()> {
+    generate_report_html_with_policy(run_dir, out_path, &TrustPolicy::LegacyPermissive)
 }
 
 /// Generate HTML report enforcing the caller-supplied [`TrustPolicy`] (`AR-14-02`).
+///
+/// The output rules of [`generate_report_with_policy`] apply.
 pub fn generate_report_html_with_policy(
-    run_dir: impl AsRef<std::path::Path>,
-    out_path: impl AsRef<std::path::Path>,
+    run_dir: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
     policy: &TrustPolicy,
-) -> std::io::Result<()> {
-    let (report, _) = load_report_with_policy(run_dir, policy)?;
-    let html = render_html(&report);
-    write_bytes_atomic_no_symlink(out_path.as_ref(), html.as_bytes())
+) -> io::Result<()> {
+    generate_report_with_policy(run_dir, out_path, None::<&Path>, policy)
 }
 
 /// Generate report with optional JSON output.
 ///
-/// If `json_out` is Some, writes pretty-printed JSON alongside HTML.
+/// If `json_out` is Some, writes pretty-printed JSON alongside HTML. The output rules of
+/// [`generate_report_with_policy`] apply.
 pub fn generate_report(
-    run_dir: impl AsRef<std::path::Path>,
-    html_out: impl AsRef<std::path::Path>,
-    json_out: Option<impl AsRef<std::path::Path>>,
-) -> std::io::Result<()> {
+    run_dir: impl AsRef<Path>,
+    html_out: impl AsRef<Path>,
+    json_out: Option<impl AsRef<Path>>,
+) -> io::Result<()> {
     generate_report_with_policy(run_dir, html_out, json_out, &TrustPolicy::LegacyPermissive)
 }
 
 /// Generate HTML (and optional JSON) report enforcing the caller-supplied [`TrustPolicy`] (`AR-14-02`).
+///
+/// Fails with `InvalidInput`, before writing anything, if an output path is inside a run folder: this
+/// one or any other. Only the writer holding `.bundle.lock` may change the files there.
 pub fn generate_report_with_policy(
-    run_dir: impl AsRef<std::path::Path>,
-    html_out: impl AsRef<std::path::Path>,
-    json_out: Option<impl AsRef<std::path::Path>>,
+    run_dir: impl AsRef<Path>,
+    html_out: impl AsRef<Path>,
+    json_out: Option<impl AsRef<Path>>,
     policy: &TrustPolicy,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     let (report, _) = load_report_with_policy(&run_dir, policy)?;
     let html = render_html(&report);
-    let json_payload = match json_out.as_ref() {
-        Some(json_path) => {
-            reject_path_or_parent_symlink(json_path.as_ref())?;
-            Some(serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?)
+    let json = match json_out {
+        Some(path) => {
+            check_output_path(path.as_ref())?;
+            let json = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
+            Some((path, json))
         }
         None => None,
     };
-    reject_path_or_parent_symlink(html_out.as_ref())?;
+    check_output_path(html_out.as_ref())?;
     write_bytes_atomic_no_symlink(html_out.as_ref(), html.as_bytes())?;
-
-    if let (Some(json_path), Some(json)) = (json_out, json_payload) {
-        write_bytes_atomic_no_symlink(json_path.as_ref(), json.as_bytes())?;
+    if let Some((path, json)) = json {
+        write_bytes_atomic_no_symlink(path.as_ref(), json.as_bytes())?;
     }
-
     Ok(())
+}
+
+fn check_output_path(path: &Path) -> io::Result<()> {
+    reject_path_or_parent_symlink(path)?;
+    reject_path_inside_run_folder(path)
 }
 
 fn escape_html(s: &str) -> String {

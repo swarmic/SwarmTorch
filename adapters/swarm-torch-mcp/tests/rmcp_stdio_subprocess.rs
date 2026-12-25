@@ -12,9 +12,8 @@ use rmcp::model::{CallToolRequestParams, ErrorCode, ReadResourceRequestParams};
 use rmcp::service::ServiceError;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleClient, ServiceExt};
-use swarm_torch::artifacts::{ArtifactWriteProfile, LockAcquisitionPolicy, RunArtifactSink};
+use swarm_torch::artifacts::{ArtifactWriteProfile, DataOpsSession, LockAcquisitionPolicy};
 use swarm_torch::core::crypto::KeyPair;
-use swarm_torch::core::dataops::{DatasetLineageV1, DatasetRegistryV1};
 use swarm_torch::core::observe::RunId;
 use swarm_torch::core::run_graph::GraphV1;
 use swarm_torch_mcp::SwarmTorchMcpAdapterV1;
@@ -65,13 +64,14 @@ async fn async_main() {
     let _temp_guard = TempDirGuard(base.clone());
 
     let run_id = RunId::from_bytes([0x62; 16]);
-    let sink = RunArtifactSink::create_locked(
+    let session = DataOpsSession::create(
         &base,
         run_id,
         ArtifactWriteProfile::default(),
         LockAcquisitionPolicy::FailFast,
     )
     .expect("create bundle");
+    let sink = session.sink().clone();
     sink.write_graph(&GraphV1 {
         schema_version: 1,
         graph_id: Some("rmcp-os-pipe-test".to_string()),
@@ -79,12 +79,9 @@ async fn async_main() {
         edges: vec![],
     })
     .expect("write graph");
-    sink.write_dataset_registry(&DatasetRegistryV1::default())
-        .expect("write registry");
-    sink.write_dataset_lineage(&DatasetLineageV1::default())
-        .expect("write lineage");
     let signer = KeyPair::from_seed([0x37; 32]).expect("signer");
-    sink.seal_and_finalize(Some(&signer))
+    session
+        .commit_and_close(Some(&signer))
         .expect("finalize signed manifest");
     let run_dir: PathBuf = sink.bundle().run_dir().to_path_buf();
     let run_id_hex = format!("{run_id}");

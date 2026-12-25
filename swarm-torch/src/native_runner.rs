@@ -1215,7 +1215,7 @@ fn cell_matches_predicate(cell: &Value, op: &str, rhs_raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::test_support::create_bundle;
+    use crate::artifacts::test_support::create_session;
     use crate::artifacts::{ArtifactWriteProfile, LockAcquisitionPolicy};
     use std::path::Path;
     use swarm_torch_core::observe::{EventRecord, MetricRecord};
@@ -2153,7 +2153,6 @@ mod tests {
 
     #[test]
     fn st15_multi_input_duplicate_outputs_and_partial_failure_write_zero_orphan_cas_blobs() {
-        use crate::artifacts::{DataOpsSession, LockAcquisitionPolicy, RunArtifactSink};
         use crate::scheduler::execute_graph_sequential;
         use swarm_torch_core::dataops::{AuthModeMarker, SourceDescriptorV0, TrustClass};
         use swarm_torch_core::execution::PermissivePolicy;
@@ -2419,10 +2418,7 @@ mod tests {
         // 3. Scheduler integration check: duplicate node.outputs fails node cleanly with zero extra CAS blobs!
         let sched_dir = base.join("sched");
         let run_id = RunId::from_bytes([0xE9; 16]);
-        let bundle = create_bundle(&sched_dir, run_id).unwrap();
-        let mut session = DataOpsSession::new(Arc::new(
-            RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap(),
-        ));
+        let (_, mut session) = create_session(&sched_dir, run_id, ArtifactWriteProfile::default());
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
         session.sink().put_cas_bytes(&tbl_a).unwrap();
         let (hex_sched_b, uri_sched_b, _) = session.sink().put_cas_bytes(&tbl_b).unwrap();

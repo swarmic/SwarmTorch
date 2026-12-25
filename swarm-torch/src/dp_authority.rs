@@ -1761,6 +1761,9 @@ fn decode_hex_orders_checked(hexes: &[String]) -> Result<[f64; RDP_GRID_LEN], Dp
 }
 
 /// Deterministic fault-injection hooks for exercising Amendment D & Plan Addendum #1–#2 crash seams.
+///
+/// Public only so the crash tests can run the shipped code. A hook can only make an operation fail.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DpAuthorityFaultHookV1 {
     /// Fail immediately after writing Round-0 `Configured`.
@@ -3077,6 +3080,7 @@ impl<A: DpAttemptAuthorityStoreV1, S: DpSpendAnchorStoreV1> DpAttemptControllerV
     }
 
     /// Install a one-shot deterministic fault hook for crash-recovery testing.
+    #[doc(hidden)]
     pub fn set_fault_hook(&mut self, hook: Option<DpAuthorityFaultHookV1>) {
         self.fault_hook = hook;
     }

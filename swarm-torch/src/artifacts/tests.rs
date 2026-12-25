@@ -1,18 +1,17 @@
 use super::*;
 use crate::artifacts::test_support::{
-    create_bundle, finalize_signed, finalize_unsigned, with_lock,
+    create_bundle, create_session, finalize_signed, finalize_unsigned, with_lock,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use swarm_torch_core::dataops::{
     cache_key_v0, CacheDecisionV0, DatasetEntryV1, DatasetLineageV1, DatasetRegistryV1,
-    LineageEdgeV1, MaterializationRecordCompat, MaterializationRecordV1, MaterializationStatusV0,
-    OutputSpecCore, SourceDescriptorV0, TransformAuditV0, TrustClass, UnsafeReasonV0,
-    MATERIALIZATION_SCHEMA_V2, MAX_ETAG_OR_VERSION_LEN, MAX_SOURCE_URI_LEN,
+    LineageEdgeV1, MaterializationRecordCompat, MaterializationRecordV1, MaterializationRecordV2,
+    MaterializationStatusV0, OutputSpecCore, SourceDescriptorV0, TransformAuditV0, TrustClass,
+    UnsafeReasonV0, MATERIALIZATION_SCHEMA_V2, MAX_ETAG_OR_VERSION_LEN, MAX_SOURCE_URI_LEN,
 };
 use swarm_torch_core::observe::{
     AttrMap, AttrValue, EventRecord, MetricRecord, RunEventEmitter, RunId, SpanId, SpanRecord,
@@ -829,10 +828,7 @@ fn materialize_multi_output_is_all_or_nothing_on_write_failure() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([14u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/raw".to_string(),
@@ -918,10 +914,7 @@ fn materialize_failure_preserves_in_memory_session_state() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([15u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/raw".to_string(),
@@ -1006,10 +999,7 @@ fn fingerprint_changes_when_node_def_changes() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([10u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -1037,14 +1027,11 @@ fn fingerprint_changes_when_node_def_changes() {
         .insert("delimiter".to_string(), CanonValue::Str(",".to_string()));
 
     // Create new session to simulate different parse options
-    let bundle2 = create_bundle(
+    let (_, mut session2) = create_session(
         temp_dir("fp_changes_node_def2"),
         RunId::from_bytes([11u8; 16]),
-    )
-    .unwrap();
-    let sink2 =
-        Arc::new(RunArtifactSink::new_locked(bundle2, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session2 = DataOpsSession::new(Arc::clone(&sink2));
+        ArtifactWriteProfile::default(),
+    );
     session2
         .register_source(
             "dataset://ns/raw",
@@ -1075,10 +1062,7 @@ fn fingerprint_changes_when_upstream_changes() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([20u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register two different sources
     let source1 = SourceDescriptorV0 {
@@ -1179,10 +1163,7 @@ fn multi_output_fingerprints_unique() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([25u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -1256,10 +1237,7 @@ fn lineage_dedupes_repeated_edges() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([30u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -1339,10 +1317,7 @@ fn snapshot_determinism() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([40u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source and transform
     let source = SourceDescriptorV0 {
@@ -1409,10 +1384,7 @@ fn trust_propagates_from_untrusted_input() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([50u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register UNTRUSTED source
     let source = SourceDescriptorV0 {
@@ -1493,10 +1465,7 @@ fn unsafe_reasons_include_untrusted_input() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([51u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "http://external/data".to_string(),
@@ -1569,10 +1538,7 @@ fn trust_propagates_from_unsafe_extension() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([60u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register TRUSTED source
     let source = SourceDescriptorV0 {
@@ -1641,10 +1607,7 @@ fn unsafe_reasons_include_unsafe_extension() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([61u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/data".to_string(),
@@ -1717,10 +1680,7 @@ fn untrusted_transform_audit_adds_unsafe_extension_reason() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([62u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/data".to_string(),
@@ -1796,10 +1756,7 @@ fn source_descriptor_rejects_oversized_uri() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([62u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: format!("s3://bucket/{}", "a".repeat(MAX_SOURCE_URI_LEN + 1)),
@@ -1834,10 +1791,7 @@ fn source_descriptor_rejects_oversized_etag_or_version() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([63u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/path".to_string(),
@@ -1874,10 +1828,7 @@ fn materialize_fails_on_missing_input_asset() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([70u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Do NOT register "dataset://ns/raw" — it's missing from registry
     let transform = make_transform_node(
@@ -1919,10 +1870,7 @@ fn materialize_fails_on_invalid_input_fingerprint_hex() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([71u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source, then intentionally corrupt fingerprint.
     let source = SourceDescriptorV0 {
@@ -1988,10 +1936,7 @@ fn lineage_uses_pre_mutation_input_fingerprint_for_in_place_transform() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([72u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2063,10 +2008,7 @@ fn materialize_rejects_output_not_declared_in_node() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([73u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2126,10 +2068,7 @@ fn materialize_rejects_missing_declared_node_output() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([74u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2192,10 +2131,7 @@ fn materialize_rejects_duplicate_output_asset_keys() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([75u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2259,10 +2195,7 @@ fn materialize_rejects_duplicate_declared_node_outputs() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([76u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2330,10 +2263,7 @@ fn predict_err_on_missing_input() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([80u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Node has an input that isn't registered
     let node = make_transform_node(
@@ -2367,10 +2297,7 @@ fn predict_err_on_output_contract_violation() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([83u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2433,10 +2360,7 @@ fn schema_aware_prediction_matches_materialization() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([81u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2524,10 +2448,7 @@ fn cache_hit_is_asset_key_scoped() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([82u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (_, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     // Register source
     let source = SourceDescriptorV0 {
@@ -2595,10 +2516,7 @@ fn materialization_v2_includes_input_provenance() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([90u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/data".to_string(),
@@ -2676,10 +2594,7 @@ fn cache_hit_is_derived_from_cache_decision() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([91u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/data".to_string(),
@@ -2794,11 +2709,11 @@ fn registry_updates_log_replays_to_snapshot_equivalence() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([101u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session =
-        DataOpsSession::with_profile(Arc::clone(&sink), SnapshotProfile::streaming(2));
+    let profile = ArtifactWriteProfile {
+        snapshot_profile: SnapshotProfile::streaming(2),
+        manifest_policy: ManifestRefreshPolicy::FinalOnly,
+    };
+    let (sink, mut session) = create_session(&base, run_id, profile);
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/data".to_string(),
@@ -2905,11 +2820,11 @@ fn lineage_updates_log_replays_to_snapshot_equivalence() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([102u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session =
-        DataOpsSession::with_profile(Arc::clone(&sink), SnapshotProfile::streaming(3));
+    let profile = ArtifactWriteProfile {
+        snapshot_profile: SnapshotProfile::streaming(3),
+        manifest_policy: ManifestRefreshPolicy::FinalOnly,
+    };
+    let (sink, mut session) = create_session(&base, run_id, profile);
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/data".to_string(),
@@ -3019,11 +2934,11 @@ fn streaming_profile_defers_snapshot_rewrite_until_interval() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([103u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session =
-        DataOpsSession::with_profile(Arc::clone(&sink), SnapshotProfile::streaming(2));
+    let profile = ArtifactWriteProfile {
+        snapshot_profile: SnapshotProfile::streaming(2),
+        manifest_policy: ManifestRefreshPolicy::FinalOnly,
+    };
+    let (sink, mut session) = create_session(&base, run_id, profile);
 
     let registry_path = sink
         .bundle()
@@ -3107,16 +3022,11 @@ fn strict_profile_updates_manifest_on_each_write() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([104u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
     let profile = ArtifactWriteProfile {
         snapshot_profile: SnapshotProfile::strict(),
         manifest_policy: ManifestRefreshPolicy::Always,
     };
-    let sink = Arc::new(
-        RunArtifactSink::with_profile_locked(bundle, profile, LockAcquisitionPolicy::FailFast)
-            .unwrap(),
-    );
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, profile);
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/data".to_string(),
@@ -3221,10 +3131,7 @@ fn artifact_pipeline_smoke_after_artifacts_module_split() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([106u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/raw.parquet".to_string(),
@@ -3284,10 +3191,7 @@ fn materialization_schema_stable_after_artifacts_module_split() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let run_id = RunId::from_bytes([107u8; 16]);
-    let bundle = create_bundle(&base, run_id).unwrap();
-    let sink =
-        Arc::new(RunArtifactSink::new_locked(bundle, LockAcquisitionPolicy::FailFast).unwrap());
-    let mut session = DataOpsSession::new(Arc::clone(&sink));
+    let (sink, mut session) = create_session(&base, run_id, ArtifactWriteProfile::default());
 
     let source = SourceDescriptorV0 {
         uri: "s3://bucket/raw.parquet".to_string(),
@@ -8504,6 +8408,113 @@ fn t_rev05_cas_ancestor_dir_sync_failure_retry_establishes_full_chain_durability
         vec![run_dir.clone(), blobs_dir.clone(), cas_dir.clone()],
         "verified-existing completion must also establish full CAS ancestor chain durability"
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Rows a session never writes: a v1 materialization, the largest sequence number, licence flags.
+/// Moved from `tests/schema_conformance.rs` when the raw dataset writers left the public API.
+#[test]
+fn old_and_extreme_dataset_rows_conform_to_v1_schemas() {
+    let base = temp_dir("extreme_dataset_rows");
+    let run_id = RunId::from_bytes([0x42; 16]);
+    let bundle = create_bundle(&base, run_id).unwrap();
+    let node_id = node_id_from_key("transform/clean");
+
+    let entry = DatasetEntryV1 {
+        asset_key: "dataset://ns/raw".to_string(),
+        fingerprint_v0: "a".repeat(64),
+        source_fingerprint_v0: "c".repeat(64),
+        schema_hash_v0: "d".repeat(64),
+        recipe_hash_v0: "0".repeat(64),
+        trust: TrustClass::Trusted,
+        source: Some(SourceDescriptorV0 {
+            uri: "s3://bucket/raw.parquet".to_string(),
+            content_type: "application/parquet".to_string(),
+            auth_mode: swarm_torch_core::dataops::AuthModeMarker::None,
+            etag_or_version: Some("v1".to_string()),
+        }),
+        schema: None,
+        license_flags: vec!["Apache-2.0".to_string()],
+        pii_tags: vec![],
+    };
+    let edge = LineageEdgeV1 {
+        input_fingerprint_v0: "a".repeat(64),
+        output_fingerprint_v0: "b".repeat(64),
+        node_id,
+        op_kind: OpKind::Data,
+    };
+    let v1 = MaterializationRecordV1 {
+        schema_version: 1,
+        ts_unix_nanos: u64::MAX - 10,
+        asset_key: "dataset://ns/raw".to_string(),
+        fingerprint_v0: "a".repeat(64),
+        node_id,
+        node_def_hash: "e".repeat(64),
+        rows: Some(100),
+        bytes: Some(4096),
+        cache_hit: Some(false),
+        duration_ms: Some(12),
+        quality_flags: None,
+        unsafe_surface: false,
+    };
+    let v2 = MaterializationRecordV2 {
+        schema_version: MATERIALIZATION_SCHEMA_V2,
+        record_seq: u64::MAX,
+        ts_unix_nanos: u64::MAX,
+        asset_key: "dataset://ns/clean".to_string(),
+        fingerprint_v0: "b".repeat(64),
+        node_id,
+        node_def_hash: "f".repeat(64),
+        op_type: "transform".to_string(),
+        input_asset_keys: vec!["dataset://ns/raw".to_string()],
+        input_fingerprints_v0: vec!["a".repeat(64)],
+        rows: Some(100),
+        bytes: Some(4096),
+        duration_ms: Some(7),
+        cache_decision: CacheDecisionV0::Hit,
+        cache_reason: Some("cas_verified".to_string()),
+        cache_key_v0: Some("9".repeat(64)),
+        cache_hit: Some(true),
+        unsafe_surface: false,
+        unsafe_reasons: vec![UnsafeReasonV0::UntrustedInput],
+        applied_transforms: vec![TransformAuditV0 {
+            transform_name: "clip_l2".to_string(),
+            core_trusted: true,
+            round_id: u64::MAX,
+        }],
+        status: MaterializationStatusV0::Ok,
+        error_code: None,
+        quality: None,
+    };
+    with_lock(bundle.run_dir(), |cap| -> io::Result<()> {
+        let registry = DatasetRegistryV1 {
+            schema_version: 1,
+            datasets: vec![entry.clone()],
+        };
+        let lineage = DatasetLineageV1 {
+            schema_version: 1,
+            edges: vec![edge.clone()],
+        };
+        bundle.write_dataset_registry(cap, &registry)?;
+        bundle.append_registry_update(cap, &entry)?;
+        bundle.write_dataset_lineage(cap, &lineage)?;
+        bundle.append_lineage_edge_update(cap, &edge)?;
+        bundle.append_materialization(cap, &v1)?;
+        bundle.append_materialization_v2(cap, &v2)
+    })
+    .unwrap();
+
+    let signer = swarm_torch_core::crypto::KeyPair::from_seed([0x55; 32]).unwrap();
+    finalize_signed(&bundle, &signer).unwrap();
+    let verified = bundle
+        .verify_and_load(&TrustPolicy::strict_with_key(*signer.public_key()))
+        .unwrap();
+    schema_check::validate_verified_bundle_schemas(&verified).unwrap();
+    let rows = verified
+        .require_bytes("datasets/materializations.ndjson")
+        .unwrap();
+    assert_eq!(rows.iter().filter(|b| **b == b'\n').count(), 2);
 
     let _ = fs::remove_dir_all(&base);
 }

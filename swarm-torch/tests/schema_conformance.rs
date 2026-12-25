@@ -12,12 +12,12 @@ use swarm_torch::artifacts::schema_check::{
     MANIFEST_SCHEMA_JSON, MATERIALIZATION_SCHEMA_JSON, METRIC_SCHEMA_JSON, REGISTRY_SCHEMA_JSON,
     RUN_SCHEMA_JSON, SPAN_SCHEMA_JSON,
 };
-use swarm_torch::artifacts::{RunArtifactBundle, TrustPolicy};
+use swarm_torch::artifacts::{
+    ArtifactWriteProfile, DataOpsSession, LockAcquisitionPolicy, OutputSpec, TrustPolicy,
+};
 use swarm_torch_core::crypto::KeyPair;
 use swarm_torch_core::dataops::{
-    AuthModeMarker, CacheDecisionV0, DatasetEntryV1, DatasetLineageV1, DatasetRegistryV1,
-    LineageEdgeV1, MaterializationRecordV1, MaterializationRecordV2, MaterializationStatusV0,
-    SourceDescriptorV0, TransformAuditV0, TrustClass, UnsafeReasonV0, MATERIALIZATION_SCHEMA_V2,
+    AuthModeMarker, CacheDecisionV0, SourceDescriptorV0, TransformAuditV0, TrustClass,
 };
 use swarm_torch_core::observe::{
     AttrMap, AttrValue, EventRecord, MetricRecord, RunId, SpanId, SpanRecord, TraceId,
@@ -72,7 +72,14 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
     fs::create_dir_all(&base).unwrap();
 
     let run_id = RunId::from_bytes([0x42; 16]);
-    let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+    let mut session = DataOpsSession::create(
+        &base,
+        run_id,
+        ArtifactWriteProfile::default(),
+        LockAcquisitionPolicy::FailFast,
+    )
+    .unwrap();
+    let sink = session.sink().clone();
 
     let node_a_id = node_id_from_key("ingest/raw");
     let node_b_id = node_id_from_key("transform/clean");
@@ -132,46 +139,44 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
             asset_key: Some("dataset://ns/raw".to_string()),
         }],
     };
-    bundle.write_graph(&graph).unwrap();
+    sink.write_graph(&graph).unwrap();
 
-    let entry = DatasetEntryV1 {
-        asset_key: "dataset://ns/raw".to_string(),
-        fingerprint_v0: "a".repeat(64),
-        source_fingerprint_v0: "c".repeat(64),
-        schema_hash_v0: "d".repeat(64),
-        recipe_hash_v0: "0".repeat(64),
-        trust: TrustClass::Trusted,
-        source: Some(SourceDescriptorV0 {
-            uri: "s3://bucket/raw.parquet".to_string(),
-            content_type: "application/parquet".to_string(),
-            auth_mode: AuthModeMarker::None,
-            etag_or_version: Some("v1".to_string()),
-        }),
-        schema: None,
-        license_flags: vec!["Apache-2.0".to_string()],
-        pii_tags: vec![],
+    // Dataset rows come only from the session. Rows it never writes (v1, the largest sequence number)
+    // are covered by `old_and_extreme_dataset_rows_conform_to_v1_schemas` inside the crate.
+    let source = SourceDescriptorV0 {
+        uri: "s3://bucket/raw.parquet".to_string(),
+        content_type: "application/parquet".to_string(),
+        auth_mode: AuthModeMarker::None,
+        etag_or_version: Some("v1".to_string()),
     };
-    bundle
-        .write_dataset_registry(&DatasetRegistryV1 {
-            schema_version: 1,
-            datasets: vec![entry.clone()],
-        })
+    session
+        .register_source(
+            "dataset://ns/raw",
+            TrustClass::Untrusted,
+            source,
+            None,
+            &graph.nodes[0],
+        )
         .unwrap();
-    bundle.append_registry_update(&entry).unwrap();
-
-    let edge = LineageEdgeV1 {
-        input_fingerprint_v0: "a".repeat(64),
-        output_fingerprint_v0: "b".repeat(64),
-        node_id: node_b_id,
-        op_kind: OpKind::Data,
-    };
-    bundle
-        .write_dataset_lineage(&DatasetLineageV1 {
-            schema_version: 1,
-            edges: vec![edge.clone()],
-        })
+    session.record_transform_applied(&TransformAuditV0 {
+        transform_name: "clip_l2".to_string(),
+        core_trusted: true,
+        round_id: u64::MAX,
+    });
+    session
+        .materialize_node_outputs(
+            &graph.nodes[1],
+            &[OutputSpec {
+                asset_key: "dataset://ns/clean".to_string(),
+                schema: None,
+                rows: Some(100),
+                bytes: Some(4096),
+            }],
+            u64::MAX,
+            CacheDecisionV0::Hit,
+            7,
+        )
         .unwrap();
-    bundle.append_lineage_edge_update(&edge).unwrap();
 
     // Test lossless u64::MAX nanosecond precision (> 2^53 - 1).
     let mut attrs = AttrMap::new();
@@ -186,7 +191,7 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         end_unix_nanos: Some(u64::MAX),
         attrs: attrs.clone(),
     };
-    bundle.append_span(&span).unwrap();
+    sink.append_span(&span).unwrap();
 
     let event = EventRecord {
         schema_version: 1,
@@ -196,7 +201,7 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         name: "quorum_committed".to_string(),
         attrs: attrs.clone(),
     };
-    bundle.append_event(&event).unwrap();
+    sink.append_event(&event).unwrap();
 
     let metric = MetricRecord {
         schema_version: 1,
@@ -208,64 +213,26 @@ fn signed_bundle_with_u64_max_timestamps_conforms_to_all_v1_schemas() {
         unit: Some("nats".to_string()),
         attrs,
     };
-    bundle.append_metric(&metric).unwrap();
-
-    let mat_v1 = MaterializationRecordV1 {
-        schema_version: 1,
-        ts_unix_nanos: u64::MAX - 10,
-        asset_key: "dataset://ns/raw".to_string(),
-        fingerprint_v0: "a".repeat(64),
-        node_id: node_a_id,
-        node_def_hash: "e".repeat(64),
-        rows: Some(100),
-        bytes: Some(4096),
-        cache_hit: Some(false),
-        duration_ms: Some(12),
-        quality_flags: None,
-        unsafe_surface: false,
-    };
-    bundle.append_materialization(&mat_v1).unwrap();
-
-    let mat_v2 = MaterializationRecordV2 {
-        schema_version: MATERIALIZATION_SCHEMA_V2,
-        record_seq: u64::MAX,
-        ts_unix_nanos: u64::MAX,
-        asset_key: "dataset://ns/clean".to_string(),
-        fingerprint_v0: "b".repeat(64),
-        node_id: node_b_id,
-        node_def_hash: "f".repeat(64),
-        op_type: "transform".to_string(),
-        input_asset_keys: vec!["dataset://ns/raw".to_string()],
-        input_fingerprints_v0: vec!["a".repeat(64)],
-        rows: Some(100),
-        bytes: Some(4096),
-        duration_ms: Some(7),
-        cache_decision: CacheDecisionV0::Hit,
-        cache_reason: Some("cas_verified".to_string()),
-        cache_key_v0: Some("9".repeat(64)),
-        cache_hit: Some(true),
-        unsafe_surface: false,
-        unsafe_reasons: vec![UnsafeReasonV0::UntrustedInput],
-        applied_transforms: vec![TransformAuditV0 {
-            transform_name: "clip_l2".to_string(),
-            core_trusted: true,
-            round_id: u64::MAX,
-        }],
-        status: MaterializationStatusV0::Ok,
-        error_code: None,
-        quality: None,
-    };
-    bundle.append_materialization_v2(&mat_v2).unwrap();
+    sink.append_metric(&metric).unwrap();
 
     let signer = KeyPair::from_seed([0x55; 32]).unwrap();
-    bundle.finalize_signed_manifest(&signer).unwrap();
+    session.commit_and_close(Some(&signer)).unwrap();
 
     let policy = TrustPolicy::Strict {
         trusted_public_keys: vec![*signer.public_key()],
         expected_run_id: Some(run_id),
         min_signed_unix_nanos: Some(1),
     };
-    let verified = bundle.verify_and_load(&policy).unwrap();
+    let verified = sink.bundle().verify_and_load(&policy).unwrap();
+    for file in [
+        "datasets/registry.json",
+        "datasets/registry_updates.ndjson",
+        "datasets/lineage.json",
+        "datasets/lineage_edges.ndjson",
+        "datasets/materializations.ndjson",
+    ] {
+        assert!(!verified.require_bytes(file).unwrap().is_empty(), "{file}");
+    }
     validate_verified_bundle_schemas(&verified)
         .expect("all verified bundle files must conform to Draft 2020-12 schemas");
 

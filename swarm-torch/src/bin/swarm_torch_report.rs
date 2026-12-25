@@ -22,6 +22,7 @@ fn usage_text() -> &'static str {
         "  --public-key-hex <64-hex>        Verify manifest Ed25519 signature against trusted public key (TrustPolicy::Strict)\n",
         "  --legacy-permissive-untrusted    Explicitly allow unsigned/untrusted bundles (TrustPolicy::LegacyPermissive)\n",
         "  --json-out <path>                Also write pretty-printed JSON to <path>\n\n",
+        "Both outputs must be outside any run folder.\n\n",
         "Example:\n",
         "  swarm_torch_report runs/<run_id> report.html --public-key-hex <64-hex>\n",
         "  swarm_torch_report runs/<run_id> report.html --legacy-permissive-untrusted --json-out report.json"

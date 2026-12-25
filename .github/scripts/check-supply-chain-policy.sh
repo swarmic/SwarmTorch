@@ -24,6 +24,7 @@
 set -euo pipefail
 
 POLICY_ROOT="${SWARMTORCH_POLICY_ROOT:-$(git rev-parse --show-toplevel)}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && (pwd -W 2>/dev/null || pwd))"
 cd "$POLICY_ROOT"
 
 # Select a Python 3.11+ interpreter (tomllib stdlib) across Linux and Windows Git Bash.
@@ -45,7 +46,7 @@ fail=0
 
 # Phases 1-5: TOML-accurate config, scope, expiry, Dalek lockfile identity, stable-build, & vet checks
 set +e
-"$PYTHON_BIN" - <<'PYEOF'
+"$PYTHON_BIN" - "$SCRIPT_DIR" <<'PYEOF'
 import datetime
 import glob
 import hashlib
@@ -56,6 +57,11 @@ import shlex
 import subprocess
 import sys
 import tomllib
+
+SCRIPT_DIR = pathlib.Path(sys.argv[1])
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import check_pr_exemption_diff as rev17_exemptions
 
 CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 DALEK_ADVISORY = "RUSTSEC-2026-0620"
@@ -904,30 +910,1065 @@ print(
 )
 
 # ---------------------------------------------------------------------------
-# Phase 6: Every [[exemptions.<crate>]] in supply-chain/config.toml must appear in exemption-rationale.md
+# Phase 6: REV-17 parsed-TOML reconciliation of EVERY [[exemptions.<crate>]]
+#          (crate, version, criteria, dependency-criteria) against exemption-rationale.md
 # ---------------------------------------------------------------------------
 vet_cfg_path = pathlib.Path("supply-chain/config.toml")
 rationale_path = pathlib.Path("supply-chain/exemption-rationale.md")
 if not vet_cfg_path.is_file() or not rationale_path.is_file():
     err("missing supply-chain/config.toml or supply-chain/exemption-rationale.md")
 else:
-    vet_cfg = tomllib.loads(vet_cfg_path.read_text(encoding="utf-8"))
-    rationale_txt = rationale_path.read_text(encoding="utf-8")
-    unrationed = 0
-    for crate, entries in vet_cfg.get("exemptions", {}).items():
-        for entry in entries:
-            ver = entry.get("version", "")
-            marker = f"`{crate}` (`{ver}`)"
-            if marker not in rationale_txt:
-                err(
-                    f"unrationed cargo-vet exemption: {crate} {ver}",
-                    str(rationale_path),
-                )
-                unrationed += 1
-    if unrationed == 0:
+    cfg_recs, cfg_errs = rev17_exemptions.parse_config_exemptions(
+        vet_cfg_path.read_text(encoding="utf-8")
+    )
+    rat_recs, rat_errs = rev17_exemptions.parse_rationale_exemptions(
+        rationale_path.read_text(encoding="utf-8")
+    )
+    reconcile_errs = (
+        rev17_exemptions.reconcile_exemptions(cfg_recs, rat_recs)
+        if not cfg_errs and not rat_errs
+        else []
+    )
+    phase6_errs = cfg_errs + rat_errs + reconcile_errs
+    for e_msg in phase6_errs:
+        err(e_msg, str(rationale_path))
+    if not phase6_errs:
         print(
-            f"ok   100% of supply-chain/config.toml exemptions are rationed in {rationale_path}"
+            f"ok   100% of supply-chain/config.toml exemptions ({len(cfg_recs)} records, exact criteria & dependency-criteria) reconciled in {rationale_path}"
         )
+
+# ---------------------------------------------------------------------------
+# Phase 6b: REV-03 `winapi-util` confinement (`HandleRef` / `as_file_mut` / `AsHandleRef` banned;
+#           only synchronous `winapi_util::file::information(` allowed in `artifacts/io.rs`;
+#           TOML-accurate Cargo.toml rename ban; Windows Clippy CI enforcement check)
+# ---------------------------------------------------------------------------
+CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\r\n])'"
+)
+
+
+def _is_ident_start(ch: str) -> bool:
+    # Python PEP 3131 `str.isidentifier()` matches Unicode UAX #31 `XID_Start | '_'`,
+    # matching Rust 2021 identifier / raw-identifier / lifetime / suffix lexing.
+    return ch.isidentifier()
+
+
+def _is_ident_continue(ch: str) -> bool:
+    # Matches Unicode UAX #31 `XID_Continue` (including Mn/Mc combining marks like U+0301
+    # and Pc connector punctuation like U+203F).
+    return ("a" + ch).isidentifier()
+
+
+def _prev_is_ident_char(src: str, idx: int) -> bool:
+    return idx > 0 and _is_ident_continue(src[idx - 1])
+
+
+def _consume_ident_tail(src: str, idx: int) -> int:
+    n = len(src)
+    while idx < n and _is_ident_continue(src[idx]):
+        idx += 1
+    return idx
+
+
+def strip_rust_comments(src: str) -> str:
+    """Strip Rust `//` line comments and nested `/* ... */` block comments while accurately
+    lexing Rust 2021 tokens that interact with quotes/comments:
+    - char/byte-char literals (`'\"'`, `b'\"'`, `'\\''`, `'\\u{...}'`) + optional literal suffixes,
+    - lifetimes (`'a`, `'r`) and raw lifetimes (`'r#r`),
+    - raw identifiers (`r#r`, `r#br`, `r#cr`),
+    - raw strings (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) + optional literal suffixes, and
+    - normal/byte/C string literals (`"..."`, `b"..."`, `c"..."`) + optional literal suffixes."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    block_depth = 0
+    while i < n:
+        if block_depth > 0:
+            if src[i : i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif src[i : i + 2] == "*/":
+                block_depth -= 1
+                out.append(" ")
+                i += 2
+            else:
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+
+        ch = src[i]
+        # Line comment
+        if src[i : i + 2] == "//":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # Block comment
+        if src[i : i + 2] == "/*":
+            block_depth = 1
+            i += 2
+            continue
+
+        # Byte-char literal `b'...'` + optional literal suffix (only outside an identifier)
+        if ch == "b" and not _prev_is_ident_char(src, i) and i + 1 < n and src[i + 1] == "'":
+            m_bchar = CHAR_LITERAL_RE.match(src, i + 1)
+            if m_bchar:
+                end = _consume_ident_tail(src, m_bchar.end())
+                out.append(src[i:end])
+                i = end
+                continue
+
+        # Char literal `'...'` (+ optional suffix), raw lifetime `'r#<ident>`, or lifetime `'<ident>`
+        if ch == "'":
+            m_char = CHAR_LITERAL_RE.match(src, i)
+            if m_char:
+                end = _consume_ident_tail(src, m_char.end())
+                out.append(src[i:end])
+                i = end
+                continue
+            if src[i : i + 3] == "'r#" and i + 3 < n and _is_ident_start(src[i + 3]):
+                end = _consume_ident_tail(src, i + 4)
+                out.append(src[i:end])
+                i = end
+                continue
+            if i + 1 < n and _is_ident_start(src[i + 1]):
+                end = _consume_ident_tail(src, i + 2)
+                out.append(src[i:end])
+                i = end
+                continue
+
+        # Raw identifier `r#<ident>` (must run BEFORE raw-string `r#"..."#` detection!)
+        if (
+            ch == "r"
+            and not _prev_is_ident_char(src, i)
+            and i + 2 < n
+            and src[i + 1] == "#"
+            and _is_ident_start(src[i + 2])
+        ):
+            end = _consume_ident_tail(src, i + 3)
+            out.append(src[i:end])
+            i = end
+            continue
+
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."# + suffix
+        raw_prefix = 0
+        if not _prev_is_ident_char(src, i):
+            if ch == "r":
+                raw_prefix = 1
+            elif ch in ("b", "c") and i + 1 < n and src[i + 1] == "r":
+                raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                end_marker = '"' + ("#" * hashes)
+                end_idx = src.find(end_marker, j + 1)
+                if end_idx == -1:
+                    out.append(src[i:])
+                    break
+                end = _consume_ident_tail(src, end_idx + len(end_marker))
+                out.append(src[i:end])
+                i = end
+                continue
+
+        # Normal / byte / C string literal + optional literal suffix
+        is_prefixed_str = (
+            ch in ("b", "c")
+            and not _prev_is_ident_char(src, i)
+            and i + 1 < n
+            and src[i + 1] == '"'
+        )
+        if ch == '"' or is_prefixed_str:
+            start = i
+            i += 1 if ch == '"' else 2
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            end = _consume_ident_tail(src, i)
+            out.append(src[start:end])
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def walk_repo_files(filename_pred) -> list[str]:
+    """Walk the repository pruning `.git` and Cargo build `target/` directories in place."""
+    found: list[str] = []
+    for root, dirs, files in os.walk("."):
+        rel_root = pathlib.Path(root).as_posix()
+        rel_root = "" if rel_root == "." else rel_root.removeprefix("./")
+        pruned: list[str] = []
+        for d in sorted(dirs):
+            if d == ".git":
+                continue
+            child_rel = f"{rel_root}/{d}" if rel_root else d
+            # Prune root `target/` and standalone adapter `adapters/<name>/target/`.
+            if child_rel == "target" or (
+                d == "target" and rel_root.startswith("adapters/") and rel_root.count("/") == 1
+            ):
+                continue
+            pruned.append(d)
+        dirs[:] = pruned
+        for fname in sorted(files):
+            if filename_pred(fname):
+                found.append(f"{rel_root}/{fname}" if rel_root else fname)
+    return sorted(found)
+
+
+clippy_cfg_path = pathlib.Path("clippy.toml")
+REQUIRED_WINAPI_DISALLOWED_TYPES = {"winapi_util::HandleRef"}
+REQUIRED_WINAPI_DISALLOWED_METHODS = {
+    "winapi_util::HandleRef::from_file",
+    "winapi_util::HandleRef::from_raw_handle",
+    "winapi_util::HandleRef::as_file_mut",
+    "winapi_util::HandleRef::stdin",
+    "winapi_util::HandleRef::stdout",
+    "winapi_util::HandleRef::stderr",
+    "winapi_util::Handle::as_file_mut",
+    "winapi_util::AsHandleRef::as_handle_ref",
+    "winapi_util::AsHandleRef::as_raw",
+}
+if not clippy_cfg_path.is_file():
+    err("REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: missing repository clippy.toml", "clippy.toml")
+else:
+    try:
+        clippy_cfg = tomllib.loads(clippy_cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        err(f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: failed to parse clippy.toml: {exc}", "clippy.toml")
+        clippy_cfg = {}
+    dt_paths = {
+        (entry.get("path") if isinstance(entry, dict) else entry)
+        for entry in clippy_cfg.get("disallowed-types", [])
+    }
+    dm_paths = {
+        (entry.get("path") if isinstance(entry, dict) else entry)
+        for entry in clippy_cfg.get("disallowed-methods", [])
+    }
+    missing_dt = sorted(REQUIRED_WINAPI_DISALLOWED_TYPES - dt_paths)
+    missing_dm = sorted(REQUIRED_WINAPI_DISALLOWED_METHODS - dm_paths)
+    if missing_dt:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: clippy.toml disallowed-types missing {missing_dt}",
+            "clippy.toml",
+        )
+    if missing_dm:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: clippy.toml disallowed-methods missing {missing_dm}",
+            "clippy.toml",
+        )
+
+# Forbid nested/shadowing `clippy.toml` or `.clippy.toml` files that could override root bans.
+extra_clippy_cfgs = [
+    p for p in walk_repo_files(lambda f: f in ("clippy.toml", ".clippy.toml")) if p != "clippy.toml"
+]
+for shadow_cfg in extra_clippy_cfgs:
+    err(
+        f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: shadowing Clippy config {shadow_cfg} is forbidden; "
+        f"all Clippy safety rules must live in root clippy.toml",
+        shadow_cfg,
+    )
+
+ALLOWED_WINAPI_UTIL_FILE = "swarm-torch/src/artifacts/io.rs"
+rs_files = walk_repo_files(lambda f: f.endswith(".rs"))
+winapi_violations = 0
+for rs_path in rs_files:
+    code = strip_rust_comments(pathlib.Path(rs_path).read_text(encoding="utf-8", errors="replace"))
+    matches = list(re.finditer(r"\bwinapi_util\b", code))
+    if not matches:
+        continue
+    if rs_path != ALLOWED_WINAPI_UTIL_FILE:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: forbidden winapi_util reference in {rs_path} "
+            f"(only synchronous winapi_util::file::information( in {ALLOWED_WINAPI_UTIL_FILE} is allowed)",
+            rs_path,
+        )
+        winapi_violations += 1
+        continue
+    if re.search(r"\b(?:use|extern\s+crate)\s+[^;]*\bwinapi_util\b", code):
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: winapi_util import/alias forbidden in {rs_path}; "
+            f"invoke fully-qualified winapi_util::file::information(&file) directly",
+            rs_path,
+        )
+        winapi_violations += 1
+    for m in matches:
+        tail = code[m.end() :]
+        if not re.match(r"\s*::\s*file\s*::\s*information\s*\(", tail):
+            snippet = code[m.start() : m.start() + 48].replace("\n", " ")
+            err(
+                f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: unauthorized winapi_util call/type in {rs_path}: {snippet!r}",
+                rs_path,
+            )
+            winapi_violations += 1
+
+
+DEP_TABLE_SECTIONS = (
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+)
+
+
+def iter_manifest_dep_entries(parsed_toml: dict):
+    for section in DEP_TABLE_SECTIONS:
+        tbl = parsed_toml.get(section)
+        if isinstance(tbl, dict):
+            for k, v in tbl.items():
+                yield section, k, v
+    ws_deps = parsed_toml.get("workspace", {}).get("dependencies")
+    if isinstance(ws_deps, dict):
+        for k, v in ws_deps.items():
+            yield "workspace.dependencies", k, v
+    targets = parsed_toml.get("target")
+    if isinstance(targets, dict):
+        for tcfg, ttbl in targets.items():
+            if not isinstance(ttbl, dict):
+                continue
+            for section in DEP_TABLE_SECTIONS:
+                tbl = ttbl.get(section)
+                if isinstance(tbl, dict):
+                    for k, v in tbl.items():
+                        yield f"target.{tcfg}.{section}", k, v
+
+
+cargo_manifests = walk_repo_files(lambda f: f == "Cargo.toml")
+for manifest_path in cargo_manifests:
+    try:
+        parsed_manifest = tomllib.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        err(
+            f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: failed to parse {manifest_path}: {exc}",
+            manifest_path,
+        )
+        winapi_violations += 1
+        continue
+    for table_path, dep_key, dep_spec in iter_manifest_dep_entries(parsed_manifest):
+        pkg_name = dep_spec.get("package") if isinstance(dep_spec, dict) else None
+        if dep_key != "winapi-util" and pkg_name != "winapi-util":
+            continue
+        if manifest_path != "swarm-torch/Cargo.toml":
+            err(
+                f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: winapi-util dependency (key={dep_key!r}, package={pkg_name!r}) "
+                f"is restricted exclusively to swarm-torch/Cargo.toml, found in {manifest_path} [{table_path}]",
+                manifest_path,
+            )
+            winapi_violations += 1
+            continue
+        if (
+            table_path != "target.cfg(windows).dependencies"
+            or dep_key != "winapi-util"
+            or pkg_name not in (None, "winapi-util")
+            or not isinstance(dep_spec, dict)
+            or dep_spec.get("optional") is not True
+        ):
+            err(
+                f"REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: swarm-torch/Cargo.toml must declare winapi-util "
+                f"exclusively as an unrenamed optional [target.'cfg(windows)'.dependencies] entry "
+                f"(found [{table_path}] key={dep_key!r}, spec={dep_spec!r})",
+                manifest_path,
+            )
+            winapi_violations += 1
+
+rust_wf_path = pathlib.Path(".github/workflows/rust.yml")
+REQUIRED_WIN_CLIPPY_ARGS = (
+    "cargo clippy -p swarm-torch --all-targets --all-features --locked -- "
+    "-D warnings -F clippy::disallowed_types -F clippy::disallowed_methods"
+)
+if not rust_wf_path.is_file():
+    err(
+        "missing .github/workflows/rust.yml required for REV-03 Windows Clippy and REV-17 PR exemption gates",
+        ".github/workflows/rust.yml",
+    )
+    winapi_violations += 1
+else:
+    wf_raw_text = rust_wf_path.read_text(encoding="utf-8")
+    wf_norm_text = wf_raw_text.replace("\r\n", "\n")
+    wf_parse_ok = True
+    bad_ctrl = re.search(r"[\r\t\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]", wf_norm_text)
+    if bad_ctrl is not None:
+        err(
+            f"REV-03/REV-17 CI GATE VIOLATION: forbidden control, tab, or non-LF line-break character "
+            f"{bad_ctrl.group(0)!r} in .github/workflows/rust.yml",
+            ".github/workflows/rust.yml",
+        )
+        winapi_violations += 1
+        wf_parse_ok = False
+    wf_raw_lines = wf_norm_text.split("\n")
+
+    def _indent_of(line: str) -> int:
+        lead = len(line) - len(line.lstrip(" \t"))
+        if "\t" in line[:lead]:
+            raise ValueError(f"tab indentation forbidden in workflow YAML: {line!r}")
+        return lead
+
+    def _strip_unquoted_yaml_comment(val: str) -> str:
+        in_sq = False
+        in_dq = False
+        i = 0
+        while i < len(val):
+            ch = val[i]
+            if in_dq and ch == "\\" and i + 1 < len(val):
+                i += 2
+                continue
+            if ch == "'" and not in_dq:
+                if in_sq and i + 1 < len(val) and val[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq and (i == 0 or val[i - 1].isspace()):
+                return val[:i].rstrip()
+            i += 1
+        return val.strip()
+
+    def _unquote_yaml_scalar(val: str) -> str:
+        v = _strip_unquoted_yaml_comment(val)
+        if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+            return v[1:-1].replace("''", "'")
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            return v[1:-1]
+        return v
+
+    def _split_yaml_kv(text: str) -> tuple[str, str] | None:
+        s = text.strip()
+        if not s or s.startswith("#"):
+            return None
+        if s[0] in ("'", '"'):
+            quote = s[0]
+            i = 1
+            while i < len(s):
+                if quote == '"' and s[i] == "\\" and i + 1 < len(s):
+                    return None
+                if quote == "'" and s[i] == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                if s[i] == quote:
+                    rest = s[i + 1 :].lstrip()
+                    if rest.startswith(":"):
+                        raw_key = s[1:i].replace("''", "'") if quote == "'" else s[1:i]
+                        return raw_key, rest[1:].strip()
+                    return None
+                i += 1
+            return None
+        m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(?:\s+(.*)|\s*)$", s)
+        if not m:
+            return None
+        return m.group(1), (m.group(2) or "").strip()
+
+    def _parse_indented_mapping_block(lines: list[tuple[int, str]], start_idx: int, parent_indent: int) -> tuple[dict[str, str] | None, int]:
+        """Parse a simple key->scalar YAML mapping strictly more indented than parent_indent."""
+        mapping: dict[str, str] = {}
+        i = start_idx
+        map_indent: int | None = None
+        while i < len(lines):
+            ind, content = lines[i]
+            if ind <= parent_indent:
+                break
+            if map_indent is None:
+                map_indent = ind
+            if ind != map_indent or content.startswith("{") or content.startswith("- "):
+                return None, i
+            kv = _split_yaml_kv(content)
+            if kv is None:
+                return None, i
+            k, v = kv
+            if k in mapping:
+                return None, i
+            # Forbid indented multiline scalar continuation inside env/simple maps.
+            if i + 1 < len(lines) and lines[i + 1][0] > map_indent:
+                return None, i
+            mapping[k] = _unquote_yaml_scalar(v)
+            i += 1
+        return mapping, i
+
+    def _parse_steps_list(lines: list[tuple[int, str]], start_idx: int, steps_indent: int) -> tuple[list[dict] | None, int]:
+        """Parse an indentation-preserving YAML sequence of step mappings under `steps:` or `include:`."""
+        steps: list[dict] = []
+        i = start_idx
+        list_indent: int | None = None
+        while i < len(lines):
+            ind, content = lines[i]
+            if ind <= steps_indent:
+                break
+            if list_indent is None:
+                list_indent = ind
+            if ind != list_indent or not (content == "-" or content.startswith("- ")):
+                return None, i
+
+            step: dict[str, object] = {"__valid__": True, "__keys__": set()}
+            step_keys: set[str] = step["__keys__"]  # type: ignore[assignment]
+            first_after = content[1:].lstrip(" ") if content.startswith("- ") else ""
+            if first_after.startswith("{"):
+                step["__valid__"] = False
+                steps.append(step)
+                i += 1
+                while i < len(lines) and lines[i][0] > list_indent:
+                    i += 1
+                continue
+
+            step_key_indent: int | None = None
+            pending_kv: tuple[int, str] | None = None
+            if first_after:
+                step_key_indent = ind + (len(content) - len(first_after))
+                pending_kv = (step_key_indent, first_after)
+                i += 1
+            else:
+                i += 1
+
+            def _record_step_entry(key_ind: int, raw_entry: str, next_idx: int) -> int:
+                kv = _split_yaml_kv(raw_entry)
+                if kv is None:
+                    step["__valid__"] = False
+                    j = next_idx
+                    while j < len(lines) and lines[j][0] > key_ind:
+                        j += 1
+                    return j
+                k, raw_v = kv
+                if k in step_keys:
+                    step["__valid__"] = False
+                    j = next_idx
+                    while j < len(lines) and lines[j][0] > key_ind:
+                        j += 1
+                    return j
+                step_keys.add(k)
+                if k == "run":
+                    raw_v_clean = _strip_unquoted_yaml_comment(raw_v)
+                    if raw_v_clean in ("|", "|-", "|+"):
+                        body: list[str] = []
+                        j = next_idx
+                        while j < len(lines) and lines[j][0] > key_ind:
+                            body.append(lines[j][1])
+                            j += 1
+                        step["run_lines"] = body
+                        return j
+                    elif raw_v_clean.startswith(">") or raw_v_clean.startswith("|") or not raw_v_clean:
+                        step["__valid__"] = False
+                        j = next_idx
+                        while j < len(lines) and lines[j][0] > key_ind:
+                            j += 1
+                        return j
+                    else:
+                        if next_idx < len(lines) and lines[next_idx][0] > key_ind:
+                            step["__valid__"] = False
+                            j = next_idx
+                            while j < len(lines) and lines[j][0] > key_ind:
+                                j += 1
+                            return j
+                        step["run_lines"] = [raw_v]
+                        return next_idx
+                elif k == "env":
+                    if raw_v:
+                        step["__valid__"] = False
+                        j = next_idx
+                        while j < len(lines) and lines[j][0] > key_ind:
+                            j += 1
+                        return j
+                    env_map, j = _parse_indented_mapping_block(lines, next_idx, key_ind)
+                    if env_map is None:
+                        step["__valid__"] = False
+                        while j < len(lines) and lines[j][0] > key_ind:
+                            j += 1
+                        return j
+                    step["env"] = env_map
+                    return j
+                elif k == "with":
+                    # `with:` is a mapping on `uses:` steps (and banned on security-gate `run:` steps).
+                    step[k] = _unquote_yaml_scalar(raw_v)
+                    j = next_idx
+                    while j < len(lines) and lines[j][0] > key_ind:
+                        j += 1
+                    return j
+                else:
+                    # Reject indented multiline plain-scalar continuations on `if:`, `shell:`, `lane_id:`, `os:`, etc.
+                    if next_idx < len(lines) and lines[next_idx][0] > key_ind:
+                        step["__valid__"] = False
+                        j = next_idx
+                        while j < len(lines) and lines[j][0] > key_ind:
+                            j += 1
+                        return j
+                    step[k] = _unquote_yaml_scalar(raw_v)
+                    return next_idx
+
+            if pending_kv is not None:
+                i = _record_step_entry(pending_kv[0], pending_kv[1], i)
+
+            while i < len(lines):
+                sub_ind, sub_content = lines[i]
+                if sub_ind <= list_indent:
+                    break
+                if step_key_indent is None:
+                    step_key_indent = sub_ind
+                if sub_ind != step_key_indent:
+                    step["__valid__"] = False
+                    i += 1
+                    continue
+                i = _record_step_entry(sub_ind, sub_content, i + 1)
+
+            steps.append(step)
+        return steps, i
+
+    # Pass 1: Build indentation-preserving line stream while keeping literal `run: |`/`|-`/`|+`
+    # bodies verbatim (preserving `#`-prefixed shell lines and trailing whitespace) AND running
+    # workflow-wide strict YAML subset & continue-on-error guards on every non-literal line.
+    wf_nonblank: list[tuple[int, str]] = []
+    in_literal_run_indent: int | None = None
+    for raw_ln in wf_raw_lines:
+        if not raw_ln.strip():
+            continue
+        try:
+            ind = _indent_of(raw_ln)
+        except ValueError as exc:
+            err(f"REV-03/REV-17 CI GATE VIOLATION: {exc}", ".github/workflows/rust.yml")
+            winapi_violations += 1
+            wf_parse_ok = False
+            continue
+        if in_literal_run_indent is not None:
+            if ind > in_literal_run_indent:
+                # Preserve exact shell line text (including leading `#` and trailing whitespace).
+                wf_nonblank.append((ind, raw_ln[ind:]))
+                continue
+            in_literal_run_indent = None
+
+        content = raw_ln.strip()
+        if content.startswith("#"):
+            continue
+        wf_nonblank.append((ind, content))
+
+        m_seq = re.match(r"^-[ \t]+(.*)$", content)
+        probe = m_seq.group(1) if m_seq else ("" if content == "-" else content)
+        probe_no_expr = re.sub(r"\$\{\{[^{}]*\}\}", "", probe)
+        if probe.startswith("?") or probe.startswith(":"):
+            err(
+                f"REV-03/REV-17 CI GATE VIOLATION: explicit YAML key syntax forbidden in .github/workflows/rust.yml: `{content}`",
+                ".github/workflows/rust.yml",
+            )
+            winapi_violations += 1
+            wf_parse_ok = False
+        if "<<" in probe_no_expr:
+            err(
+                f"REV-03/REV-17 CI GATE VIOLATION: YAML merge key `<<` forbidden in .github/workflows/rust.yml: `{content}`",
+                ".github/workflows/rust.yml",
+            )
+            winapi_violations += 1
+            wf_parse_ok = False
+        if "{" in probe_no_expr or "}" in probe_no_expr:
+            err(
+                f"REV-03/REV-17 CI GATE VIOLATION: YAML flow mapping/brace syntax outside `${{{{ ... }}}}` forbidden in .github/workflows/rust.yml: `{content}`",
+                ".github/workflows/rust.yml",
+            )
+            winapi_violations += 1
+            wf_parse_ok = False
+        if "\\" in probe_no_expr:
+            err(
+                f"REV-03/REV-17 CI GATE VIOLATION: backslash escape outside literal `run:` block forbidden in .github/workflows/rust.yml: `{content}`",
+                ".github/workflows/rust.yml",
+            )
+            winapi_violations += 1
+            wf_parse_ok = False
+        if re.search(r"(?:^|:\s*|[\[,]\s*)!", probe_no_expr):
+            err(
+                f"REV-03/REV-17 CI GATE VIOLATION: YAML tag syntax forbidden in .github/workflows/rust.yml: `{content}`",
+                ".github/workflows/rust.yml",
+            )
+            winapi_violations += 1
+            wf_parse_ok = False
+        if re.search(r"(?:^|:\s*|[\[,]\s*)[&*]\S", probe_no_expr):
+            err(
+                f"REV-03/REV-17 CI GATE VIOLATION: YAML anchor/alias syntax forbidden in .github/workflows/rust.yml: `{content}`",
+                ".github/workflows/rust.yml",
+            )
+            winapi_violations += 1
+            wf_parse_ok = False
+        kv = _split_yaml_kv(probe)
+        if kv is not None:
+            k, v = kv
+            if k == "run" and _strip_unquoted_yaml_comment(v) in ("|", "|-", "|+"):
+                in_literal_run_indent = ind + (len(content) - len(probe))
+            if k.lower() == "continue-on-error":
+                if _unquote_yaml_scalar(v).lower() != "false":
+                    err(
+                        f"REV-03/REV-17 CI GATE VIOLATION: .github/workflows/rust.yml must not declare non-false "
+                        f"`{content}` at workflow, job, or step scope",
+                        ".github/workflows/rust.yml",
+                    )
+                    winapi_violations += 1
+
+    # Structured parse of top-level keys (strict allowlist) and `jobs:` map.
+    ALLOWED_TOP_KEYS = {"name", "on", "permissions", "concurrency", "env", "jobs"}
+    ALLOWED_TOP_ENV_KEYS = {"CARGO_TERM_COLOR"}
+    seen_top_keys: set[str] = set()
+    jobs_map: dict[str, dict[str, object]] = {}
+    if wf_parse_ok:
+        idx = 0
+        while idx < len(wf_nonblank):
+            ind, content = wf_nonblank[idx]
+            if ind != 0:
+                err(
+                    f"REV-03/REV-17 CI GATE VIOLATION: unexpected indented line at top level in .github/workflows/rust.yml: `{content}`",
+                    ".github/workflows/rust.yml",
+                )
+                winapi_violations += 1
+                wf_parse_ok = False
+                break
+            kv = _split_yaml_kv(content)
+            if kv is None:
+                err(
+                    f"REV-03/REV-17 CI GATE VIOLATION: unrecognized top-level YAML line in .github/workflows/rust.yml: `{content}`",
+                    ".github/workflows/rust.yml",
+                )
+                winapi_violations += 1
+                wf_parse_ok = False
+                idx += 1
+                continue
+            top_k, top_v = kv
+            if top_k in seen_top_keys or top_k not in ALLOWED_TOP_KEYS:
+                err(
+                    f"REV-03/REV-17 CI GATE VIOLATION: forbidden or duplicate top-level key `{top_k}` in .github/workflows/rust.yml",
+                    ".github/workflows/rust.yml",
+                )
+                winapi_violations += 1
+                wf_parse_ok = False
+                idx += 1
+                while idx < len(wf_nonblank) and wf_nonblank[idx][0] > 0:
+                    idx += 1
+                continue
+            seen_top_keys.add(top_k)
+            if top_k == "env":
+                if top_v:
+                    err(
+                        "REV-03/REV-17 CI GATE VIOLATION: top-level `env:` must be a block mapping",
+                        ".github/workflows/rust.yml",
+                    )
+                    winapi_violations += 1
+                    wf_parse_ok = False
+                top_env, idx = _parse_indented_mapping_block(wf_nonblank, idx + 1, 0)
+                if top_env is None or not set(top_env.keys()).issubset(ALLOWED_TOP_ENV_KEYS):
+                    err(
+                        f"REV-03/REV-17 CI GATE VIOLATION: unauthorized workflow-level `env:` keys in .github/workflows/rust.yml "
+                        f"(allowed {sorted(ALLOWED_TOP_ENV_KEYS)}, found {sorted(top_env.keys()) if isinstance(top_env, dict) else 'invalid'})",
+                        ".github/workflows/rust.yml",
+                    )
+                    winapi_violations += 1
+                    wf_parse_ok = False
+                    while idx < len(wf_nonblank) and wf_nonblank[idx][0] > 0:
+                        idx += 1
+                continue
+            if top_k != "jobs":
+                idx += 1
+                while idx < len(wf_nonblank) and wf_nonblank[idx][0] > 0:
+                    idx += 1
+                continue
+            idx += 1
+            job_indent: int | None = None
+            while idx < len(wf_nonblank) and wf_nonblank[idx][0] > 0:
+                j_ind, j_content = wf_nonblank[idx]
+                if job_indent is None:
+                    job_indent = j_ind
+                if j_ind != job_indent:
+                    err(
+                        f"REV-03/REV-17 CI GATE VIOLATION: unexpected indentation under `jobs:` in .github/workflows/rust.yml: `{j_content}`",
+                        ".github/workflows/rust.yml",
+                    )
+                    winapi_violations += 1
+                    wf_parse_ok = False
+                    break
+                j_kv = _split_yaml_kv(j_content)
+                if j_kv is None:
+                    wf_parse_ok = False
+                    idx += 1
+                    continue
+                job_id, _ = j_kv
+                if job_id in jobs_map:
+                    err(
+                        f"REV-03/REV-17 CI GATE VIOLATION: duplicate job `{job_id}` in .github/workflows/rust.yml",
+                        ".github/workflows/rust.yml",
+                    )
+                    winapi_violations += 1
+                    wf_parse_ok = False
+                job_info: dict[str, object] = {
+                    "props": set(),
+                    "runs_on": "",
+                    "strategy_lines": [],
+                    "steps": [],
+                    "steps_valid": True,
+                }
+                jobs_map[job_id] = job_info
+                idx += 1
+                prop_indent: int | None = None
+                seen_job_props: set[str] = job_info["props"]  # type: ignore[assignment]
+                while idx < len(wf_nonblank) and wf_nonblank[idx][0] > job_indent:
+                    p_ind, p_content = wf_nonblank[idx]
+                    if prop_indent is None:
+                        prop_indent = p_ind
+                    if p_ind != prop_indent:
+                        job_info["steps_valid"] = False
+                        idx += 1
+                        continue
+                    p_kv = _split_yaml_kv(p_content)
+                    if p_kv is None:
+                        job_info["steps_valid"] = False
+                        idx += 1
+                        while idx < len(wf_nonblank) and wf_nonblank[idx][0] > prop_indent:
+                            idx += 1
+                        continue
+                    pk, pv = p_kv
+                    if pk in seen_job_props:
+                        job_info["steps_valid"] = False
+                    seen_job_props.add(pk)
+                    if pk == "runs-on":
+                        idx += 1
+                        if idx < len(wf_nonblank) and wf_nonblank[idx][0] > prop_indent:
+                            job_info["steps_valid"] = False
+                            while idx < len(wf_nonblank) and wf_nonblank[idx][0] > prop_indent:
+                                idx += 1
+                        else:
+                            job_info["runs_on"] = _unquote_yaml_scalar(pv)
+                    elif pk == "strategy":
+                        strat_lines: list[tuple[int, str]] = []
+                        idx += 1
+                        while idx < len(wf_nonblank) and wf_nonblank[idx][0] > prop_indent:
+                            strat_lines.append(wf_nonblank[idx])
+                            idx += 1
+                        job_info["strategy_lines"] = strat_lines
+                    elif pk == "steps":
+                        parsed_steps, idx = _parse_steps_list(wf_nonblank, idx + 1, prop_indent)
+                        if parsed_steps is None:
+                            job_info["steps_valid"] = False
+                            while idx < len(wf_nonblank) and wf_nonblank[idx][0] > prop_indent:
+                                idx += 1
+                        else:
+                            job_info["steps"] = parsed_steps
+                    else:
+                        idx += 1
+                        while idx < len(wf_nonblank) and wf_nonblank[idx][0] > prop_indent:
+                            idx += 1
+
+    def _run_lines_to_commands(step: dict) -> list[str] | None:
+        """Convert validated literal/single-line `run` lines to POSIX shell commands fail-closed."""
+        raw_lines = step.get("run_lines")
+        if not isinstance(raw_lines, list) or not raw_lines:
+            return None
+        for ln in raw_lines:
+            # Forbid `#`-prefixed lines (preventing `\`+`\n`+`#|| exit 0` POSIX splice bypasses).
+            if ln.lstrip().startswith("#"):
+                return None
+            # Forbid trailing whitespace after `\` (POSIX escapes space instead of continuing line).
+            if re.search(r"\\[ \t]+$", ln):
+                return None
+            # Forbid mid-token `\` continuation without preceding whitespace (e.g. `-F\` / `--head-sha\`).
+            if ln.endswith("\\") and not re.search(r"[ \t]\\$", ln):
+                return None
+        joined = re.sub(r"[ \t]+\\\n[ \t]*", " ", "\n".join(raw_lines))
+        return [ln.strip() for ln in joined.split("\n") if ln.strip()]
+
+    def _matrix_includes_windows_lane(strat_lines: list[tuple[int, str]]) -> bool:
+        """Structurally parse `strategy -> matrix -> include` by exact indentation (no flat scanning, no exclude/decoy keys)."""
+        if not strat_lines:
+            return False
+        strat_child_indent = strat_lines[0][0]
+        seen_strat_keys: set[str] = set()
+        matrix_lines: list[tuple[int, str]] | None = None
+        i = 0
+        while i < len(strat_lines):
+            ind_s, content_s = strat_lines[i]
+            if ind_s != strat_child_indent:
+                return False
+            kv_s = _split_yaml_kv(content_s)
+            if kv_s is None:
+                return False
+            sk, sv = kv_s
+            if sk in seen_strat_keys or sk not in ("fail-fast", "max-parallel", "matrix"):
+                return False
+            seen_strat_keys.add(sk)
+            i += 1
+            if sk == "matrix":
+                if sv:
+                    return False
+                m_lines: list[tuple[int, str]] = []
+                while i < len(strat_lines) and strat_lines[i][0] > strat_child_indent:
+                    m_lines.append(strat_lines[i])
+                    i += 1
+                matrix_lines = m_lines
+            else:
+                if i < len(strat_lines) and strat_lines[i][0] > strat_child_indent:
+                    return False
+
+        if not matrix_lines:
+            return False
+        matrix_child_indent = matrix_lines[0][0]
+        seen_matrix_keys: set[str] = set()
+        found_windows = False
+        j = 0
+        while j < len(matrix_lines):
+            ind_m, content_m = matrix_lines[j]
+            if ind_m != matrix_child_indent:
+                return False
+            kv_m = _split_yaml_kv(content_m)
+            if kv_m is None:
+                return False
+            mk, mv = kv_m
+            # Allow strictly `include` at matrix direct-child indent (forbids `exclude`, decoy dimensions, duplicate keys).
+            if mk in seen_matrix_keys or mk != "include" or mv:
+                return False
+            seen_matrix_keys.add(mk)
+            items, j = _parse_steps_list(matrix_lines, j + 1, matrix_child_indent)
+            if not items:
+                return False
+            for item in items:
+                if item.get("__valid__") is not True:
+                    return False
+                ikeys: set[str] = item["__keys__"]
+                if not ikeys.issubset({"lane_id", "os", "python"}):
+                    return False
+                if (
+                    item.get("lane_id") == "windows-x86_64"
+                    and isinstance(item.get("os"), str)
+                    and str(item.get("os")).startswith("windows-")
+                ):
+                    found_windows = True
+        return found_windows
+
+    # Scoped check 1: REV-03 Windows Clippy step strictly inside `jobs.artifact_security_matrix`.
+    ALLOWED_MATRIX_JOB_PROPS = {"name", "runs-on", "permissions", "timeout-minutes", "strategy", "steps"}
+    matrix_job = jobs_map.get("artifact_security_matrix")
+    has_win_clippy_step = False
+    if (
+        wf_parse_ok
+        and isinstance(matrix_job, dict)
+        and matrix_job.get("steps_valid") is True
+        and all(step.get("__valid__") is True for step in matrix_job.get("steps", []))  # type: ignore[union-attr]
+        and isinstance(matrix_job.get("props"), set)
+        and matrix_job["props"].issubset(ALLOWED_MATRIX_JOB_PROPS)  # type: ignore[union-attr]
+        and matrix_job.get("runs_on") == "${{ matrix.os }}"
+        and _matrix_includes_windows_lane(matrix_job.get("strategy_lines", []))  # type: ignore[arg-type]
+    ):
+        for step in matrix_job.get("steps", []):  # type: ignore[union-attr]
+            if step.get("__valid__") is not True:
+                continue
+            skeys: set[str] = step["__keys__"]
+            if not skeys.issubset({"name", "if", "shell", "run", "continue-on-error"}):
+                continue
+            if step.get("if") != "matrix.lane_id == 'windows-x86_64'":
+                continue
+            if step.get("shell") not in (None, "bash"):
+                continue
+            if step.get("continue-on-error") not in (None, "false"):
+                continue
+            cmds = _run_lines_to_commands(step)
+            if cmds == [REQUIRED_WIN_CLIPPY_ARGS]:
+                has_win_clippy_step = True
+                break
+    if not has_win_clippy_step:
+        err(
+            "REV-03 WINAPI_UTIL CONFINEMENT VIOLATION: .github/workflows/rust.yml `jobs.artifact_security_matrix` "
+            "(with active windows-x86_64 matrix include and zero job `if:`/`defaults:`/`env:`/`continue-on-error`) must run "
+            "an active blocking Windows cargo clippy step on swarm-torch with "
+            "`-F clippy::disallowed_types -F clippy::disallowed_methods`",
+            ".github/workflows/rust.yml",
+        )
+        winapi_violations += 1
+
+    # Scoped check 2: REV-17 PR Exemption gate strictly inside `jobs.supply_chain`.
+    def _is_valid_rev17_pr_step(step: dict) -> bool:
+        if step.get("__valid__") is not True:
+            return False
+        skeys: set[str] = step["__keys__"]
+        if not skeys.issubset({"name", "if", "shell", "env", "run", "continue-on-error"}):
+            return False
+        if step.get("if") != "github.event_name == 'pull_request'":
+            return False
+        if step.get("shell") not in (None, "bash"):
+            return False
+        if step.get("continue-on-error") not in (None, "false"):
+            return False
+        env_map = step.get("env")
+        if not isinstance(env_map, dict) or not set(env_map.keys()).issubset({"PR_BASE_SHA", "BASE_REF"}):
+            return False
+        if env_map.get("PR_BASE_SHA") != "${{ github.event.pull_request.base.sha }}":
+            return False
+        cmds = _run_lines_to_commands(step)
+        if cmds is None:
+            return False
+        if cmds and cmds[0] == "set -euo pipefail":
+            cmds = cmds[1:]
+        if len(cmds) != 1:
+            return False
+        cmd = cmds[0]
+        if re.search(r"[|;&<>()`]", cmd):
+            return False
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            return False
+        if len(argv) < 2 or argv[0] not in ("python3", "python") or argv[1] != ".github/scripts/check_pr_exemption_diff.py":
+            return False
+        opts: dict[str, str] = {}
+        k_idx = 2
+        while k_idx < len(argv):
+            tok = argv[k_idx]
+            if not tok.startswith("--"):
+                return False
+            if "=" in tok:
+                flag, val = tok.split("=", 1)
+                k_idx += 1
+            else:
+                if k_idx + 1 >= len(argv):
+                    return False
+                flag, val = tok, argv[k_idx + 1]
+                k_idx += 2
+            if flag in opts:
+                return False
+            opts[flag] = val
+        if not set(opts.keys()).issubset({"--base-sha", "--head-sha", "--base-ref"}):
+            return False
+        if opts.get("--base-sha") != "${PR_BASE_SHA}" or opts.get("--head-sha") != "HEAD":
+            return False
+        if "--base-ref" in opts:
+            if opts["--base-ref"] != "${BASE_REF}" or env_map.get("BASE_REF") != "${{ github.base_ref }}":
+                return False
+        return True
+
+    ALLOWED_SUPPLY_CHAIN_JOB_PROPS = {"name", "runs-on", "permissions", "timeout-minutes", "steps"}
+    sc_job = jobs_map.get("supply_chain")
+    has_rev17_pr_step = False
+    if (
+        wf_parse_ok
+        and isinstance(sc_job, dict)
+        and sc_job.get("steps_valid") is True
+        and all(step.get("__valid__") is True for step in sc_job.get("steps", []))  # type: ignore[union-attr]
+        and isinstance(sc_job.get("props"), set)
+        and sc_job["props"].issubset(ALLOWED_SUPPLY_CHAIN_JOB_PROPS)  # type: ignore[union-attr]
+    ):
+        has_rev17_pr_step = any(_is_valid_rev17_pr_step(step) for step in sc_job.get("steps", []))  # type: ignore[union-attr]
+    if not has_rev17_pr_step:
+        err(
+            "REV-17 PR EXEMPTION GATE VIOLATION: .github/workflows/rust.yml `jobs.supply_chain` "
+            "(with zero job `if:`/`defaults:`/`env:`/`continue-on-error`) must run an active, blocking "
+            "`if: github.event_name == 'pull_request'` step binding `PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}` "
+            "whose sole literal/single-line run command (after optional `set -euo pipefail`) directly invokes "
+            "`python3 .github/scripts/check_pr_exemption_diff.py` with unique `--base-sha \"${PR_BASE_SHA}\"` and "
+            "`--head-sha \"HEAD\"`, zero `defaults:`/`working-directory:`/`continue-on-error` overrides, and zero shell masking",
+            ".github/workflows/rust.yml",
+        )
+
+if winapi_violations == 0 and clippy_cfg_path.is_file() and not extra_clippy_cfgs:
+    print(
+        f"ok   REV-03 winapi-util confinement verified across clippy.toml, Windows CI clippy step, {len(rs_files)} .rs file(s), and {len(cargo_manifests)} Cargo.toml manifest(s)"
+    )
 
 sys.exit(1 if errors else 0)
 PYEOF

@@ -46,10 +46,11 @@ use swarm_torch_core::observe::RunId;
 
 use super::bundle::{ManifestV1, RunArtifactBundle};
 use super::io::{
-    append_ndjson_with_policy, decode_hex_exact, hex_lower, open_regular_no_symlink,
-    parse_ndjson_slice_bounded, read_bytes_bounded, DurabilityPolicyV1, MAX_NDJSON_LINES,
+    append_ndjson_confined, decode_hex_exact, hex_lower, open_confined_regular_read,
+    parse_ndjson_slice_bounded, read_bytes_bounded_from_file, DurabilityPolicyV1, MAX_NDJSON_LINES,
     MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES,
 };
+use super::lock::BundleWriteCap;
 
 /// Canonical relative path of the durable DP release ledger inside a run bundle.
 pub const DP_LEDGER_REL_PATH: &str = "dp/ledger.ndjson";
@@ -1537,15 +1538,15 @@ pub fn parse_and_validate_dp_ledger_slice(bytes: &[u8]) -> io::Result<Vec<DpLedg
 ///
 /// Returns an empty [`ValidatedDpLedgerV2`] when no ledger exists yet; fails closed on symlinks.
 pub fn read_validated_dp_ledger_v2(run_dir: &Path) -> io::Result<ValidatedDpLedgerV2> {
-    let path = run_dir.join(DP_LEDGER_REL_PATH);
-    match open_regular_no_symlink(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(ValidatedDpLedgerV2::empty());
-        }
-        Err(e) => return Err(e),
-    }
-    let bytes = read_bytes_bounded(&path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let (file, meta_len, path) =
+        match open_confined_regular_read(run_dir, Path::new(DP_LEDGER_REL_PATH), None) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(ValidatedDpLedgerV2::empty());
+            }
+            Err(e) => return Err(e),
+        };
+    let bytes = read_bytes_bounded_from_file(file, meta_len, &path, MAX_SINGLE_ARTIFACT_BYTES)?;
     parse_and_validate_dp_ledger_v2_slice(&bytes)
 }
 
@@ -1557,7 +1558,7 @@ pub fn read_dp_ledger_entries_v2(run_dir: &Path) -> io::Result<Vec<DpLedgerEntry
     if validated.replay_mode == DpLedgerReplayModeV1::LegacyV1ReadOnlyCompat {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "dp/ledger.ndjson is legacy v1; migrate with migrate_legacy_v1_dp_ledger_to_v2 first",
+            "dp/ledger.ndjson is legacy v1; migrate it into a new run with RunArtifactSink::migrate_legacy_v1_dp_ledger first",
         ));
     }
     Ok(validated.entries_v2)
@@ -1689,17 +1690,20 @@ pub fn migrate_legacy_v1_dp_ledger_to_v2(
 }
 
 /// Durably append a native [`DpLedgerEntryV2`] pre-release DP debit record to
-/// `run_dir/dp/ledger.ndjson` (`sync_all()` + parent dir sync).
+/// `run_dir/dp/ledger.ndjson` (`sync_all()` + parent dir sync) under a verified [`BundleWriteCap`]
+/// (`REV-01`, `REV-16`).
 ///
 /// - Rejects unsupported `schema_version` or `numerical_contract_version` before idempotency scan.
 /// - If `entry.receipt_id` or `entry.attempt_id` already exists:
 ///   - Returns `Ok(false)` idempotently iff EVERY canonical field matches bit-for-bit.
 ///   - Fails closed with `InvalidData` on ANY conflicting payload field (Amendment C Case 8).
 /// - Validates bit-exact `StepUpper_v -> AddUpper_v -> ConvertUpper_v` transition before syncing.
-pub fn append_dp_release_record_v2_durable(
+pub(crate) fn append_dp_release_record_v2_durable(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     entry: &DpLedgerEntryV2,
 ) -> io::Result<bool> {
+    cap.verify_target(run_dir)?;
     if entry.schema_version != DP_LEDGER_SCHEMA_V2 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1711,7 +1715,6 @@ pub fn append_dp_release_record_v2_durable(
     }
     let _ = entry.profile_identity.validate_and_decode()?;
 
-    let ledger_path = run_dir.join(DP_LEDGER_REL_PATH);
     let existing = read_validated_dp_ledger_v2(run_dir)?;
     if existing.replay_mode == DpLedgerReplayModeV1::LegacyV1ReadOnlyCompat {
         return Err(io::Error::new(
@@ -1755,67 +1758,12 @@ pub fn append_dp_release_record_v2_durable(
         None => [0.0f64; RDP_GRID_LEN],
     };
     validate_single_v2_entry_against_prev(&prev_cum, existing.entries_v2.last(), entry)?;
-    append_ndjson_with_policy(&ledger_path, entry, DurabilityPolicyV1::SyncEachAppend)?;
-    Ok(true)
-}
-
-/// Legacy V1 append entrypoint retained strictly for backwards compatibility (`append_dp_release_record_v2_durable`
-/// is the canonical writer). Fails closed if the target ledger already contains native V2 entries.
-#[deprecated(
-    note = "legacy v1 ledger write; use append_dp_release_record_v2_durable for native bit-exact V2 entries"
-)]
-pub fn append_dp_release_record_durable(
-    run_dir: &Path,
-    entry: &DpLedgerEntryV1,
-) -> io::Result<bool> {
-    validate_single_legacy_v1_entry(entry).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid or unsupported legacy DpLedgerEntryV1 payload: {e}"),
-        )
-    })?;
-    let ledger_path = run_dir.join(DP_LEDGER_REL_PATH);
-    let existing = read_validated_dp_ledger_v2(run_dir)?;
-    if !existing.entries_v2.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cannot append legacy v1 entry onto native v2 dp/ledger.ndjson",
-        ));
-    }
-    if let Some(prev) = existing
-        .entries_v1_view
-        .iter()
-        .find(|e| e.receipt_id == entry.receipt_id)
-    {
-        let orders_match = prev.cumulative_rdp_orders.len() == entry.cumulative_rdp_orders.len()
-            && prev
-                .cumulative_rdp_orders
-                .iter()
-                .zip(entry.cumulative_rdp_orders.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits());
-        if prev.round_id != entry.round_id
-            || prev.committed_rounds != entry.committed_rounds
-            || prev.parent_digest_hex != entry.parent_digest_hex
-            || prev.guarantees_differential_privacy != entry.guarantees_differential_privacy
-            || prev.accounting_classification != entry.accounting_classification
-            || prev.unit != entry.unit
-            || prev.adjacency != entry.adjacency
-            || prev.conversion_formula != entry.conversion_formula
-            || prev.target_delta.to_bits() != entry.target_delta.to_bits()
-            || prev.subsampling_rate_q.to_bits() != entry.subsampling_rate_q.to_bits()
-            || prev.clipping_radius_tau.to_bits() != entry.clipping_radius_tau.to_bits()
-            || prev.noise_multiplier.to_bits() != entry.noise_multiplier.to_bits()
-            || !orders_match
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "conflicting duplicate receipt_id in legacy dp/ledger.ndjson",
-            ));
-        }
-        return Ok(false);
-    }
-    validate_legacy_v1_transition(existing.entries_v1_view.last(), entry)?;
-    append_ndjson_with_policy(&ledger_path, entry, DurabilityPolicyV1::SyncEachAppend)?;
+    append_ndjson_confined(
+        run_dir,
+        Path::new(DP_LEDGER_REL_PATH),
+        entry,
+        DurabilityPolicyV1::SyncEachAppend,
+    )?;
     Ok(true)
 }
 
@@ -1877,9 +1825,11 @@ fn build_native_v2_entry(
 }
 
 /// Preview, durably debit in `dp/ledger.ndjson` (native [`DpLedgerEntryV2`]), and advance
-/// `accountant` BEFORE releasing a model update or checkpoint (`ADR-0023` §4.2, `Wave 17B-2`).
+/// `accountant` BEFORE releasing a model update or checkpoint (`ADR-0023` §4.2, `Wave 17B-2`,
+/// `REV-01`, `REV-16`).
 #[allow(clippy::too_many_arguments)]
-pub fn pre_release_debit_dp_accountant(
+pub(crate) fn pre_release_debit_dp_accountant(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     run_id: RunId,
     round_id: u64,
@@ -1889,6 +1839,7 @@ pub fn pre_release_debit_dp_accountant(
     subsampling_rate_q: f64,
     ts_unix_ns: u64,
 ) -> Result<(bool, DpLedgerEntryV2), CryptoErrorOrIo> {
+    cap.verify_target(run_dir).map_err(CryptoErrorOrIo::Io)?;
     let profile = *accountant.profile();
     if profile.classification
         != PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly
@@ -1924,7 +1875,7 @@ pub fn pre_release_debit_dp_accountant(
     .map_err(CryptoErrorOrIo::Crypto)?;
 
     let newly_appended =
-        append_dp_release_record_v2_durable(run_dir, &entry).map_err(map_ledger_io_err)?;
+        append_dp_release_record_v2_durable(cap, run_dir, &entry).map_err(map_ledger_io_err)?;
 
     // Advance in-memory accountant only after durable disk sync succeeds.
     accountant
@@ -1937,11 +1888,12 @@ pub fn pre_release_debit_dp_accountant(
 /// Preview, durably debit in `dp/ledger.ndjson` (native [`DpLedgerEntryV2`] with
 /// `guarantees_differential_privacy = true`), and advance a certified [`RdpAccountantV1`] using
 /// a sealed [`VerifiedDpMechanismRoundV1`] proof BEFORE releasing a sanitized checkpoint
-/// (`ADR-0023` §4.2, `ST-02`, `Wave 16B`, `Wave 17B-2`).
+/// (`ADR-0023` §4.2, `ST-02`, `Wave 16B`, `Wave 17B-2`, `REV-01`, `REV-16`).
 ///
 /// Never writes `sampled_cohort_digest_sha256`, `participant_count`, or `clipped_count` to disk.
 #[allow(clippy::too_many_arguments)]
-pub fn pre_release_debit_verified_dp_accountant(
+pub(crate) fn pre_release_debit_verified_dp_accountant(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     run_id: RunId,
     round_id: u64,
@@ -1950,6 +1902,7 @@ pub fn pre_release_debit_verified_dp_accountant(
     proof: &VerifiedDpMechanismRoundV1,
     ts_unix_ns: u64,
 ) -> Result<(bool, DpLedgerEntryV2), CryptoErrorOrIo> {
+    cap.verify_target(run_dir).map_err(CryptoErrorOrIo::Io)?;
     let profile = *accountant.profile();
     if profile.classification != PrivacyAccountingClassificationV1::VerifiedMechanismProtected
         || profile.unit != DpUnitV1::ClientLevel
@@ -1998,7 +1951,7 @@ pub fn pre_release_debit_verified_dp_accountant(
     .map_err(CryptoErrorOrIo::Crypto)?;
 
     let newly_appended =
-        append_dp_release_record_v2_durable(run_dir, &entry).map_err(map_ledger_io_err)?;
+        append_dp_release_record_v2_durable(cap, run_dir, &entry).map_err(map_ledger_io_err)?;
 
     // Advance in-memory accountant only after durable disk sync succeeds (avoiding double-advance
     // if an idempotent retry hit an already-synced entry).
@@ -2012,137 +1965,19 @@ pub fn pre_release_debit_verified_dp_accountant(
 }
 
 /// Project an authenticated [`DpDebitAuthorizationV1`] idempotently into the sanitized public
-/// `run_dir/dp/ledger.ndjson` projection (`Amendment D`, `Wave 17B-3`).
+/// `run_dir/dp/ledger.ndjson` projection (`Amendment D`, `Wave 17B-3`, `REV-01`, `REV-16`).
 ///
 /// Validates bit-exact outward-enclosure replay via [`append_dp_release_record_v2_durable`],
 /// returns `Ok(false)` when an identical record for `attempt_id` is already present, and fails
 /// closed on any conflicting duplicate payload.
-pub fn project_dp_debit_authorization_v2_durable(
+pub(crate) fn project_dp_debit_authorization_v2_durable(
+    cap: &BundleWriteCap<'_>,
     run_dir: &Path,
     auth: &DpDebitAuthorizationV1,
     abandoned_override: Option<bool>,
 ) -> io::Result<bool> {
     let entry = auth.to_ledger_entry_v2(abandoned_override);
-    append_dp_release_record_v2_durable(run_dir, &entry)
-}
-
-/// Preview, durably debit in `dp/ledger.ndjson` under an explicit `attempt_id`, mint a completed
-/// [`DpExecutionAttestationV1`], and advance `accountant` (`Amendment D`, `Wave 17B-3`).
-#[allow(clippy::too_many_arguments)]
-pub fn pre_release_debit_verified_dp_accountant_for_attempt(
-    run_dir: &Path,
-    privacy_domain_id_hex: String,
-    run_id: RunId,
-    round_id: u64,
-    attempt_id: String,
-    parent_digest_hex: &str,
-    spend_sequence: u64,
-    accountant: &mut RdpAccountantV1,
-    proof: &VerifiedDpMechanismRoundV1,
-    ts_unix_ns: u64,
-) -> Result<(bool, DpDebitAuthorizationV1, DpExecutionAttestationV1), CryptoErrorOrIo> {
-    let profile = *accountant.profile();
-    if profile.classification != PrivacyAccountingClassificationV1::VerifiedMechanismProtected
-        || profile.unit != DpUnitV1::ClientLevel
-        || !accountant.guarantees_differential_privacy()
-        || !proof.is_production_certified_entropy()
-    {
-        return Err(CryptoErrorOrIo::Crypto(
-            CryptoError::InvalidPrivacyParameter,
-        ));
-    }
-    let parent_digest_bytes =
-        decode_hex_exact::<32>(parent_digest_hex).map_err(CryptoErrorOrIo::Io)?;
-    if proof.run_id_bytes() != run_id.as_bytes()
-        || proof.round_id() != round_id
-        || proof.parent_digest_bytes() != &parent_digest_bytes
-        || proof.profile() != &profile
-    {
-        return Err(CryptoErrorOrIo::Crypto(
-            CryptoError::InvalidPrivacyParameter,
-        ));
-    }
-    let _ = accountant
-        .preview_verified_mechanism_round(proof)
-        .map_err(CryptoErrorOrIo::Crypto)?;
-
-    let auth = DpDebitAuthorizationV1::derive(
-        privacy_domain_id_hex,
-        run_id,
-        round_id,
-        attempt_id.clone(),
-        parent_digest_hex,
-        profile,
-        profile.clipping_radius_tau,
-        proof.subsampling_rate_q(),
-        accountant.cumulative_rdp_orders(),
-        accountant.committed_rounds(),
-        spend_sequence,
-        ts_unix_ns,
-        false,
-    )
-    .map_err(CryptoErrorOrIo::Crypto)?;
-    let attestation = DpExecutionAttestationV1::from_verified_proof(attempt_id, proof)
-        .map_err(CryptoErrorOrIo::Crypto)?;
-    attestation
-        .validate_against_authorization(&auth)
-        .map_err(CryptoErrorOrIo::Crypto)?;
-
-    let newly_appended = project_dp_debit_authorization_v2_durable(run_dir, &auth, Some(false))
-        .map_err(map_ledger_io_err)?;
-    if newly_appended || auth.committed_rounds > accountant.committed_rounds() {
-        accountant
-            .record_verified_mechanism_round(proof)
-            .map_err(CryptoErrorOrIo::Crypto)?;
-    }
-
-    Ok((newly_appended, auth, attestation))
-}
-
-/// Durably record permanent privacy expenditure for a crash-abandoned attempt (`SpentAbandoned`,
-/// `abandoned_attempt = true`) into `run_dir/dp/ledger.ndjson` and advance `accountant`
-/// (`Amendment C` Case 10, `Amendment D`, `Wave 17B-3`).
-#[allow(clippy::too_many_arguments)]
-pub fn pre_release_debit_abandoned_dp_attempt_v2(
-    run_dir: &Path,
-    privacy_domain_id_hex: String,
-    run_id: RunId,
-    round_id: u64,
-    attempt_id: String,
-    parent_digest_hex: &str,
-    spend_sequence: u64,
-    accountant: &mut RdpAccountantV1,
-    subsampling_rate_q: f64,
-    ts_unix_ns: u64,
-) -> Result<(bool, DpDebitAuthorizationV1), CryptoErrorOrIo> {
-    let profile = *accountant.profile();
-    let _ = accountant
-        .preview_clipped_round(profile.clipping_radius_tau, subsampling_rate_q)
-        .map_err(CryptoErrorOrIo::Crypto)?;
-    let auth = DpDebitAuthorizationV1::derive(
-        privacy_domain_id_hex,
-        run_id,
-        round_id,
-        attempt_id,
-        parent_digest_hex,
-        profile,
-        profile.clipping_radius_tau,
-        subsampling_rate_q,
-        accountant.cumulative_rdp_orders(),
-        accountant.committed_rounds(),
-        spend_sequence,
-        ts_unix_ns,
-        true,
-    )
-    .map_err(CryptoErrorOrIo::Crypto)?;
-    let newly_appended = project_dp_debit_authorization_v2_durable(run_dir, &auth, Some(true))
-        .map_err(map_ledger_io_err)?;
-    if newly_appended || auth.committed_rounds > accountant.committed_rounds() {
-        accountant
-            .record_abandoned_attempt_spend_v2(subsampling_rate_q)
-            .map_err(CryptoErrorOrIo::Crypto)?;
-    }
-    Ok((newly_appended, auth))
+    append_dp_release_record_v2_durable(cap, run_dir, &entry)
 }
 
 fn map_ledger_io_err(err: io::Error) -> CryptoErrorOrIo {
@@ -2327,7 +2162,7 @@ pub fn reconstruct_dp_accountant_from_ledger(
     reconstruct_dp_accountant_from_validated(&validated, profile)
 }
 
-/// Error returned by [`pre_release_debit_dp_accountant`] and [`reconstruct_dp_accountant_from_committed_head`].
+/// Error returned by `pre_release_debit_dp_accountant` and [`reconstruct_dp_accountant_from_committed_head`].
 #[derive(Debug)]
 pub enum CryptoErrorOrIo {
     /// Cryptographic / privacy budget error.
@@ -2339,6 +2174,7 @@ pub enum CryptoErrorOrIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::test_support::with_lock;
     use swarm_torch_core::dp::compute_round_rdp_schedule_v1;
     use swarm_torch_core::dp_enclosure::{next_down_f64, next_up_f64};
 
@@ -2674,6 +2510,48 @@ mod tests {
             "slot 3 raises underbounded legacy V1 spend"
         );
 
+        // A new run can start its own ledger from the legacy one, once, through its locked sink.
+        {
+            let base = std::env::temp_dir()
+                .join(format!("swarmtorch_legacy_ledger_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let new_run = |id: u8| {
+                crate::artifacts::RunArtifactSink::create_locked(
+                    &base,
+                    RunId::from_bytes([id; 16]),
+                    Default::default(),
+                    crate::artifacts::LockAcquisitionPolicy::FailFast,
+                )
+                .unwrap()
+            };
+            let migrate = |sink: &crate::artifacts::RunArtifactSink, bytes: &str, ts| {
+                sink.migrate_legacy_v1_dp_ledger(bytes.as_bytes(), profile, ts)
+            };
+            let sink = new_run(1);
+            let dir = sink.bundle().run_dir().to_path_buf();
+            assert_eq!(migrate(&sink, &legacy_ndjson, 9_000).unwrap(), anchor);
+            let saved = read_validated_dp_ledger_v2(&dir).unwrap();
+            assert_eq!(saved.entries_v2, std::slice::from_ref(&anchor));
+            let accountant = reconstruct_dp_accountant_from_validated(&saved, profile).unwrap();
+            assert_eq!(accountant.cumulative_rdp_orders(), &migrated_cum);
+
+            // Repeating it changes nothing; anything else is refused and changes nothing.
+            let before = std::fs::read(dir.join(DP_LEDGER_REL_PATH)).unwrap();
+            assert_eq!(migrate(&sink, &legacy_ndjson, 9_999).unwrap(), anchor);
+            let first_only = format!("{}\n", serde_json::to_string(&e1).unwrap());
+            assert!(migrate(&sink, &first_only, 9_000).is_err());
+            let native = format!("{}\n", serde_json::to_string(&anchor).unwrap());
+            assert!(migrate(&sink, &native, 9_000).is_err());
+            assert_eq!(std::fs::read(dir.join(DP_LEDGER_REL_PATH)).unwrap(), before);
+
+            // A sealed sink cannot start a ledger.
+            let sealed = new_run(2);
+            sealed.seal().unwrap();
+            assert!(migrate(&sealed, &legacy_ndjson, 9_000).is_err());
+            assert!(!sealed.bundle().run_dir().join(DP_LEDGER_REL_PATH).exists());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
         // Migrated anchor validates cleanly and allows subsequent native V2 entry.
         let r3 = build_native_v2_entry(
             profile,
@@ -2947,26 +2825,41 @@ mod tests {
             std::env::temp_dir().join(format!("swarmtorch_dp_ledger_idem_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(append_dp_release_record_v2_durable(&dir, &e1).unwrap());
-        assert!(append_dp_release_record_v2_durable(&dir, &e2).unwrap());
+        assert!(with_lock(&dir, |cap| append_dp_release_record_v2_durable(
+            cap, &dir, &e1
+        ))
+        .unwrap());
+        assert!(with_lock(&dir, |cap| append_dp_release_record_v2_durable(
+            cap, &dir, &e2
+        ))
+        .unwrap());
         // Retry E1 after E2 is idempotent Ok(false).
-        assert!(!append_dp_release_record_v2_durable(&dir, &e1).unwrap());
+        assert!(!with_lock(&dir, |cap| append_dp_release_record_v2_durable(
+            cap, &dir, &e1
+        ))
+        .unwrap());
         // Cross-entry conflict (receipt_id from E1, attempt_id from E2) fails InvalidData.
         let mut cross = e2.clone();
         cross.receipt_id = e1.receipt_id.clone();
         assert_eq!(
-            append_dp_release_record_v2_durable(&dir, &cross)
-                .unwrap_err()
-                .kind(),
+            with_lock(&dir, |cap| append_dp_release_record_v2_durable(
+                cap, &dir, &cross
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         // Finding #3: retry with unsupported schema_version MUST fail Unsupported (not Ok(false))!
         let mut bad_schema_retry = e1.clone();
         bad_schema_retry.schema_version = "swarmtorch.dp_ledger.v99".to_string();
         assert_eq!(
-            append_dp_release_record_v2_durable(&dir, &bad_schema_retry)
-                .unwrap_err()
-                .kind(),
+            with_lock(&dir, |cap| append_dp_release_record_v2_durable(
+                cap,
+                &dir,
+                &bad_schema_retry
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::Unsupported
         );
         // Finding #2: legacy V1 underbounded cumulative_rdp_orders still yields conservative

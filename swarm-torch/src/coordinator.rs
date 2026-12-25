@@ -53,16 +53,12 @@ use swarm_torch_net::gossip::{
 use crate::artifacts::{
     get_verified_cclip_center_v1, get_verified_checkpoint_model,
     get_verified_historical_anchors_v1, get_verified_optimizer_state_snapshot_v1,
-    path_is_present_no_symlink, pre_release_debit_dp_accountant,
-    pre_release_debit_verified_dp_accountant, project_dp_debit_authorization_v2_durable,
-    put_cclip_center_v1, put_checkpoint_model, put_coordinator_resume_state_v2,
-    put_historical_anchors_v1, put_optimizer_state_snapshot_v1, read_committed_head_v1,
-    reconstruct_dp_accountant_from_committed_head, write_committed_head_v1,
-    write_round_resume_state, CheckpointContentDigestV1, CheckpointRecipeKeyV1, CommittedHeadV1,
-    CoordinatorResumeStateV2, CryptoErrorOrIo, DataOpsSession, DpAuthorityBindingModeV1,
-    DpDebitAuthorizationV1, OutputSpec, RestoreModeV1, RoundResumeStateV1, RunArtifactBundle,
-    TrustPolicy, COMMITTED_HEAD_SCHEMA_V1, COORDINATOR_RESUME_STATE_SCHEMA_V2, DP_LEDGER_REL_PATH,
-    ROUND_RESUME_STATE_SCHEMA_V1,
+    path_is_present_confined, read_committed_head_v1,
+    reconstruct_dp_accountant_from_committed_head, CheckpointContentDigestV1,
+    CheckpointRecipeKeyV1, CommittedHeadV1, CoordinatorResumeStateV2, CryptoErrorOrIo,
+    DataOpsSession, DpAuthorityBindingModeV1, DpDebitAuthorizationV1, OutputSpec, RestoreModeV1,
+    RoundResumeStateV1, RunArtifactBundle, TrustPolicy, COMMITTED_HEAD_SCHEMA_V1,
+    COORDINATOR_RESUME_STATE_SCHEMA_V2, DP_LEDGER_REL_PATH, ROUND_RESUME_STATE_SCHEMA_V1,
 };
 use crate::dp_authority::{
     compute_publication_package_digest_hex, DpAttemptAuthorityStoreV1, DpAttemptControllerV1,
@@ -2341,9 +2337,14 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             });
         }
 
-        let run_dir = session.sink().bundle().run_dir().to_path_buf();
+        // Genesis Step 2c/3 must not strip a signature or overflow counters; check before the
+        // first CAS write (`H-03`).
+        session
+            .sink()
+            .preflight_manifest_rewrite(manifest_signer.as_ref(), Some(0))?;
+        session.preflight_coordinator_writes(1, false, 0)?;
         let (genesis_digest, genesis_uri, genesis_bytes) =
-            put_checkpoint_model(&run_dir, &initial_model)?;
+            session.sink().put_checkpoint_model(&initial_model)?;
         let genesis_recipe_key = CheckpointRecipeKeyV1::genesis(run_id);
         let genesis_asset_key = "checkpoint://round/0".to_string();
 
@@ -2386,8 +2387,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         historical_digests.insert(0, genesis_digest);
         let mut historical_anchors = BTreeMap::new();
         historical_anchors.insert(0, initial_model.parameters().to_vec());
-        let (anchors_digest, anchors_uri, anchors_bytes) =
-            put_historical_anchors_v1(&run_dir, &historical_anchors)?;
+        let (anchors_digest, anchors_uri, anchors_bytes) = session
+            .sink()
+            .put_historical_anchors_v1(&historical_anchors)?;
 
         let swarm_instance_id = default_swarm_instance_id(run_id);
         let coordinator_peer_id = default_coordinator_peer_id(run_id);
@@ -2431,7 +2433,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             committed_unix_nanos: ts_unix_nanos,
         };
         let (_resume_v2_digest, resume_v2_uri, _resume_v2_bytes) =
-            put_coordinator_resume_state_v2(&run_dir, &resume_v2)?;
+            session.sink().put_coordinator_resume_state_v2(&resume_v2)?;
 
         let (_manifest, manifest_sha256) = session
             .sink()
@@ -2445,7 +2447,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             resume_state_cas_uri: resume_v2_uri,
             committed_unix_nanos: ts_unix_nanos,
         };
-        write_committed_head_v1(&run_dir, &head)?;
+        session.sink().write_committed_head_v1(&head)?;
 
         let resume_state = RoundResumeStateV1 {
             schema_version: ROUND_RESUME_STATE_SCHEMA_V1,
@@ -2459,7 +2461,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             parameter_count: initial_model.num_parameters(),
             committed_unix_nanos: ts_unix_nanos,
         };
-        write_round_resume_state(&run_dir, &resume_state)?;
+        session.sink().write_round_resume_state(&resume_state)?;
 
         let replay = Self::build_replay_protection(&config, 0);
         let coordinator_instance_token =
@@ -2548,7 +2550,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             || resume_v2.dp_authority_binding_mode
                 == DpAuthorityBindingModeV1::PrivateAuthorityBound
             || dp_ledger_in_manifest
-            || path_is_present_no_symlink(&run_dir.join(DP_LEDGER_REL_PATH))?
+            || path_is_present_confined(run_dir, std::path::Path::new(DP_LEDGER_REL_PATH))?
         {
             return Err(RoundError::ResumeStateMismatch(
                 "restore_weights_only cannot reset dp_accountant on a run with DP budget history; start a fresh run_id bundle or use resume_exact_training_state".to_string(),
@@ -2810,7 +2812,8 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .entries
             .iter()
             .any(|e| e.path == DP_LEDGER_REL_PATH);
-        let dp_ledger_on_disk = path_is_present_no_symlink(&run_dir.join(DP_LEDGER_REL_PATH))?;
+        let dp_ledger_on_disk =
+            path_is_present_confined(run_dir, std::path::Path::new(DP_LEDGER_REL_PATH))?;
         let (restored_dp_accountant, restored_dp_certified_q) = match resume_v2.dp_profile {
             Some(profile) => {
                 if let Some((exp_prof, exp_q)) = expected_dp_profile {
@@ -4358,6 +4361,8 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 generation: self.coordinator_generation,
             },
         )?;
+        // Before the certified-DP debit projection below, the first durable effect (`H-03`).
+        self.preflight_round_manifest(session, Some(next_generation), true, fitness.is_some())?;
 
         let mut admitted_peers = Vec::with_capacity(self.admitted.len());
         let mut frozen_raw_inputs = BTreeMap::new();
@@ -4465,8 +4470,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                     false,
                 )
                 .map_err(RoundError::PrivacyBudget)?;
-                let run_dir = session.sink().bundle().run_dir();
-                let _ = project_dp_debit_authorization_v2_durable(run_dir, &pre_auth, Some(false))
+                let _ = session
+                    .sink()
+                    .project_dp_debit_authorization_v2_durable(&pre_auth, Some(false))
                     .map_err(|err| {
                         if err.kind() == io::ErrorKind::Unsupported {
                             RoundError::PrivacyBudget(
@@ -4631,6 +4637,33 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         Ok(())
     }
 
+    /// Fail closed, before any durable round effect (DP debit or projection, CAS writes, DataOps,
+    /// telemetry), if either:
+    /// - Step 3's manifest finalize would strip a signature (an unsigned coordinator must not
+    ///   commit over a signed active, `committed_head.json`-pinned, or target archived generation
+    ///   manifest), OR
+    /// - Step 2c's DataOps materialization / telemetry writes would trigger an unsigned
+    ///   policy-driven manifest refresh (`Always` / `IntervalN`) on a signed bundle or overflow
+    ///   session/sink counters (`H-03`).
+    fn preflight_round_manifest(
+        &self,
+        session: &DataOpsSession,
+        generation: Option<u64>,
+        emit_standard_telemetry: bool,
+        has_fitness: bool,
+    ) -> Result<(), RoundError> {
+        session
+            .sink()
+            .preflight_manifest_rewrite(self.manifest_signer.as_ref(), generation)?;
+        let telemetry_writes = if emit_standard_telemetry {
+            2 + u64::from(has_fitness)
+        } else {
+            0
+        };
+        session.preflight_coordinator_writes(3, true, telemetry_writes)?;
+        Ok(())
+    }
+
     fn commit_round_plan_v1(
         &mut self,
         plan: StagedRoundCommit<M>,
@@ -4648,15 +4681,18 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         } else {
             self.dp_authority_binding_mode
         };
-        let run_dir = session.sink().bundle().run_dir().to_path_buf();
+        self.preflight_round_manifest(
+            session,
+            Some(plan.next_generation),
+            plan.emit_standard_telemetry,
+            plan.fitness_score.is_some(),
+        )?;
 
         // Step 2a: Pre-release DP debit if enabled (permanently recorded once debited).
         if let Some(ref domain_auths) = plan.dp_pre_debited_domain_auths {
-            crate::dp_authority::project_ordered_domain_authorizations_v2(
-                &run_dir,
-                domain_auths,
-                None,
-            )?;
+            session
+                .sink()
+                .project_ordered_domain_authorizations_v2(domain_auths, None)?;
             if let (Some(acc), Some(last_auth)) = (self.dp_accountant.as_mut(), domain_auths.last())
             {
                 if acc.committed_rounds() < last_auth.committed_rounds {
@@ -4685,12 +4721,12 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
 
         // Step 2b: Write all immutable CAS dependencies via write-once CAS blobs.
         let (content_digest, blob_uri, blob_bytes) =
-            put_checkpoint_model(&run_dir, &plan.candidate_model)?;
+            session.sink().put_checkpoint_model(&plan.candidate_model)?;
 
         let (optimizer_state_digest, optimizer_state_cas_uri, optimizer_state_bytes) =
             match plan.optimizer_snapshot.as_ref() {
                 Some(snap) => {
-                    let (d, u, b) = put_optimizer_state_snapshot_v1(&run_dir, snap)?;
+                    let (d, u, b) = session.sink().put_optimizer_state_snapshot_v1(snap)?;
                     (Some(d), Some(u), Some(b))
                 }
                 None => (None, None, None),
@@ -4698,13 +4734,15 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
         let (cclip_center_digest, cclip_center_cas_uri, cclip_center_bytes) =
             match plan.next_cclip_center.as_deref() {
                 Some(center) => {
-                    let (d, u, b) = put_cclip_center_v1(&run_dir, center)?;
+                    let (d, u, b) = session.sink().put_cclip_center_v1(center)?;
                     (Some(d), Some(u), Some(b))
                 }
                 None => (None, None, None),
             };
         let (historical_anchors_digest, historical_anchors_cas_uri, historical_anchors_bytes) =
-            put_historical_anchors_v1(&run_dir, &plan.next_historical_anchors)?;
+            session
+                .sink()
+                .put_historical_anchors_v1(&plan.next_historical_anchors)?;
 
         let round_node = NodeV1 {
             node_key: plan.node_key.clone(),
@@ -4797,7 +4835,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             committed_unix_nanos: plan.ts_unix_nanos,
         };
         let (_resume_v2_digest, resume_v2_uri, _resume_v2_bytes) =
-            put_coordinator_resume_state_v2(&run_dir, &resume_v2)?;
+            session.sink().put_coordinator_resume_state_v2(&resume_v2)?;
 
         // Step 2c: Record DataOps materializations & telemetry (preserving pending_transform_audits
         // on failure so un-committed transforms do not leak into subsequent retries).
@@ -4938,7 +4976,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             resume_state_cas_uri: resume_v2_uri,
             committed_unix_nanos: plan.ts_unix_nanos,
         };
-        write_committed_head_v1(&run_dir, &head)?;
+        session.sink().write_committed_head_v1(&head)?;
 
         #[cfg(test)]
         self.check_test_fail_point(CommitFailPoint::AfterCommittedHeadBeforeMemory)?;
@@ -5001,7 +5039,9 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 "injected live-process I/O error on post-head legacy round_resume_state.json mirror write",
             )));
         }
-        write_round_resume_state(&run_dir, &legacy_resume_state)?;
+        session
+            .sink()
+            .write_round_resume_state(&legacy_resume_state)?;
 
         Ok((
             RoundCommitSummaryV1 {
@@ -5157,7 +5197,10 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
     ) -> Result<Option<crate::artifacts::DpLedgerEntryV2>, RoundError> {
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
         let Some(acc) = self.dp_accountant.as_mut() else {
-            if path_is_present_no_symlink(&run_dir.join(crate::artifacts::DP_LEDGER_REL_PATH))? {
+            if path_is_present_confined(
+                &run_dir,
+                std::path::Path::new(crate::artifacts::DP_LEDGER_REL_PATH),
+            )? {
                 return Err(RoundError::ResumeStateMismatch(
                     "dp/ledger.ndjson exists in bundle but dp_accountant is not configured"
                         .to_string(),
@@ -5169,19 +5212,20 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             let proof = verified_proof.ok_or(RoundError::Config(
                 RoundConfigError::UnsupportedCertifiedDifferentialPrivacy,
             ))?;
-            let (_, entry) = pre_release_debit_verified_dp_accountant(
-                &run_dir,
-                self.run_id,
-                round_id,
-                &self.parent_digest.to_hex(),
-                acc,
-                proof,
-                ts_unix_nanos,
-            )
-            .map_err(|err| match err {
-                CryptoErrorOrIo::Crypto(c) => RoundError::PrivacyBudget(c),
-                CryptoErrorOrIo::Io(e) => RoundError::Io(e),
-            })?;
+            let (_, entry) = session
+                .sink()
+                .pre_release_debit_verified_dp_accountant(
+                    self.run_id,
+                    round_id,
+                    &self.parent_digest.to_hex(),
+                    acc,
+                    proof,
+                    ts_unix_nanos,
+                )
+                .map_err(|err| match err {
+                    CryptoErrorOrIo::Crypto(c) => RoundError::PrivacyBudget(c),
+                    CryptoErrorOrIo::Io(e) => RoundError::Io(e),
+                })?;
             return Ok(Some(entry));
         }
         if verified_proof.is_some() {
@@ -5197,20 +5241,21 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             let total = self.config.authorized_cohort.len().max(1) as f64;
             (self.admitted.len().max(1) as f64 / total).clamp(0.0, 1.0)
         });
-        let (_, entry) = pre_release_debit_dp_accountant(
-            &run_dir,
-            self.run_id,
-            round_id,
-            &self.parent_digest.to_hex(),
-            acc,
-            tau,
-            q,
-            ts_unix_nanos,
-        )
-        .map_err(|err| match err {
-            CryptoErrorOrIo::Crypto(c) => RoundError::PrivacyBudget(c),
-            CryptoErrorOrIo::Io(e) => RoundError::Io(e),
-        })?;
+        let (_, entry) = session
+            .sink()
+            .pre_release_debit_dp_accountant(
+                self.run_id,
+                round_id,
+                &self.parent_digest.to_hex(),
+                acc,
+                tau,
+                q,
+                ts_unix_nanos,
+            )
+            .map_err(|err| match err {
+                CryptoErrorOrIo::Crypto(c) => RoundError::PrivacyBudget(c),
+                CryptoErrorOrIo::Io(e) => RoundError::Io(e),
+            })?;
         Ok(Some(entry))
     }
 
@@ -5636,11 +5681,23 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 round_id: self.current_round,
             });
         }
+        let _ = self
+            .current_round
+            .checked_add(1)
+            .ok_or(RoundError::RoundIdOverflow {
+                round_id: self.current_round,
+            })?;
         let next_generation = self.coordinator_generation.checked_add(1).ok_or(
             RoundError::CoordinatorGenerationOverflow {
                 generation: self.coordinator_generation,
             },
         )?;
+        let commit_generation =
+            next_generation
+                .checked_add(1)
+                .ok_or(RoundError::CoordinatorGenerationOverflow {
+                    generation: next_generation,
+                })?;
         // Validate controller lineage/profile/q/parent match BEFORE consuming domain budget (`[H5]`).
         let tip = controller.tip().ok_or_else(|| {
             RoundError::from(DpAuthorityError::InvalidStateTransition {
@@ -5670,10 +5727,14 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                     .to_string(),
             ));
         }
-        // Hydrate privately persisted cross-round equivocated peers (`[M1]`).
+        // Read privately persisted equivocated peers before mutating coordinator state, and
+        // preflight before `controller.begin_attempt` so `ChargeAtSamplingLowRetention` cannot
+        // burn irreversible DP spend when the subsequent commit (including worst-case fitness
+        // telemetry) would strip a signature, hit a policy-driven unsigned manifest refresh, or
+        // overflow counters (`H-03`).
         let private_eq = controller.tip_equivocated_peers()?;
+        self.preflight_round_manifest(session, Some(commit_generation), true, true)?;
         self.sync_private_equivocated_peers(&private_eq);
-
         let peers: Vec<PeerId> = self.config.authorized_cohort.iter().copied().collect();
         let run_dir = session.sink().bundle().run_dir();
         let (attempt_id, cohort, debit_auth) = controller.begin_attempt(
@@ -5974,7 +6035,7 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             .ok_or(RoundError::RoundIdOverflow {
                 round_id: self.current_round,
             })?;
-        let _ = self.coordinator_generation.checked_add(1).ok_or(
+        let next_generation = self.coordinator_generation.checked_add(1).ok_or(
             RoundError::CoordinatorGenerationOverflow {
                 generation: self.coordinator_generation,
             },
@@ -6054,6 +6115,10 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             frozen_raw_inputs.insert(peer_id, entry.update.gradients.clone());
             working_updates.push(entry.update.clone());
         }
+
+        // The irreversible evaluation debit below must not precede a Step 2c/3 write that would
+        // strip the bundle's or target archived generation's signature (`H-03`).
+        self.preflight_round_manifest(session, Some(next_generation), true, fitness.is_some())?;
 
         // Step 1: Claim permanent evaluation debit (`AttemptSampled -> DebitDurable`) BEFORE
         // running the mechanism.
@@ -6145,7 +6210,13 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 ));
             }
         }
+        let next_generation = self.coordinator_generation.checked_add(1).ok_or(
+            RoundError::CoordinatorGenerationOverflow {
+                generation: self.coordinator_generation,
+            },
+        )?;
         let private_eq = controller.tip_equivocated_peers()?;
+        self.preflight_round_manifest(session, Some(next_generation), true, fitness.is_some())?;
         self.sync_private_equivocated_peers(&private_eq);
 
         self.stage_and_publish_sanitized_dp_attempt(
@@ -6206,10 +6277,16 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
             }
         }
         let private_eq = controller.tip_equivocated_peers()?;
-        self.sync_private_equivocated_peers(&private_eq);
 
         let candidate_params = recovery.package.decode_candidate_model_parameters()?;
         let fitness_score = recovery.package.decode_fitness_score()?;
+        self.preflight_round_manifest(
+            session,
+            Some(recovery.package.next_model_generation),
+            true,
+            fitness_score.is_some(),
+        )?;
+        self.sync_private_equivocated_peers(&private_eq);
         let mut candidate_model = self.model.clone();
         candidate_model
             .load_parameters(&candidate_params)
@@ -6357,6 +6434,8 @@ impl<M: SwarmModel + Clone> SwarmRoundCoordinator<M> {
                 generation: self.coordinator_generation,
             },
         )?;
+        // Before `record_publication_ready` and the Step 2-3 commit (`H-03`).
+        self.preflight_round_manifest(session, Some(next_generation), true, fitness.is_some())?;
 
         // Approved post-processing executes strictly AFTER `SanitizedDurable`.
         let (candidate_model, staged_optimizer, optimizer_snapshot, fitness_score) =
@@ -7719,6 +7798,9 @@ fn aggregate_registry_certified_fedavg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::test_support::{
+        create_bundle, finalize_signed, finalize_unsigned, with_lock,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -8749,24 +8831,28 @@ mod tests {
         let receipt_hex =
             crate::artifacts::derive_dp_receipt_id(run_id, 1, &coord.parent_digest().to_hex(), 0);
         let mut crashed_acc = *coord.dp_accountant().unwrap();
-        let (newly_appended, crashed_entry) = crate::artifacts::pre_release_debit_dp_accountant(
-            &run_dir,
-            run_id,
-            1,
-            &coord.parent_digest().to_hex(),
-            &mut crashed_acc,
-            1.0,
-            1.0,
-            1_500,
-        )
-        .unwrap();
+        let (newly_appended, crashed_entry) = session
+            .sink()
+            .pre_release_debit_dp_accountant(
+                run_id,
+                1,
+                &coord.parent_digest().to_hex(),
+                &mut crashed_acc,
+                1.0,
+                1.0,
+                1_500,
+            )
+            .unwrap();
         assert!(newly_appended);
         assert_eq!(crashed_entry.receipt_id, receipt_hex);
 
         // Idempotent retry of identical receipt_id does NOT double-debit!
-        let replayed =
-            crate::artifacts::append_dp_release_record_v2_durable(&run_dir, &crashed_entry)
-                .unwrap();
+        let replayed = session
+            .sink()
+            .with_write_cap(|_, cap| {
+                crate::artifacts::append_dp_release_record_v2_durable(cap, &run_dir, &crashed_entry)
+            })
+            .unwrap();
         assert!(!replayed);
         assert_eq!(
             crate::artifacts::read_dp_ledger_entries(&run_dir)
@@ -10175,12 +10261,15 @@ mod tests {
         )
         .unwrap();
         let mut opt_b2 = SgdOptimizer::<LinearModel, 16>::new(0.5).unwrap();
-        let mut coord_b2 = SwarmRoundCoordinator::resume_exact_training_state(
+        // The bundle is signed, so the resumed coordinator must keep signing: an unsigned round
+        // commit would strip the committed head's signature and now fails closed (`H-03`).
+        let mut coord_b2 = SwarmRoundCoordinator::resume_exact_training_state_with_signer(
             config.clone(),
             LinearModel::new(2, 1).unwrap(),
             Some(&mut opt_b2),
             &sess_b2,
             &strict_policy,
+            Some(signer.clone()),
         )
         .unwrap();
         // Round 0 historical anchor from pre-crash is still retained!
@@ -11949,21 +12038,22 @@ mod tests {
             classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
         };
         let mut acc = swarm_torch_core::dp::RdpAccountantV1::new(dp_prof).unwrap();
-        crate::artifacts::pre_release_debit_dp_accountant(
-            &m_run_dir,
-            m_run_id,
-            1,
-            &"00".repeat(32),
-            &mut acc,
-            1.0,
-            0.5,
-            1_100,
-        )
-        .unwrap();
+        m_sess
+            .sink()
+            .pre_release_debit_dp_accountant(
+                m_run_id,
+                1,
+                &"00".repeat(32),
+                &mut acc,
+                1.0,
+                0.5,
+                1_100,
+            )
+            .unwrap();
         drop(m_sess);
 
         let m_bundle = RunArtifactBundle::open(&m_run_dir).unwrap();
-        let m_manifest = m_bundle.finalize_signed_manifest(&signer).unwrap();
+        let m_manifest = finalize_signed(&m_bundle, &signer).unwrap();
         let m_manifest_sha = {
             use sha2::Digest;
             crate::artifacts::hex_lower(&sha2::Sha256::digest(
@@ -11972,7 +12062,10 @@ mod tests {
         };
         let mut m_head = crate::artifacts::read_committed_head_v1(&m_run_dir).unwrap();
         m_head.manifest_sha256 = m_manifest_sha;
-        crate::artifacts::write_committed_head_v1(&m_run_dir, &m_head).unwrap();
+        with_lock(&m_run_dir, |cap| {
+            crate::artifacts::write_committed_head_v1(cap, &m_run_dir, &m_head)
+        })
+        .unwrap();
 
         let (m_sess2, _) = DataOpsSession::resume(
             &m_run_dir,
@@ -13676,10 +13769,12 @@ mod tests {
             .unwrap();
 
             let test_tampered_resume = |mutated: CoordinatorResumeStateV2| {
-                let (_d, new_uri, _b) =
-                    crate::artifacts::put_coordinator_resume_state_v2(&rdir, &mutated).unwrap();
+                let (_d, new_uri, _b) = with_lock(&rdir, |cap| {
+                    crate::artifacts::put_coordinator_resume_state_v2(cap, &rdir, &mutated)
+                })
+                .unwrap();
                 let bundle = RunArtifactBundle::open(&rdir).unwrap();
-                bundle.finalize_manifest().unwrap();
+                finalize_unsigned(&bundle).unwrap();
                 let manifest_sha = {
                     use sha2::Digest;
                     crate::artifacts::hex_lower(&sha2::Sha256::digest(
@@ -13689,7 +13784,10 @@ mod tests {
                 let mut new_head = head.clone();
                 new_head.manifest_sha256 = manifest_sha;
                 new_head.resume_state_cas_uri = new_uri;
-                crate::artifacts::write_committed_head_v1(&rdir, &new_head).unwrap();
+                with_lock(&rdir, |cap| {
+                    crate::artifacts::write_committed_head_v1(cap, &rdir, &new_head)
+                })
+                .unwrap();
 
                 let (resumed_sess, _) = DataOpsSession::resume(
                     &rdir,
@@ -14229,6 +14327,900 @@ mod tests {
             .unwrap();
         assert_eq!(coord.current_round(), 2);
         assert_eq!(coord.model().parameters(), base_w.as_slice());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `H-03` (state `17B-4a-2` T-Agent Findings 1, 2, 4): coordinator preflight must fail closed
+    /// BEFORE irreversible DP debits, cohort consumption, or CAS writes across:
+    /// - `initialize_with_signer` (unsigned on signed bundle, and signed on signed bundle under
+    ///   `ManifestRefreshPolicy::Always`),
+    /// - `finalize_round` (certified DP: unsigned over signed bundle, and signed coordinator under
+    ///   `Always` / `IntervalN(5)` after signed genesis),
+    /// - `finalize_dp_round_with_authority` (unsigned when only `gen_<next_generation>.manifest.json`
+    ///   is signed, and signed coordinator under `Always`),
+    /// - `finalize_sparse_round`, `step_fedasync_verified_submission`, and
+    ///   `aggregate_lora_cohort_verified_round` (unsigned over signed bundle).
+    #[test]
+    fn t_coordinator_preflight_blocks_signature_strip_and_policy_refresh_before_dp_debit_or_cas_writes(
+    ) {
+        use crate::artifacts::test_support::snapshot_dir;
+        use crate::artifacts::{ManifestRefreshPolicy, SnapshotProfile, DP_LEDGER_REL_PATH};
+        use crate::dp_authority::{
+            CoordinatorOwnershipGenerationV1, DpAttemptControllerV1, DpAttemptStateV1,
+            DpAuthorityCredentialsV1, DpCollectionClockReadingV1, DpCollectionCutoffV1,
+            DpRecoveryProfileV1, FileDpAuthorityStoreV1, FileDpSpendAnchorStoreV1,
+        };
+        use swarm_torch_core::aggregation::FedAsyncStalenessDescriptorV1;
+        use swarm_torch_core::compression::{
+            SharedSeedCommitmentMessageV1, SharedSeedOpeningMessageV1,
+            SharedSeedResidualCompressor, SharedSeedScalingProfile,
+        };
+        use swarm_torch_core::dp::{
+            DpAdjacencyV1, DpConversionFormulaV1, DpMechanismProfileV1, DpUnitV1,
+            PrivacyAccountingClassificationV1,
+        };
+        use swarm_torch_models::lora::{LoraAdapterPairV1, LoraAggregationModeV1};
+        use swarm_torch_models::safetensors_v1::LoRaAdapterDescriptorV1;
+
+        let base = temp_dir("h03_coord_preflight");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let signer = KeyPair::from_seed([0x61; 32]).unwrap();
+        let p1 = TestPeer::new(11);
+        let p2 = TestPeer::new(12);
+        let mut cohort = BTreeSet::new();
+        cohort.insert(p1.peer_id);
+        cohort.insert(p2.peer_id);
+
+        let base_cfg = RoundCoordinatorConfig {
+            update_kind: UpdateKindV1::default(),
+            aggregation: RobustAggregation::FedAvg,
+            weighting_policy: WeightingPolicyV1::EqualPeerVote,
+            authorized_cohort: cohort.clone(),
+            min_quorum: 1,
+            max_staleness: 0,
+            max_clock_skew_secs: 60,
+        };
+        let cert_profile = DpMechanismProfileV1 {
+            classification: PrivacyAccountingClassificationV1::VerifiedMechanismProtected,
+            unit: DpUnitV1::ClientLevel,
+            adjacency: DpAdjacencyV1::AddRemoveOne,
+            conversion_formula: DpConversionFormulaV1::Balle2020Tight,
+            clipping_radius_tau: 1.0,
+            noise_multiplier: 1.2,
+            target_delta: 1e-5,
+            max_epsilon: 100.0,
+        };
+
+        // 1. initialize_with_signer:
+        //    (a) unsigned on an already-signed bundle -> PermissionDenied, zero files/CAS written.
+        //    (b) signed on an already-signed bundle under Always -> PermissionDenied, zero CAS written.
+        {
+            for (label, with_signer, manifest_policy) in [
+                (
+                    "init_unsigned_on_signed",
+                    false,
+                    ManifestRefreshPolicy::FinalOnly,
+                ),
+                (
+                    "init_signed_always_on_signed",
+                    true,
+                    ManifestRefreshPolicy::Always,
+                ),
+            ] {
+                let run_id = RunId::from_bytes([if with_signer { 0xF2 } else { 0xF1 }; 16]);
+                let bundle = create_bundle(base.join(label), run_id).unwrap();
+                finalize_signed(&bundle, &signer).unwrap();
+                let run_dir = bundle.run_dir().to_path_buf();
+                let mut sess = DataOpsSession::open(
+                    &run_dir,
+                    ArtifactWriteProfile {
+                        snapshot_profile: SnapshotProfile::Strict,
+                        manifest_policy,
+                    },
+                    LockAcquisitionPolicy::FailFast,
+                )
+                .unwrap();
+                let before = snapshot_dir(&run_dir);
+                let init_signer = with_signer.then(|| signer.clone());
+                let err = SwarmRoundCoordinator::initialize_with_signer(
+                    run_id,
+                    base_cfg.clone(),
+                    LinearModel::new(2, 1).unwrap(),
+                    &mut sess,
+                    1_000,
+                    init_signer,
+                )
+                .err()
+                .expect("initialize_with_signer must fail closed");
+                assert!(
+                    matches!(err, RoundError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                    "{label} expected PermissionDenied, got {err:?}"
+                );
+                assert_eq!(snapshot_dir(&run_dir), before, "{label} mutated files");
+            }
+        }
+
+        // 2. finalize_round (certified DP):
+        //    (a) Unsigned coordinator over signed bundle -> PermissionDenied, zero DP debit, zero CAS.
+        //    (b) Signed coordinator under ManifestRefreshPolicy::Always (and IntervalN(5)) after
+        //        signed genesis -> PermissionDenied, zero DP debit, cohort & admitted intact, zero CAS.
+        {
+            // (2a) Unsigned coordinator over signed bundle
+            let run_id = RunId::from_bytes([0xF3; 16]);
+            let mut sess = DataOpsSession::create(
+                base.join("finalize_dp_unsigned"),
+                run_id,
+                ArtifactWriteProfile::strict_final_only(),
+                LockAcquisitionPolicy::FailFast,
+            )
+            .unwrap();
+            let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+            let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+                run_id,
+                base_cfg.clone(),
+                LinearModel::new(2, 1).unwrap(),
+                &mut sess,
+                1_000,
+                None,
+            )
+            .unwrap();
+            coord
+                .configure_certified_dp_fedavg(&run_dir, cert_profile, 1.0)
+                .unwrap();
+            let s1 = p1.establish_session(&mut coord, 1, 0x31, 100);
+            let wire = p1.build_dense_delivery(
+                &coord,
+                s1,
+                1,
+                1,
+                100,
+                1,
+                coord.parent_digest(),
+                PayloadKindV1::ModelDeltaV1,
+                &[0.1, 0.2, 0.3],
+                0,
+            );
+            coord
+                .submit_verified_delivery(&wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100)
+                .unwrap();
+            // Bundle becomes signed out-of-band before unsigned finalize_round.
+            sess.sink()
+                .with_write_cap(|b, cap| b.finalize_manifest_unlocked(cap, Some(&signer)))
+                .unwrap();
+            let before = snapshot_dir(&run_dir);
+            let res = coord.finalize_round::<SgdOptimizer<LinearModel, 16>, DummyEvaluator>(
+                &[],
+                None,
+                None,
+                &mut sess,
+                2_000,
+            );
+            assert!(
+                matches!(res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied, got {res:?}"
+            );
+            assert_eq!(snapshot_dir(&run_dir), before);
+            assert_eq!(coord.dp_accountant().unwrap().committed_rounds(), 0);
+            assert!(!run_dir.join(DP_LEDGER_REL_PATH).exists());
+            assert_eq!(coord.admitted_count(), 1);
+
+            // (2b) Signed coordinator under Always and IntervalN(5) (Finding 2 exact trace!)
+            for (idx, (label, profile)) in [
+                (
+                    "finalize_dp_signed_always",
+                    ArtifactWriteProfile {
+                        snapshot_profile: SnapshotProfile::Strict,
+                        manifest_policy: ManifestRefreshPolicy::Always,
+                    },
+                ),
+                (
+                    "finalize_dp_signed_interval5",
+                    ArtifactWriteProfile {
+                        snapshot_profile: SnapshotProfile::streaming(100),
+                        manifest_policy: ManifestRefreshPolicy::IntervalN(5),
+                    },
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let run_id = RunId::from_bytes([0xF4 + (idx as u8); 16]);
+                let mut sess = DataOpsSession::create(
+                    base.join(label),
+                    run_id,
+                    profile,
+                    LockAcquisitionPolicy::FailFast,
+                )
+                .unwrap();
+                let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+                let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+                    run_id,
+                    base_cfg.clone(),
+                    LinearModel::new(2, 1).unwrap(),
+                    &mut sess,
+                    1_000,
+                    Some(signer.clone()),
+                )
+                .unwrap();
+                let trust = TrustPolicy::strict_with_key(*signer.public_key());
+                coord
+                    .configure_certified_dp_fedavg_with_policy(&run_dir, cert_profile, 1.0, &trust)
+                    .unwrap();
+                let s1 = p1.establish_session(&mut coord, 1, 0x32, 100);
+                let wire = p1.build_dense_delivery(
+                    &coord,
+                    s1,
+                    1,
+                    1,
+                    100,
+                    1,
+                    coord.parent_digest(),
+                    PayloadKindV1::ModelDeltaV1,
+                    &[0.1, 0.2, 0.3],
+                    0,
+                );
+                coord
+                    .submit_verified_delivery(&wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 100)
+                    .unwrap();
+                let before = snapshot_dir(&run_dir);
+                // Note: for IntervalN(5) with Streaming(100), genesis register_source took write 1,
+                // and Step 2c would take 3 DataOps writes + 2 telemetry writes = writes 2..=6,
+                // crossing multiple 5 -> must fail closed BEFORE Step 2a DP debit or Step 2b CAS!
+                let res = coord.finalize_round::<SgdOptimizer<LinearModel, 16>, DummyEvaluator>(
+                    &[],
+                    None,
+                    None,
+                    &mut sess,
+                    2_000,
+                );
+                assert!(
+                    matches!(res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                    "{label} expected PermissionDenied, got {res:?}"
+                );
+                assert_eq!(snapshot_dir(&run_dir), before, "{label} wrote files");
+                assert_eq!(coord.dp_accountant().unwrap().committed_rounds(), 0);
+                assert!(!run_dir.join(DP_LEDGER_REL_PATH).exists());
+                assert_eq!(coord.admitted_count(), 1);
+            }
+        }
+
+        // 3. `begin_dp_attempt_with_authority` & `finalize_dp_round_with_authority`:
+        //    (3a) Finding 1 exact trace: unsigned manifest.json + unsigned committed_head.json
+        //         (gen 0), while `gen_<next_generation>.manifest.json` (`gen_3`, since
+        //         `configure_certified_dp_fedavg_with_policy` bumped 0 -> 1 and
+        //         `begin_dp_attempt_with_authority` bumped 1 -> 2) on disk is SIGNED ->
+        //         `finalize_dp_round_with_authority` MUST fail BEFORE
+        //         `controller.claim_evaluation_debit`!
+        //    (3b) Finding 2 exact trace: signed coordinator under `ManifestRefreshPolicy::Always`:
+        //         - `begin_dp_attempt_with_authority` under `ChargeAtSamplingLowRetention` fails
+        //           BEFORE sampling-time spend debit;
+        //         - `finalize_dp_round_with_authority` (session reopened under `Always` after
+        //           `FinalOnly` attempt sampling) fails BEFORE `controller.claim_evaluation_debit`!
+        {
+            // (3a) Signed target archive `gen_3.manifest.json` blocks unsigned finalize before debit.
+            {
+                let label = "dp_auth_signed_gen3_archive";
+                let case_dir = base.join(label);
+                let bundle_base = case_dir.join("bundle");
+                let auth_dir = case_dir.join("private_auth");
+                let anchor_dir = case_dir.join("spend_anchor");
+                let run_id = RunId::from_bytes([0xF6; 16]);
+                let mut sess = DataOpsSession::create(
+                    &bundle_base,
+                    run_id,
+                    ArtifactWriteProfile::strict_final_only(),
+                    LockAcquisitionPolicy::FailFast,
+                )
+                .unwrap();
+                let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+                let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+                    run_id,
+                    base_cfg.clone(),
+                    LinearModel::new(2, 1).unwrap(),
+                    &mut sess,
+                    1_000,
+                    None,
+                )
+                .unwrap();
+                coord
+                    .configure_certified_dp_fedavg_with_policy(
+                        &run_dir,
+                        cert_profile,
+                        1.0,
+                        &TrustPolicy::LegacyPermissive,
+                    )
+                    .unwrap();
+
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &run_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &run_dir, &auth_dir)
+                        .unwrap();
+                let creds = DpAuthorityCredentialsV1::from_master_seed([0x77; 32]).unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds,
+                    CoordinatorOwnershipGenerationV1::new(1, [0x11; 32]).unwrap(),
+                );
+                let domain_id = sha256_slices(&[b"h03-preflight-domain", label.as_bytes()]);
+                ctrl.configure_genesis(
+                    domain_id,
+                    run_id,
+                    cert_profile,
+                    1.0,
+                    DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+                    &coord.parent_digest().to_hex(),
+                    None,
+                    1_500,
+                )
+                .unwrap();
+                let cutoff = DpCollectionCutoffV1 {
+                    clock_epoch_id: 1,
+                    deadline_unix_secs: 500,
+                };
+                let attempt_id = coord
+                    .begin_dp_attempt_with_authority(&mut ctrl, cutoff, None, &sess, 1_600)
+                    .unwrap();
+                // `configure_certified_dp_fedavg_with_policy` bumped `coordinator_generation`
+                // 0 -> 1 and `begin_dp_attempt_with_authority` bumped 1 -> 2, so
+                // `finalize_dp_round_with_authority` will write archive generation `3`.
+                let target_gen = coord.coordinator_generation + 1;
+                assert_eq!(target_gen, 3);
+                sess.sink()
+                    .finalize_checkpoint_manifest(target_gen, Some(&signer))
+                    .unwrap();
+                sess.sink()
+                    .with_write_cap(|b, cap| b.finalize_manifest_unlocked(cap, None))
+                    .unwrap();
+
+                let before = snapshot_dir(&run_dir);
+                let anchor_before = snapshot_dir(&anchor_dir);
+                let res = coord
+                    .finalize_dp_round_with_authority::<SgdOptimizer<LinearModel, 16>, DummyEvaluator, _, _>(
+                        &mut ctrl,
+                        &attempt_id,
+                        DpCollectionClockReadingV1 {
+                            clock_epoch_id: 1,
+                            now_unix_secs: 500,
+                        },
+                        None,
+                        None,
+                        &mut sess,
+                        2_000,
+                    );
+                assert!(
+                    matches!(res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                    "{label} expected PermissionDenied, got {res:?}"
+                );
+                assert_eq!(snapshot_dir(&run_dir), before, "{label} wrote bundle files");
+                assert_eq!(
+                    snapshot_dir(&anchor_dir),
+                    anchor_before,
+                    "{label} mutated spend anchor before failing"
+                );
+                assert_eq!(
+                    ctrl.tip().unwrap().state,
+                    DpAttemptStateV1::AttemptSampled,
+                    "{label} advanced DP authority past AttemptSampled before failing"
+                );
+                assert_eq!(
+                    ctrl.tip().unwrap().spend_sequence,
+                    0,
+                    "{label} burned irreversible DP spend sequence before failing"
+                );
+                assert!(!run_dir.join(DP_LEDGER_REL_PATH).exists());
+            }
+
+            // (3b) Signed coordinator under `ManifestRefreshPolicy::Always` blocks both
+            //      `begin_dp_attempt_with_authority` (ChargeAtSamplingLowRetention) and
+            //      `finalize_dp_round_with_authority` (Deferred) before irreversible DP debit.
+            {
+                let label = "dp_auth_signed_always";
+                let case_dir = base.join(label);
+                let bundle_base = case_dir.join("bundle");
+                let auth_dir = case_dir.join("private_auth");
+                let anchor_dir = case_dir.join("spend_anchor");
+                let run_id = RunId::from_bytes([0xF7; 16]);
+                let mut sess = DataOpsSession::create(
+                    &bundle_base,
+                    run_id,
+                    ArtifactWriteProfile::strict_final_only(),
+                    LockAcquisitionPolicy::FailFast,
+                )
+                .unwrap();
+                let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+                let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+                    run_id,
+                    base_cfg.clone(),
+                    LinearModel::new(2, 1).unwrap(),
+                    &mut sess,
+                    1_000,
+                    Some(signer.clone()),
+                )
+                .unwrap();
+                let trust = TrustPolicy::strict_with_key(*signer.public_key());
+                coord
+                    .configure_certified_dp_fedavg_with_policy(&run_dir, cert_profile, 1.0, &trust)
+                    .unwrap();
+
+                let store = FileDpAuthorityStoreV1::open_exclusive(&auth_dir, &run_dir).unwrap();
+                let anchor =
+                    FileDpSpendAnchorStoreV1::open_disjoint(&anchor_dir, &run_dir, &auth_dir)
+                        .unwrap();
+                let creds = DpAuthorityCredentialsV1::from_master_seed([0x77; 32]).unwrap();
+                let mut ctrl = DpAttemptControllerV1::new(
+                    store,
+                    anchor,
+                    creds,
+                    CoordinatorOwnershipGenerationV1::new(1, [0x11; 32]).unwrap(),
+                );
+                let domain_id = sha256_slices(&[b"h03-preflight-domain", label.as_bytes()]);
+                ctrl.configure_genesis(
+                    domain_id,
+                    run_id,
+                    cert_profile,
+                    1.0,
+                    DpRecoveryProfileV1::ResumeWithDeferredExpenditure,
+                    &coord.parent_digest().to_hex(),
+                    None,
+                    1_500,
+                )
+                .unwrap();
+                let cutoff = DpCollectionCutoffV1 {
+                    clock_epoch_id: 1,
+                    deadline_unix_secs: 500,
+                };
+                // First prove `begin_dp_attempt_with_authority` rejects an `Always` session on a
+                // signed bundle under `ChargeAtSamplingLowRetention` BEFORE burning sampling-time
+                // spend or advancing authority state.
+                {
+                    let charge_dir = case_dir.join("charge_at_sampling");
+                    let charge_auth = charge_dir.join("private_auth");
+                    let charge_anchor = charge_dir.join("spend_anchor");
+                    let store_c =
+                        FileDpAuthorityStoreV1::open_exclusive(&charge_auth, &run_dir).unwrap();
+                    let anchor_c = FileDpSpendAnchorStoreV1::open_disjoint(
+                        &charge_anchor,
+                        &run_dir,
+                        &charge_auth,
+                    )
+                    .unwrap();
+                    let mut ctrl_c = DpAttemptControllerV1::new(
+                        store_c,
+                        anchor_c,
+                        DpAuthorityCredentialsV1::from_master_seed([0x78; 32]).unwrap(),
+                        CoordinatorOwnershipGenerationV1::new(1, [0x12; 32]).unwrap(),
+                    );
+                    let charge_domain =
+                        sha256_slices(&[b"h03-preflight-domain-charge", label.as_bytes()]);
+                    ctrl_c
+                        .configure_genesis(
+                            charge_domain,
+                            run_id,
+                            cert_profile,
+                            1.0,
+                            DpRecoveryProfileV1::ChargeAtSamplingLowRetention,
+                            &coord.parent_digest().to_hex(),
+                            None,
+                            1_500,
+                        )
+                        .unwrap();
+                    drop(sess);
+                    let always_sess = DataOpsSession::open(
+                        &run_dir,
+                        ArtifactWriteProfile {
+                            snapshot_profile: SnapshotProfile::Strict,
+                            manifest_policy: ManifestRefreshPolicy::Always,
+                        },
+                        LockAcquisitionPolicy::FailFast,
+                    )
+                    .unwrap();
+                    let before_begin = snapshot_dir(&run_dir);
+                    let anchor_before_begin = snapshot_dir(&charge_anchor);
+                    let begin_res = coord.begin_dp_attempt_with_authority(
+                        &mut ctrl_c,
+                        cutoff,
+                        None,
+                        &always_sess,
+                        1_600,
+                    );
+                    assert!(
+                        matches!(begin_res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                        "{label} ChargeAtSamplingLowRetention begin_dp_attempt expected PermissionDenied, got {begin_res:?}"
+                    );
+                    assert_eq!(snapshot_dir(&run_dir), before_begin);
+                    assert_eq!(snapshot_dir(&charge_anchor), anchor_before_begin);
+                    assert_eq!(ctrl_c.tip().unwrap().state, DpAttemptStateV1::Configured);
+                    assert_eq!(ctrl_c.tip().unwrap().spend_sequence, 0);
+
+                    // Streaming(100) + IntervalN(6) on a freshly reopened signed bundle
+                    // (`sink.write_count == 0`) hits the worst-case 6-write commit boundary
+                    // (3 DataOps + 3 telemetry with fitness) and MUST reject before debit!
+                    drop(always_sess);
+                    let interval6_sess = DataOpsSession::open(
+                        &run_dir,
+                        ArtifactWriteProfile {
+                            snapshot_profile: SnapshotProfile::Streaming {
+                                snapshot_every_n_writes: 100,
+                            },
+                            manifest_policy: ManifestRefreshPolicy::IntervalN(6),
+                        },
+                        LockAcquisitionPolicy::FailFast,
+                    )
+                    .unwrap();
+                    let before_i6 = snapshot_dir(&run_dir);
+                    let anchor_before_i6 = snapshot_dir(&charge_anchor);
+                    let res_i6 = coord.begin_dp_attempt_with_authority(
+                        &mut ctrl_c,
+                        cutoff,
+                        None,
+                        &interval6_sess,
+                        1_600,
+                    );
+                    assert!(
+                        matches!(res_i6, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                        "{label} Streaming+IntervalN(6) begin_dp_attempt expected PermissionDenied, got {res_i6:?}"
+                    );
+                    assert_eq!(snapshot_dir(&run_dir), before_i6);
+                    assert_eq!(snapshot_dir(&charge_anchor), anchor_before_i6);
+                    assert_eq!(ctrl_c.tip().unwrap().state, DpAttemptStateV1::Configured);
+                    assert_eq!(ctrl_c.tip().unwrap().spend_sequence, 0);
+
+                    // `coordinator_generation == u64::MAX - 1` and `current_round == u64::MAX`
+                    // would make the subsequent commit fail unconditionally, so
+                    // `begin_dp_attempt_with_authority` MUST fail before burning spend.
+                    drop(interval6_sess);
+                    let overflow_sess = DataOpsSession::open(
+                        &run_dir,
+                        ArtifactWriteProfile::strict_final_only(),
+                        LockAcquisitionPolicy::FailFast,
+                    )
+                    .unwrap();
+                    let saved_gen = coord.coordinator_generation;
+                    coord.coordinator_generation = u64::MAX - 1;
+                    let before_ov = snapshot_dir(&run_dir);
+                    let anchor_before_ov = snapshot_dir(&charge_anchor);
+                    let res_gen_ov = coord.begin_dp_attempt_with_authority(
+                        &mut ctrl_c,
+                        cutoff,
+                        None,
+                        &overflow_sess,
+                        1_600,
+                    );
+                    coord.coordinator_generation = saved_gen;
+                    assert!(
+                        matches!(
+                            res_gen_ov,
+                            Err(RoundError::CoordinatorGenerationOverflow {
+                                generation: u64::MAX
+                            })
+                        ),
+                        "{label} gen u64::MAX - 1 expected CoordinatorGenerationOverflow, got {res_gen_ov:?}"
+                    );
+                    assert_eq!(snapshot_dir(&run_dir), before_ov);
+                    assert_eq!(snapshot_dir(&charge_anchor), anchor_before_ov);
+                    assert_eq!(ctrl_c.tip().unwrap().state, DpAttemptStateV1::Configured);
+                    assert_eq!(ctrl_c.tip().unwrap().spend_sequence, 0);
+
+                    let saved_round = coord.current_round;
+                    coord.current_round = u64::MAX;
+                    let res_round_ov = coord.begin_dp_attempt_with_authority(
+                        &mut ctrl_c,
+                        cutoff,
+                        None,
+                        &overflow_sess,
+                        1_600,
+                    );
+                    coord.current_round = saved_round;
+                    assert!(
+                        matches!(
+                            res_round_ov,
+                            Err(RoundError::RoundIdOverflow { round_id: u64::MAX })
+                        ),
+                        "{label} round u64::MAX expected RoundIdOverflow, got {res_round_ov:?}"
+                    );
+                    assert_eq!(snapshot_dir(&run_dir), before_ov);
+                    assert_eq!(snapshot_dir(&charge_anchor), anchor_before_ov);
+                    assert_eq!(ctrl_c.tip().unwrap().state, DpAttemptStateV1::Configured);
+                    assert_eq!(ctrl_c.tip().unwrap().spend_sequence, 0);
+                }
+
+                // Now sample cleanly under `FinalOnly`, then reopen under `Always` and prove
+                // `finalize_dp_round_with_authority` itself also refuses before debit.
+                let final_only_sess = DataOpsSession::open(
+                    &run_dir,
+                    ArtifactWriteProfile::strict_final_only(),
+                    LockAcquisitionPolicy::FailFast,
+                )
+                .unwrap();
+                let attempt_id = coord
+                    .begin_dp_attempt_with_authority(
+                        &mut ctrl,
+                        cutoff,
+                        None,
+                        &final_only_sess,
+                        1_600,
+                    )
+                    .unwrap();
+                drop(final_only_sess);
+                let mut always_sess = DataOpsSession::open(
+                    &run_dir,
+                    ArtifactWriteProfile {
+                        snapshot_profile: SnapshotProfile::Strict,
+                        manifest_policy: ManifestRefreshPolicy::Always,
+                    },
+                    LockAcquisitionPolicy::FailFast,
+                )
+                .unwrap();
+                let before = snapshot_dir(&run_dir);
+                let anchor_before = snapshot_dir(&anchor_dir);
+                let res = coord
+                    .finalize_dp_round_with_authority::<SgdOptimizer<LinearModel, 16>, DummyEvaluator, _, _>(
+                        &mut ctrl,
+                        &attempt_id,
+                        DpCollectionClockReadingV1 {
+                            clock_epoch_id: 1,
+                            now_unix_secs: 500,
+                        },
+                        None,
+                        None,
+                        &mut always_sess,
+                        2_000,
+                    );
+                assert!(
+                    matches!(res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                    "{label} finalize expected PermissionDenied, got {res:?}"
+                );
+                assert_eq!(snapshot_dir(&run_dir), before, "{label} wrote bundle files");
+                assert_eq!(
+                    snapshot_dir(&anchor_dir),
+                    anchor_before,
+                    "{label} mutated spend anchor before failing"
+                );
+                assert_eq!(
+                    ctrl.tip().unwrap().state,
+                    DpAttemptStateV1::AttemptSampled,
+                    "{label} advanced DP authority past AttemptSampled before failing"
+                );
+                assert_eq!(
+                    ctrl.tip().unwrap().spend_sequence,
+                    0,
+                    "{label} burned irreversible DP spend sequence before failing"
+                );
+                assert!(!run_dir.join(DP_LEDGER_REL_PATH).exists());
+            }
+        }
+
+        // 4. Sibling commit paths (finalize_sparse_round, step_fedasync_verified_delivery,
+        //    aggregate_lora_cohort_verified_round): unsigned coordinator over signed bundle ->
+        //    PermissionDenied with zero CAS writes and unchanged round state.
+        {
+            // (4a) Sparse round
+            let run_id = RunId::from_bytes([0xF8; 16]);
+            let mut sess = DataOpsSession::create(
+                base.join("sparse_unsigned"),
+                run_id,
+                ArtifactWriteProfile::strict_final_only(),
+                LockAcquisitionPolicy::FailFast,
+            )
+            .unwrap();
+            let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+            let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+                run_id,
+                base_cfg.clone(),
+                LinearModel::new(2, 1).unwrap(),
+                &mut sess,
+                1_000,
+                None,
+            )
+            .unwrap();
+            let beacon_secret = [0xAA; 32];
+            let beacon_commit = SparseBeaconPolicyV1::precommit_digest(
+                &coord.swarm_instance_id(),
+                run_id,
+                1,
+                &beacon_secret,
+            );
+            let sparse_ctx = coord
+                .begin_sparse_round_v1(
+                    1,
+                    SharedSeedScalingProfile::UnscaledProjectionV1,
+                    SparseBeaconPolicyV1::PrecommittedHashLock {
+                        commitment_digest: beacon_commit,
+                    },
+                )
+                .unwrap();
+            let ctx_digest = sparse_ctx.context_digest().unwrap();
+            let mut comp1 = SharedSeedResidualCompressor::new(3, 1).unwrap();
+            let (u1, comm1) = comp1.prepare_pre_seed_vector(&[0.1, 0.2, 0.3]).unwrap();
+            let s1 = p1.establish_session(&mut coord, 1, 0x41, 100);
+            let commit_wire = build_sparse_commitment_delivery(
+                &p1,
+                &coord,
+                s1,
+                1,
+                1,
+                100,
+                &SharedSeedCommitmentMessageV1 {
+                    context_digest: ctx_digest,
+                    commitment: comm1,
+                },
+            );
+            coord
+                .submit_sparse_commitment_delivery(
+                    &commit_wire,
+                    DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+                    100,
+                )
+                .unwrap();
+            let (commitments_root, shared_round_seed) = coord
+                .finalize_sparse_commitments_with_beacon(&SparseBeaconRevealV1 {
+                    beacon_r: beacon_secret,
+                    signature: None,
+                })
+                .unwrap();
+            let (pl1, op1) = comp1
+                .finalize_with_seed(&u1, &comm1, shared_round_seed)
+                .unwrap();
+            let open_wire = build_sparse_opening_delivery(
+                &p1,
+                &coord,
+                s1,
+                1,
+                2,
+                101,
+                &SharedSeedOpeningMessageV1 {
+                    context_digest: ctx_digest,
+                    commitments_root,
+                    shared_round_seed,
+                    payload: pl1,
+                    openings: op1,
+                },
+            );
+            coord
+                .submit_sparse_opening_delivery(&open_wire, DEFAULT_MAX_GOSSIP_DELIVERY_BYTES, 101)
+                .unwrap();
+            sess.sink()
+                .with_write_cap(|b, cap| b.finalize_manifest_unlocked(cap, Some(&signer)))
+                .unwrap();
+            let before = snapshot_dir(&run_dir);
+            let res = coord.finalize_sparse_round::<SgdOptimizer<LinearModel, 16>, DummyEvaluator>(
+                &[],
+                None,
+                None,
+                &mut sess,
+                2_000,
+            );
+            assert!(
+                matches!(res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                "sparse expected PermissionDenied, got {res:?}"
+            );
+            assert_eq!(snapshot_dir(&run_dir), before);
+            assert_eq!(coord.current_round(), 1);
+
+            // (4b) FedAsync round
+            let run_id = RunId::from_bytes([0xF9; 16]);
+            let mut sess = DataOpsSession::create(
+                base.join("fedasync_unsigned"),
+                run_id,
+                ArtifactWriteProfile::strict_final_only(),
+                LockAcquisitionPolicy::FailFast,
+            )
+            .unwrap();
+            let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+            let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+                run_id,
+                base_cfg.clone(),
+                LinearModel::new(2, 1).unwrap(),
+                &mut sess,
+                1_000,
+                None,
+            )
+            .unwrap();
+            coord
+                .enable_fedasync(
+                    FedAsyncStalenessDescriptorV1 {
+                        base_alpha: 0.5,
+                        max_staleness_rounds: 2,
+                        polynomial_decay_exponent: 0.5,
+                    },
+                    2,
+                    None,
+                )
+                .unwrap();
+            let s1 = p1.establish_session(&mut coord, 1, 0x42, 100);
+            let fa_wire = p1.build_dense_delivery(
+                &coord,
+                s1,
+                1,
+                1,
+                100,
+                0,
+                coord.parent_digest(),
+                PayloadKindV1::ModelDeltaV1,
+                &[0.1, 0.2, 0.3],
+                0,
+            );
+            sess.sink()
+                .with_write_cap(|b, cap| b.finalize_manifest_unlocked(cap, Some(&signer)))
+                .unwrap();
+            let before = snapshot_dir(&run_dir);
+            let res = coord.step_fedasync_verified_delivery(
+                &fa_wire,
+                DEFAULT_MAX_GOSSIP_DELIVERY_BYTES,
+                100,
+                1.0,
+                &mut sess,
+                2_000,
+            );
+            assert!(
+                matches!(res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                "fedasync expected PermissionDenied, got {res:?}"
+            );
+            assert_eq!(snapshot_dir(&run_dir), before);
+            assert_eq!(coord.current_round(), 1);
+
+            // (4c) LoRA cohort round
+            let run_id = RunId::from_bytes([0xFA; 16]);
+            let mut sess = DataOpsSession::create(
+                base.join("lora_unsigned"),
+                run_id,
+                ArtifactWriteProfile::strict_final_only(),
+                LockAcquisitionPolicy::FailFast,
+            )
+            .unwrap();
+            let run_dir = sess.sink().bundle().run_dir().to_path_buf();
+            let mut coord = SwarmRoundCoordinator::initialize_with_signer(
+                run_id,
+                base_cfg,
+                linear_model_3_1(&[1.0, 2.0, 0.5, 0.25]),
+                &mut sess,
+                1_000,
+                None,
+            )
+            .unwrap();
+            let s1 = p1.establish_session(&mut coord, 1, 0x43, 100);
+            let pair = LoraAdapterPairV1::try_new(
+                LoRaAdapterDescriptorV1 {
+                    target_module: "q_proj".to_string(),
+                    tensor_a_name: "q_proj.lora_A".to_string(),
+                    tensor_b_name: "q_proj.lora_B".to_string(),
+                    rank: 1,
+                    alpha: 1.0,
+                },
+                2,
+                2,
+                vec![0.1, 0.2],
+                vec![0.3, 0.4],
+            )
+            .unwrap();
+            let verified_lora =
+                verify_lora_delivery(&mut coord, &p1, s1, 1, 1, 100, &pair).unwrap();
+            sess.sink()
+                .with_write_cap(|b, cap| b.finalize_manifest_unlocked(cap, Some(&signer)))
+                .unwrap();
+            let before = snapshot_dir(&run_dir);
+            let mut base_w = vec![0.0f32; 4];
+            let res = coord.aggregate_lora_cohort_verified_round(
+                &[verified_lora],
+                LoraAggregationModeV1::FloraStackingV1 {
+                    max_stacked_rank: 8,
+                },
+                &FedAvg,
+                Some(&mut base_w),
+                1.0,
+                &mut sess,
+                2_000,
+            );
+            assert!(
+                matches!(res, Err(RoundError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+                "lora expected PermissionDenied, got {res:?}"
+            );
+            assert_eq!(snapshot_dir(&run_dir), before);
+            assert_eq!(coord.current_round(), 1);
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -904,6 +904,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 mod tests {
     use super::*;
     use crate::artifacts::dp_ledger::pre_release_debit_dp_accountant;
+    use crate::artifacts::test_support::{create_bundle, finalize_signed, with_lock};
     use std::fs;
     use swarm_torch_core::crypto::KeyPair;
     use swarm_torch_core::dataops::{
@@ -934,7 +935,7 @@ mod tests {
     fn build_signed_test_bundle(label: &str) -> (PathBuf, PathBuf, KeyPair, RunId, GraphV1) {
         let base = temp_bundle_dir(label);
         let run_id = RunId::from_bytes([0x5a; 16]);
-        let bundle = RunArtifactBundle::create(&base, run_id).unwrap();
+        let bundle = create_bundle(&base, run_id).unwrap();
 
         let ingest = NodeV1 {
             node_key: "prep/ingest".to_string(),
@@ -989,7 +990,10 @@ mod tests {
         }
         .normalize()
         .unwrap();
-        bundle.write_graph(&graph).unwrap();
+        with_lock(bundle.run_dir(), |cap| {
+            bundle.write_graph_unlocked(cap, &graph)
+        })
+        .unwrap();
 
         let registry = DatasetRegistryV1 {
             schema_version: 1,
@@ -1006,7 +1010,10 @@ mod tests {
                 pii_tags: vec![],
             }],
         };
-        bundle.write_dataset_registry(&registry).unwrap();
+        with_lock(bundle.run_dir(), |cap| {
+            bundle.write_dataset_registry(cap, &registry)
+        })
+        .unwrap();
 
         let lineage = DatasetLineageV1 {
             schema_version: 1,
@@ -1017,52 +1024,63 @@ mod tests {
                 op_kind: OpKind::Data,
             }],
         };
-        bundle.write_dataset_lineage(&lineage).unwrap();
+        with_lock(bundle.run_dir(), |cap| {
+            bundle.write_dataset_lineage(cap, &lineage)
+        })
+        .unwrap();
 
-        bundle
-            .append_materialization_v2(&MaterializationRecordV2 {
-                schema_version: 2,
-                record_seq: 1,
-                ts_unix_nanos: 1_000,
-                asset_key: "dataset://ns/norm".to_string(),
-                fingerprint_v0: "ee".repeat(32),
-                node_id: node_id_from_key("ext/normalize"),
-                node_def_hash: "ff".repeat(32),
-                op_type: "wasm_transform".to_string(),
-                input_asset_keys: vec!["dataset://ns/raw".to_string()],
-                input_fingerprints_v0: vec!["aa".repeat(32)],
-                rows: Some(42),
-                bytes: Some(1024),
-                duration_ms: Some(3),
-                cache_decision: CacheDecisionV0::Miss,
-                cache_reason: Some("first_run".to_string()),
-                cache_key_v0: Some("01".repeat(32)),
-                cache_hit: Some(false),
-                unsafe_surface: true,
-                unsafe_reasons: vec![UnsafeReasonV0::UntrustedInput],
-                applied_transforms: vec![TransformAuditV0 {
-                    transform_name: "clip_normalize".to_string(),
-                    core_trusted: true,
-                    round_id: 1,
-                }],
-                status: MaterializationStatusV0::Ok,
-                error_code: None,
-                quality: None,
-            })
-            .unwrap();
+        with_lock(bundle.run_dir(), |cap| {
+            bundle.append_materialization_v2(
+                cap,
+                &MaterializationRecordV2 {
+                    schema_version: 2,
+                    record_seq: 1,
+                    ts_unix_nanos: 1_000,
+                    asset_key: "dataset://ns/norm".to_string(),
+                    fingerprint_v0: "ee".repeat(32),
+                    node_id: node_id_from_key("ext/normalize"),
+                    node_def_hash: "ff".repeat(32),
+                    op_type: "wasm_transform".to_string(),
+                    input_asset_keys: vec!["dataset://ns/raw".to_string()],
+                    input_fingerprints_v0: vec!["aa".repeat(32)],
+                    rows: Some(42),
+                    bytes: Some(1024),
+                    duration_ms: Some(3),
+                    cache_decision: CacheDecisionV0::Miss,
+                    cache_reason: Some("first_run".to_string()),
+                    cache_key_v0: Some("01".repeat(32)),
+                    cache_hit: Some(false),
+                    unsafe_surface: true,
+                    unsafe_reasons: vec![UnsafeReasonV0::UntrustedInput],
+                    applied_transforms: vec![TransformAuditV0 {
+                        transform_name: "clip_normalize".to_string(),
+                        core_trusted: true,
+                        round_id: 1,
+                    }],
+                    status: MaterializationStatusV0::Ok,
+                    error_code: None,
+                    quality: None,
+                },
+            )
+        })
+        .unwrap();
 
-        bundle
-            .append_metric(&MetricRecord {
-                schema_version: 1,
-                ts_unix_nanos: 2_000,
-                trace_id: swarm_torch_core::observe::TraceId::from_bytes([0x5a; 16]),
-                span_id: None,
-                name: "dp.round_epsilon".to_string(),
-                value: 0.45,
-                unit: Some("epsilon".to_string()),
-                attrs: AttrMap::new(),
-            })
-            .unwrap();
+        with_lock(bundle.run_dir(), |cap| {
+            bundle.append_metric(
+                cap,
+                &MetricRecord {
+                    schema_version: 1,
+                    ts_unix_nanos: 2_000,
+                    trace_id: swarm_torch_core::observe::TraceId::from_bytes([0x5a; 16]),
+                    span_id: None,
+                    name: "dp.round_epsilon".to_string(),
+                    value: 0.45,
+                    unit: Some("epsilon".to_string()),
+                    attrs: AttrMap::new(),
+                },
+            )
+        })
+        .unwrap();
 
         // Append durable pre-release DP ledger entry BEFORE signing manifest.
         let mut accountant = RdpAccountantV1::new(DpMechanismProfileV1 {
@@ -1076,20 +1094,23 @@ mod tests {
             classification: PrivacyAccountingClassificationV1::ExperimentalHypotheticalBudgetOnly,
         })
         .unwrap();
-        pre_release_debit_dp_accountant(
-            bundle.run_dir(),
-            run_id,
-            1,
-            &"00".repeat(32),
-            &mut accountant,
-            1.0,
-            0.1,
-            2_500,
-        )
+        with_lock(bundle.run_dir(), |cap| {
+            pre_release_debit_dp_accountant(
+                cap,
+                bundle.run_dir(),
+                run_id,
+                1,
+                &"00".repeat(32),
+                &mut accountant,
+                1.0,
+                0.1,
+                2_500,
+            )
+        })
         .unwrap();
 
         let signer = KeyPair::from_seed([0x7b; 32]).unwrap();
-        bundle.finalize_signed_manifest(&signer).unwrap();
+        finalize_signed(&bundle, &signer).unwrap();
         let run_dir = bundle.run_dir().to_path_buf();
         (base, run_dir, signer, run_id, graph)
     }
@@ -1477,7 +1498,7 @@ mod tests {
         // 3. Bundle without a DP ledger reports experimental notice & false, and rejects unauthenticated
         //    or structurally inconsistent dp/ledger.ndjson promotion attempts.
         let no_dp_base = temp_bundle_dir("wave16b4_no_dp");
-        let no_dp_bundle = RunArtifactBundle::create(&no_dp_base, run_id).unwrap();
+        let no_dp_bundle = create_bundle(&no_dp_base, run_id).unwrap();
         let empty_graph = GraphV1 {
             schema_version: 1,
             graph_id: Some("wave16b4-no-dp".to_string()),
@@ -1486,20 +1507,31 @@ mod tests {
         }
         .normalize()
         .unwrap();
-        no_dp_bundle.write_graph(&empty_graph).unwrap();
-        no_dp_bundle
-            .write_dataset_registry(&DatasetRegistryV1 {
-                schema_version: 1,
-                datasets: vec![],
-            })
-            .unwrap();
-        no_dp_bundle
-            .write_dataset_lineage(&DatasetLineageV1 {
-                schema_version: 1,
-                edges: vec![],
-            })
-            .unwrap();
-        no_dp_bundle.finalize_signed_manifest(&signer).unwrap();
+        with_lock(no_dp_bundle.run_dir(), |cap| {
+            no_dp_bundle.write_graph_unlocked(cap, &empty_graph)
+        })
+        .unwrap();
+        with_lock(no_dp_bundle.run_dir(), |cap| {
+            no_dp_bundle.write_dataset_registry(
+                cap,
+                &DatasetRegistryV1 {
+                    schema_version: 1,
+                    datasets: vec![],
+                },
+            )
+        })
+        .unwrap();
+        with_lock(no_dp_bundle.run_dir(), |cap| {
+            no_dp_bundle.write_dataset_lineage(
+                cap,
+                &DatasetLineageV1 {
+                    schema_version: 1,
+                    edges: vec![],
+                },
+            )
+        })
+        .unwrap();
+        finalize_signed(&no_dp_bundle, &signer).unwrap();
         let no_dp_run_dir = no_dp_bundle.run_dir().to_path_buf();
         let no_dp_server =
             McpInspectorServerV1::strict_with_key(&no_dp_run_dir, *signer.public_key()).unwrap();
@@ -1546,7 +1578,7 @@ mod tests {
             spoofed_line.as_bytes(),
         )
         .unwrap();
-        no_dp_bundle.finalize_signed_manifest(&signer).unwrap();
+        finalize_signed(&no_dp_bundle, &signer).unwrap();
         let spoofed_resp: Value =
             serde_json::from_str(&no_dp_server.handle_jsonrpc_line(&req).unwrap()).unwrap();
         assert_eq!(

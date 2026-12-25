@@ -4,3 +4,4 @@
 supply-chain/*.toml text eol=lf
 supply-chain/imports.lock text eol=lf
 swarm-torch/tests/fixtures/** -text
+adapters/*/tests/fixtures/** -text

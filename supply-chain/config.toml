@@ -191,7 +191,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.once_cell]]
 version = "1.21.3"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.opaque-debug]]
 version = "0.3.1"
@@ -223,6 +223,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.quote]]
 version = "1.0.43"
+criteria = "safe-to-deploy"
+
+[[exemptions.r-efi]]
+version = "5.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rayon]]
@@ -270,7 +274,7 @@ version = "1.0.228"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]
-version = "1.0.149"
+version = "1.0.157"
 criteria = "safe-to-deploy"
 
 [[exemptions.signature]]
@@ -333,6 +337,10 @@ criteria = "safe-to-run"
 version = "0.11.1+wasi-snapshot-preview1"
 criteria = "safe-to-deploy"
 
+[[exemptions.wasip2]]
+version = "1.0.4+wasi-0.2.12"
+criteria = "safe-to-deploy"
+
 [[exemptions.wasm-bindgen]]
 version = "0.2.106"
 criteria = "safe-to-run"
@@ -353,16 +361,16 @@ criteria = "safe-to-run"
 version = "0.3.83"
 criteria = "safe-to-run"
 
-[[exemptions.winapi-util]]
-version = "0.1.11"
-criteria = "safe-to-run"
-
 [[exemptions.windows-link]]
 version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-sys]]
 version = "0.61.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.wit-bindgen]]
+version = "0.57.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.zerocopy]]

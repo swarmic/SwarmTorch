@@ -50,7 +50,6 @@ fn create_signed_test_bundle(name: &str, signer_seed: u8) -> (PathBuf, PathBuf, 
     session.sink().write_graph(&GraphV1::default()).unwrap();
     session
         .sink()
-        .bundle()
         .append_metric(&MetricRecord {
             schema_version: 1,
             ts_unix_nanos: 1_000,
@@ -127,6 +126,19 @@ fn report_cli_enforces_exact_xor_trust_flags_and_verifies_signed_bundles() {
     assert!(out_json.exists());
     let html = fs::read_to_string(&out_html).unwrap();
     assert!(html.contains("VerifiedStrict"));
+
+    // 5. Started inside the run folder, the default output `report.html` would land there -> exit 1.
+    let inside = Command::new(report_bin)
+        .current_dir(&run_dir)
+        .arg(".")
+        .arg("--public-key-hex")
+        .arg(&pk_hex)
+        .output()
+        .unwrap();
+    assert_eq!(inside.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&inside.stderr);
+    assert!(stderr.contains("inside the run folder"), "{stderr}");
+    assert!(!run_dir.join("report.html").exists());
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -43,7 +43,10 @@ std = [
     "dep:polyval",
     "dep:hkdf",
     "dep:fs4",
+    "dep:libc",
     "dep:regex",
+    "dep:tempfile",
+    "dep:winapi-util",
 ]
 alloc = [
     "swarm-torch-core/alloc",
@@ -75,7 +78,7 @@ swarm-torch-models = { workspace = true, default-features = false }
 
 # Artifact bundle writing/validation & private DP authority (std-only).
 serde = { workspace = true, optional = true }
-serde_json = { version = "1.0", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
@@ -89,6 +92,20 @@ polyval = { workspace = true, optional = true }
 hkdf = { workspace = true, optional = true }
 fs4 = { workspace = true, optional = true }
 regex = { version = "1.12", optional = true }
+# `H-02` / `F4-C`: exact reproducibility pin inside `>=3.18, <3.25` for write-once CAS
+# `NamedTempFile::persist_noclobber` under `#![forbid(unsafe_code)]` and Rust 1.85 MSRV.
+tempfile = { version = "=3.24.0", optional = true }
+
+# Unix `O_NOFOLLOW` open-flag constant (`H-01` / `AUD-H07`) under `#![forbid(unsafe_code)]`.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+# Windows handle metadata (`GetFileInformationByHandle`: `number_of_links`, `volume_serial_number`,
+# `file_index`) for `REV-03` hard-link & object-identity enforcement under `#![forbid(unsafe_code)]`.
+# Confined strictly to `winapi_util::file::information` in `swarm-torch/src/artifacts/io.rs` via
+# `clippy.toml` and `.github/scripts/check-supply-chain-policy.sh` (`HandleRef` forbidden).
+[target.'cfg(windows)'.dependencies]
+winapi-util = { version = "0.1.11", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

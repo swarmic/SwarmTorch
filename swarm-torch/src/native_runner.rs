@@ -32,8 +32,8 @@ use crate::artifacts::schema_check::{
 };
 use crate::artifacts::{
     cmp_json_numbers, hex_lower, parse_cas_uri_digest, parse_finite_json_number_str,
-    read_bytes_bounded, write_once_cas_blob, OutputSpec, MAX_NDJSON_LINES, MAX_NDJSON_LINE_BYTES,
-    MAX_SINGLE_ARTIFACT_BYTES,
+    read_bytes_bounded_confined, OutputSpec, RunArtifactSink, MAX_NDJSON_LINES,
+    MAX_NDJSON_LINE_BYTES, MAX_SINGLE_ARTIFACT_BYTES,
 };
 
 /// Maximum number of rows permitted in a validated [`ColumnarTableV1`] (`ST-15`).
@@ -501,7 +501,7 @@ impl NativeOpRunner {
         emitter.emit_span(&span)
     }
 
-    /// Execute a graph operator against physical CAS blobs in `run_dir` without additional
+    /// Execute a graph operator against the CAS blobs of `sink`'s bundle without additional
     /// declared input `content_type`s.
     ///
     /// Under [`RunnerExecutionModeV1::PhysicalStrict`], physical operators fail closed unless
@@ -509,7 +509,7 @@ impl NativeOpRunner {
     pub fn run_in_session<E: RunEventEmitter<Error = io::Error>>(
         &self,
         ctx: &ExecutionContext,
-        run_dir: &Path,
+        sink: &RunArtifactSink,
         node: &NodeV1,
         inputs: &[AssetInstanceV1],
         emitter: &E,
@@ -518,7 +518,7 @@ impl NativeOpRunner {
         let empty = BTreeMap::new();
         self.run_in_session_with_content_types(
             ctx,
-            run_dir,
+            sink,
             node,
             inputs,
             emitter,
@@ -527,13 +527,14 @@ impl NativeOpRunner {
         )
     }
 
-    /// Execute a graph operator against physical CAS blobs in `run_dir` using explicit declared
+    /// Execute a graph operator against the CAS blobs of `sink`'s bundle, and store its
+    /// outputs there through the sink, using explicit declared
     /// `input_content_types` (`asset_key -> SourceDescriptorV0.content_type`, `ST-10`).
     #[allow(clippy::too_many_arguments)]
     pub fn run_in_session_with_content_types<E: RunEventEmitter<Error = io::Error>>(
         &self,
         ctx: &ExecutionContext,
-        run_dir: &Path,
+        sink: &RunArtifactSink,
         node: &NodeV1,
         inputs: &[AssetInstanceV1],
         emitter: &E,
@@ -549,7 +550,7 @@ impl NativeOpRunner {
 
         if node.op_type == "wasm_transform" {
             let outcome = self.physical_wasm_transform(
-                run_dir,
+                sink,
                 node,
                 inputs,
                 wasm_isolation,
@@ -627,13 +628,9 @@ impl NativeOpRunner {
 
         // Physical CAS execution (`passthrough`, `filter_rows`, `union`) with strict content-type dispatch.
         let outcome = match node.op_type.as_str() {
-            "passthrough" => {
-                Self::physical_passthrough(run_dir, node, inputs, input_content_types)?
-            }
-            "filter_rows" => {
-                Self::physical_filter_rows(run_dir, node, inputs, input_content_types)?
-            }
-            "union" => Self::physical_union(run_dir, node, inputs, input_content_types)?,
+            "passthrough" => Self::physical_passthrough(sink, node, inputs, input_content_types)?,
+            "filter_rows" => Self::physical_filter_rows(sink, node, inputs, input_content_types)?,
+            "union" => Self::physical_union(sink, node, inputs, input_content_types)?,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -751,14 +748,14 @@ impl NativeOpRunner {
     }
 
     fn commit_staged_cas_outputs(
-        run_dir: &Path,
+        sink: &RunArtifactSink,
         staged: Vec<(String, Vec<u8>, Option<u64>, ColumnarInputFormatV1)>,
     ) -> io::Result<PhysicalExecOutcomeV1> {
         let mut instances = Vec::with_capacity(staged.len());
         let mut output_specs = Vec::with_capacity(staged.len());
         let mut output_content_types = BTreeMap::new();
         for (out_key, bytes, row_count, fmt) in staged {
-            let (hex, uri, byte_len) = write_cas_bytes(run_dir, &bytes)?;
+            let (hex, uri, byte_len) = sink.put_cas_bytes(&bytes)?;
             instances.push(AssetInstanceV1 {
                 asset_key: out_key.clone(),
                 fingerprint_v0: hex,
@@ -780,7 +777,7 @@ impl NativeOpRunner {
     }
 
     fn physical_passthrough(
-        run_dir: &Path,
+        sink: &RunArtifactSink,
         node: &NodeV1,
         inputs: &[AssetInstanceV1],
         input_content_types: &BTreeMap<String, String>,
@@ -789,7 +786,7 @@ impl NativeOpRunner {
         let mut staged = Vec::with_capacity(inputs.len());
         for (inp, out_key) in inputs.iter().zip(out_keys) {
             let fmt = Self::resolve_input_format(inp, input_content_types)?;
-            let raw = read_verified_cas_input(run_dir, inp)?;
+            let raw = read_verified_cas_input(sink.bundle().run_dir(), inp)?;
             let row_count = match fmt {
                 ColumnarInputFormatV1::ColumnarTableV1 => {
                     let tbl = ColumnarTableV1::from_json_bytes_strict(&raw)?;
@@ -800,11 +797,11 @@ impl NativeOpRunner {
             };
             staged.push((out_key, raw, row_count, fmt));
         }
-        Self::commit_staged_cas_outputs(run_dir, staged)
+        Self::commit_staged_cas_outputs(sink, staged)
     }
 
     fn physical_filter_rows(
-        run_dir: &Path,
+        sink: &RunArtifactSink,
         node: &NodeV1,
         inputs: &[AssetInstanceV1],
         input_content_types: &BTreeMap<String, String>,
@@ -837,7 +834,7 @@ impl NativeOpRunner {
         let mut staged = Vec::with_capacity(inputs.len());
         for (inp, out_key) in inputs.iter().zip(out_keys) {
             let fmt = Self::resolve_input_format(inp, input_content_types)?;
-            let raw = read_verified_cas_input(run_dir, inp)?;
+            let raw = read_verified_cas_input(sink.bundle().run_dir(), inp)?;
             let (out_bytes, rows_kept) = match fmt {
                 ColumnarInputFormatV1::ColumnarTableV1 => {
                     let table = ColumnarTableV1::from_json_bytes_strict(&raw)?;
@@ -897,11 +894,11 @@ impl NativeOpRunner {
             };
             staged.push((out_key, out_bytes, Some(rows_kept), fmt));
         }
-        Self::commit_staged_cas_outputs(run_dir, staged)
+        Self::commit_staged_cas_outputs(sink, staged)
     }
 
     fn physical_union(
-        run_dir: &Path,
+        sink: &RunArtifactSink,
         node: &NodeV1,
         inputs: &[AssetInstanceV1],
         input_content_types: &BTreeMap<String, String>,
@@ -942,12 +939,12 @@ impl NativeOpRunner {
 
         let (out_bytes, total_rows) = match first_fmt {
             ColumnarInputFormatV1::ColumnarTableV1 => {
-                let first_raw = read_verified_cas_input(run_dir, &inputs[0])?;
+                let first_raw = read_verified_cas_input(sink.bundle().run_dir(), &inputs[0])?;
                 let first_table = ColumnarTableV1::from_json_bytes_strict(&first_raw)?;
                 let schema = first_table.columns;
                 let mut merged_rows = first_table.rows;
                 for inp in &inputs[1..] {
-                    let raw = read_verified_cas_input(run_dir, inp)?;
+                    let raw = read_verified_cas_input(sink.bundle().run_dir(), inp)?;
                     let tbl = ColumnarTableV1::from_json_bytes_strict(&raw)?;
                     if tbl.columns != schema {
                         return Err(io::Error::new(
@@ -964,7 +961,7 @@ impl NativeOpRunner {
             ColumnarInputFormatV1::Ndjson => {
                 let mut merged_lines = Vec::new();
                 for inp in inputs {
-                    let raw = read_verified_cas_input(run_dir, inp)?;
+                    let raw = read_verified_cas_input(sink.bundle().run_dir(), inp)?;
                     for (trimmed, _) in Self::parse_ndjson_rows(&raw)? {
                         merged_lines.push(trimmed);
                     }
@@ -980,7 +977,7 @@ impl NativeOpRunner {
         };
 
         Self::commit_staged_cas_outputs(
-            run_dir,
+            sink,
             vec![(out_key, out_bytes, Some(total_rows), first_fmt)],
         )
     }
@@ -1054,7 +1051,7 @@ impl OpRunner for NativeOpRunner {
 impl NativeOpRunner {
     fn physical_wasm_transform(
         &self,
-        run_dir: &Path,
+        sink: &RunArtifactSink,
         node: &NodeV1,
         inputs: &[AssetInstanceV1],
         wasm_isolation: Option<WasmIsolationCtx<'_>>,
@@ -1098,7 +1095,7 @@ impl NativeOpRunner {
             resolve_and_preflight_wasm_node_v1(policy, &node.params, registry)?;
 
         let fmt = Self::resolve_input_format(&inputs[0], input_content_types)?;
-        let raw_input = read_verified_cas_input(run_dir, &inputs[0])?;
+        let raw_input = read_verified_cas_input(sink.bundle().run_dir(), &inputs[0])?;
         let receipt = executor
             .execute_byte_transform(policy, wasm_bytes, export_name, &raw_input)
             .map_err(wasm_error_to_io)?;
@@ -1122,21 +1119,8 @@ impl NativeOpRunner {
             ColumnarInputFormatV1::OpaqueBinary => None,
         };
 
-        Self::commit_staged_cas_outputs(
-            run_dir,
-            vec![(out_key, receipt.output_bytes, rows_opt, fmt)],
-        )
+        Self::commit_staged_cas_outputs(sink, vec![(out_key, receipt.output_bytes, rows_opt, fmt)])
     }
-}
-
-fn write_cas_bytes(run_dir: &Path, bytes: &[u8]) -> io::Result<(String, String, u64)> {
-    let digest = Sha256::digest(bytes);
-    let mut sha = [0u8; 32];
-    sha.copy_from_slice(&digest[..]);
-    let _ = write_once_cas_blob(run_dir, &sha, bytes)?;
-    let hex = hex_lower(&sha);
-    let uri = format!("cas://sha256/{hex}");
-    Ok((hex, uri, bytes.len() as u64))
 }
 
 fn read_verified_cas_input(run_dir: &Path, instance: &AssetInstanceV1) -> io::Result<Vec<u8>> {
@@ -1155,11 +1139,10 @@ fn read_verified_cas_input(run_dir: &Path, instance: &AssetInstanceV1) -> io::Re
             ),
         )
     })?;
-    let blob_path = run_dir
-        .join("blobs")
+    let blob_rel = Path::new("blobs")
         .join("sha256")
         .join(hex_lower(&expected_sha));
-    let bytes = read_bytes_bounded(&blob_path, MAX_SINGLE_ARTIFACT_BYTES)?;
+    let bytes = read_bytes_bounded_confined(run_dir, &blob_rel, MAX_SINGLE_ARTIFACT_BYTES)?;
     let actual_digest = Sha256::digest(&bytes);
     if actual_digest.as_slice() != expected_sha {
         return Err(io::Error::new(
@@ -1232,8 +1215,23 @@ fn cell_matches_predicate(cell: &Value, op: &str, rhs_raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::test_support::create_session;
+    use crate::artifacts::{ArtifactWriteProfile, LockAcquisitionPolicy};
+    use std::path::Path;
     use swarm_torch_core::observe::{EventRecord, MetricRecord};
     use swarm_torch_core::run_graph::{AssetRefV1, CanonParams, ExecutionTrust, NodeV1, OpKind};
+
+    /// A fresh, locked bundle below `base`.
+    fn test_sink(base: &Path) -> RunArtifactSink {
+        let _ = std::fs::remove_dir_all(base);
+        RunArtifactSink::create_locked(
+            base,
+            RunId::from_bytes([0x5A; 16]),
+            ArtifactWriteProfile::default(),
+            LockAcquisitionPolicy::FailFast,
+        )
+        .unwrap()
+    }
 
     /// Test emitter that captures spans.
     struct TestEmitter {
@@ -1434,12 +1432,61 @@ mod tests {
         assert!(!attrs.contains_key("output_count"));
     }
 
+    /// Node outputs go through the sink, so a sink that gave up its lock stores nothing (`REV-01`).
+    #[test]
+    fn runner_stores_outputs_only_through_an_open_sink() {
+        let base =
+            std::env::temp_dir().join(format!("swarmtorch_native_sealed_{}", std::process::id()));
+        let sink = test_sink(&base);
+        let (fingerprint_v0, uri, _) = sink.put_cas_bytes(b"{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let input = AssetInstanceV1 {
+            asset_key: "dataset://ns/in".to_string(),
+            fingerprint_v0,
+            uri: Some(uri),
+        };
+        let types = BTreeMap::from([(input.asset_key.clone(), CONTENT_TYPE_NDJSON.to_string())]);
+        let mut node = test_node("filter_rows");
+        node.outputs = vec![AssetRefV1 {
+            asset_key: "dataset://ns/out".to_string(),
+            fingerprint: None,
+        }];
+        for (key, value) in [("column", "a"), ("op", "ge")] {
+            node.params
+                .insert(key.to_string(), CanonValue::Str(value.to_string()));
+        }
+        let mut run = |at_least: &str| {
+            node.params
+                .insert("value".to_string(), CanonValue::Str(at_least.to_string()));
+            NativeOpRunner::new().run_in_session_with_content_types(
+                &test_ctx(),
+                &sink,
+                &node,
+                std::slice::from_ref(&input),
+                &TestEmitter::new(),
+                None,
+                &types,
+            )
+        };
+        let blobs = || {
+            let dir = sink.bundle().run_dir().join("blobs").join("sha256");
+            std::fs::read_dir(dir).unwrap().count()
+        };
+
+        assert_eq!(blobs(), 1);
+        run("2").unwrap();
+        assert_eq!(blobs(), 2, "an open sink stores the output");
+        sink.seal().unwrap();
+        let err = run("99").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(blobs(), 2, "a sealed sink stores nothing");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn wasm_transform_fails_closed_when_executor_unattached() {
         let pid = std::process::id();
-        let run_dir = std::env::temp_dir().join(format!("swarmtorch_native_wasm_deny_{pid}"));
-        let _ = std::fs::remove_dir_all(&run_dir);
-        std::fs::create_dir_all(&run_dir).unwrap();
+        let base = std::env::temp_dir().join(format!("swarmtorch_native_wasm_deny_{pid}"));
+        let sink = test_sink(&base);
 
         let ctx = test_ctx();
         let emitter = TestEmitter::new();
@@ -1451,7 +1498,7 @@ mod tests {
         let err = runner
             .run_in_session(
                 &ctx,
-                &run_dir,
+                &sink,
                 &node,
                 &[],
                 &emitter,
@@ -1462,7 +1509,7 @@ mod tests {
         assert!(err
             .to_string()
             .contains(&WasmSandboxError::UnsupportedUntrustedWasmSandbox.to_string()));
-        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1470,9 +1517,8 @@ mod tests {
         use swarm_torch_core::observe::RunId;
 
         let pid = std::process::id();
-        let run_dir = std::env::temp_dir().join(format!("swarmtorch_native_col_{pid}"));
-        let _ = std::fs::remove_dir_all(&run_dir);
-        std::fs::create_dir_all(&run_dir).unwrap();
+        let base = std::env::temp_dir().join(format!("swarmtorch_native_col_{pid}"));
+        let sink = test_sink(&base);
 
         let cols = vec![
             ColumnSchemaV1 {
@@ -1495,8 +1541,9 @@ mod tests {
             ],
         )
         .unwrap();
-        let (hex1, uri1, _) =
-            write_cas_bytes(&run_dir, &tbl1.to_canonical_json_bytes().unwrap()).unwrap();
+        let (hex1, uri1, _) = sink
+            .put_cas_bytes(&tbl1.to_canonical_json_bytes().unwrap())
+            .unwrap();
         let in1 = AssetInstanceV1 {
             asset_key: "dataset://ns/shard1".to_string(),
             fingerprint_v0: hex1,
@@ -1533,7 +1580,7 @@ mod tests {
         let filter_out = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &filter_node,
                 std::slice::from_ref(&in1),
                 &emitter,
@@ -1550,15 +1597,17 @@ mod tests {
                 .map(String::as_str),
             Some(CONTENT_TYPE_COLUMNAR_JSON_V1)
         );
-        let kept_raw = read_verified_cas_input(&run_dir, &filter_out.instances[0]).unwrap();
+        let kept_raw =
+            read_verified_cas_input(sink.bundle().run_dir(), &filter_out.instances[0]).unwrap();
         let kept_tbl = ColumnarTableV1::from_json_bytes_strict(&kept_raw).unwrap();
         assert_eq!(kept_tbl.row_count, 2);
 
         // Compatible union succeeds and merges rows
         let tbl2 =
             ColumnarTableV1::try_new(cols, vec![vec![Value::from(4), Value::from(0.95)]]).unwrap();
-        let (hex2, uri2, _) =
-            write_cas_bytes(&run_dir, &tbl2.to_canonical_json_bytes().unwrap()).unwrap();
+        let (hex2, uri2, _) = sink
+            .put_cas_bytes(&tbl2.to_canonical_json_bytes().unwrap())
+            .unwrap();
         let in2 = AssetInstanceV1 {
             asset_key: "dataset://ns/shard2".to_string(),
             fingerprint_v0: hex2,
@@ -1577,7 +1626,7 @@ mod tests {
         let union_out = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &union_node,
                 &[filter_out.instances[0].clone(), in2],
                 &emitter,
@@ -1601,8 +1650,9 @@ mod tests {
             nullable: false,
         }];
         let bad_tbl = ColumnarTableV1::try_new(bad_cols, vec![vec![Value::from("x")]]).unwrap();
-        let (hex3, uri3, _) =
-            write_cas_bytes(&run_dir, &bad_tbl.to_canonical_json_bytes().unwrap()).unwrap();
+        let (hex3, uri3, _) = sink
+            .put_cas_bytes(&bad_tbl.to_canonical_json_bytes().unwrap())
+            .unwrap();
         let in_bad = AssetInstanceV1 {
             asset_key: "dataset://ns/bad".to_string(),
             fingerprint_v0: hex3,
@@ -1615,7 +1665,7 @@ mod tests {
         let err = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &union_node,
                 &[in1, in_bad],
                 &emitter,
@@ -1625,15 +1675,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn st10_physical_strict_rejects_missing_or_non_cas_inputs_and_run_with_context() {
         let pid = std::process::id();
-        let run_dir = std::env::temp_dir().join(format!("swarmtorch_native_strict_{pid}"));
-        let _ = std::fs::remove_dir_all(&run_dir);
-        std::fs::create_dir_all(&run_dir).unwrap();
+        let base = std::env::temp_dir().join(format!("swarmtorch_native_strict_{pid}"));
+        let sink = test_sink(&base);
 
         let runner = NativeOpRunner::new();
         assert_eq!(runner.mode(), RunnerExecutionModeV1::PhysicalStrict);
@@ -1655,31 +1704,30 @@ mod tests {
 
         // Session execution rejects empty inputs and s3:// URIs rather than falling back to metadata-only
         let err_empty = runner
-            .run_in_session(&ctx, &run_dir, &node, &[], &emitter, None)
+            .run_in_session(&ctx, &sink, &node, &[], &emitter, None)
             .unwrap_err();
         assert_eq!(err_empty.kind(), io::ErrorKind::InvalidInput);
 
         let err_s3 = runner
-            .run_in_session(&ctx, &run_dir, &node, &non_cas_inputs, &emitter, None)
+            .run_in_session(&ctx, &sink, &node, &non_cas_inputs, &emitter, None)
             .unwrap_err();
         assert_eq!(err_s3.kind(), io::ErrorKind::InvalidInput);
 
-        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn st10_content_type_dispatch_rejects_sniffing_and_parses_ndjson_starting_with_brace() {
         let pid = std::process::id();
-        let run_dir = std::env::temp_dir().join(format!("swarmtorch_native_ct_{pid}"));
-        let _ = std::fs::remove_dir_all(&run_dir);
-        std::fs::create_dir_all(&run_dir).unwrap();
+        let base = std::env::temp_dir().join(format!("swarmtorch_native_ct_{pid}"));
+        let sink = test_sink(&base);
 
         // Multi-row NDJSON starts with `{`, which previously triggered false ColumnarTableV1 sniffing!
         let ndjson_bytes = br#"{"id":1,"score":0.9}
 {"id":2,"score":0.2}
 {"id":3,"score":0.85}
 "#;
-        let (hex_nd, uri_nd, _) = write_cas_bytes(&run_dir, ndjson_bytes).unwrap();
+        let (hex_nd, uri_nd, _) = sink.put_cas_bytes(ndjson_bytes).unwrap();
         let inp_nd = AssetInstanceV1 {
             asset_key: "dataset://ns/nd".to_string(),
             fingerprint_v0: hex_nd,
@@ -1708,7 +1756,7 @@ mod tests {
         let err_missing_ct = runner
             .run_in_session(
                 &ctx,
-                &run_dir,
+                &sink,
                 &filter_node,
                 std::slice::from_ref(&inp_nd),
                 &emitter,
@@ -1726,7 +1774,7 @@ mod tests {
         let err_wrong_ct = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &filter_node,
                 std::slice::from_ref(&inp_nd),
                 &emitter,
@@ -1743,7 +1791,7 @@ mod tests {
         let err_mislabeled = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &filter_node,
                 std::slice::from_ref(&inp_nd),
                 &emitter,
@@ -1762,7 +1810,7 @@ mod tests {
         let out = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &filter_node,
                 std::slice::from_ref(&inp_nd),
                 &emitter,
@@ -1784,7 +1832,7 @@ mod tests {
         let err_partial = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &partial_node,
                 std::slice::from_ref(&inp_nd),
                 &emitter,
@@ -1801,7 +1849,7 @@ mod tests {
         let err_op = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &bad_op_node,
                 std::slice::from_ref(&inp_nd),
                 &emitter,
@@ -1816,7 +1864,7 @@ mod tests {
         let err_oversized = NativeOpRunner::parse_ndjson_rows(&oversized_line).unwrap_err();
         assert_eq!(err_oversized.kind(), io::ErrorKind::InvalidData);
 
-        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1943,11 +1991,10 @@ mod tests {
 
         // 5. Output count enforcement before CAS writes across passthrough, filter_rows, union, wasm_transform!
         let pid = std::process::id();
-        let run_dir = std::env::temp_dir().join(format!("swarmtorch_native_out_contract_{pid}"));
-        let _ = std::fs::remove_dir_all(&run_dir);
-        std::fs::create_dir_all(&run_dir).unwrap();
+        let base = std::env::temp_dir().join(format!("swarmtorch_native_out_contract_{pid}"));
+        let sink = test_sink(&base);
 
-        let (hex_in, uri_in, _) = write_cas_bytes(&run_dir, &valid_bytes).unwrap();
+        let (hex_in, uri_in, _) = sink.put_cas_bytes(&valid_bytes).unwrap();
         let inp = AssetInstanceV1 {
             asset_key: "dataset://ns/raw".to_string(),
             fingerprint_v0: hex_in.clone(),
@@ -1968,7 +2015,7 @@ mod tests {
             let err_empty = runner
                 .run_in_session_with_content_types(
                     &ctx,
-                    &run_dir,
+                    &sink,
                     &node,
                     std::slice::from_ref(&inp),
                     &emitter,
@@ -1991,7 +2038,7 @@ mod tests {
             let err_two = runner
                 .run_in_session_with_content_types(
                     &ctx,
-                    &run_dir,
+                    &sink,
                     &node,
                     std::slice::from_ref(&inp),
                     &emitter,
@@ -2021,7 +2068,7 @@ mod tests {
         let out = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &filter_node,
                 std::slice::from_ref(&inp),
                 &emitter,
@@ -2030,7 +2077,7 @@ mod tests {
             )
             .unwrap();
         let kept = ColumnarTableV1::from_json_bytes_strict(
-            &read_verified_cas_input(&run_dir, &out.instances[0]).unwrap(),
+            &read_verified_cas_input(sink.bundle().run_dir(), &out.instances[0]).unwrap(),
         )
         .unwrap();
         assert_eq!(kept.rows.len(), 1);
@@ -2091,7 +2138,7 @@ mod tests {
         let err_wasm_zero_out = wasm_runner
             .run_in_session_with_content_types(
                 &ctx,
-                &run_dir,
+                &sink,
                 &wasm_node,
                 std::slice::from_ref(&inp),
                 &emitter,
@@ -2101,12 +2148,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_wasm_zero_out.kind(), io::ErrorKind::InvalidInput);
         let _ = hex_in;
-        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn st15_multi_input_duplicate_outputs_and_partial_failure_write_zero_orphan_cas_blobs() {
-        use crate::artifacts::{DataOpsSession, RunArtifactBundle, RunArtifactSink};
         use crate::scheduler::execute_graph_sequential;
         use swarm_torch_core::dataops::{AuthModeMarker, SourceDescriptorV0, TrustClass};
         use swarm_torch_core::execution::PermissivePolicy;
@@ -2114,8 +2160,7 @@ mod tests {
 
         let pid = std::process::id();
         let base = std::env::temp_dir().join(format!("swarmtorch_native_no_orphans_{pid}"));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let sink = test_sink(&base);
 
         let tbl_a = ColumnarTableV1::try_new(
             vec![ColumnSchemaV1 {
@@ -2140,8 +2185,8 @@ mod tests {
         .to_canonical_json_bytes()
         .unwrap();
 
-        let (hex_a, uri_a, _) = write_cas_bytes(&base, &tbl_a).unwrap();
-        let (hex_b, uri_b, _) = write_cas_bytes(&base, &tbl_b).unwrap();
+        let (hex_a, uri_a, _) = sink.put_cas_bytes(&tbl_a).unwrap();
+        let (hex_b, uri_b, _) = sink.put_cas_bytes(&tbl_b).unwrap();
         let in_a = AssetInstanceV1 {
             asset_key: "dataset://ns/a".to_string(),
             fingerprint_v0: hex_a.clone(),
@@ -2206,13 +2251,13 @@ mod tests {
             .unwrap()
             .to_canonical_json_bytes()
             .unwrap();
-            let (hex_c, uri_c, _) = write_cas_bytes(&base, &tbl_c).unwrap();
+            let (hex_c, uri_c, _) = sink.put_cas_bytes(&tbl_c).unwrap();
             let in_c = AssetInstanceV1 {
                 asset_key: "dataset://ns/b".to_string(),
                 fingerprint_v0: hex_c,
                 uri: Some(uri_c),
             };
-            let before = blob_count(&base);
+            let before = blob_count(sink.bundle().run_dir());
             if op == "filter_rows" {
                 dup_node
                     .params
@@ -2227,7 +2272,7 @@ mod tests {
             let err_dup = runner
                 .run_in_session_with_content_types(
                     &ctx,
-                    &base,
+                    &sink,
                     &dup_node,
                     &[in_a.clone(), in_c.clone()],
                     &emitter,
@@ -2236,14 +2281,18 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(err_dup.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(blob_count(&base), before, "{op} dup leaked CAS blobs");
+            assert_eq!(
+                blob_count(sink.bundle().run_dir()),
+                before,
+                "{op} dup leaked CAS blobs"
+            );
 
             let mut empty_out_node = dup_node.clone();
             empty_out_node.outputs[1].asset_key.clear();
             let err_empty = runner
                 .run_in_session_with_content_types(
                     &ctx,
-                    &base,
+                    &sink,
                     &empty_out_node,
                     &[in_a.clone(), in_c],
                     &emitter,
@@ -2252,14 +2301,18 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(err_empty.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(blob_count(&base), before, "{op} empty key leaked CAS blobs");
+            assert_eq!(
+                blob_count(sink.bundle().run_dir()),
+                before,
+                "{op} empty key leaked CAS blobs"
+            );
         }
 
         // 2. Partial failure on inputs[1] (`filter_rows` missing column on second input,
         //    `passthrough` missing content_type on second input) writes ZERO CAS blobs for inputs[0]!
         let bad_filter_ndjson = br#"{"other":99}
 "#;
-        let (hex_nd, uri_nd, _) = write_cas_bytes(&base, bad_filter_ndjson).unwrap();
+        let (hex_nd, uri_nd, _) = sink.put_cas_bytes(bad_filter_ndjson).unwrap();
         let in_nd = AssetInstanceV1 {
             asset_key: "dataset://ns/bad_nd".to_string(),
             fingerprint_v0: hex_nd,
@@ -2303,7 +2356,7 @@ mod tests {
         .unwrap()
         .to_canonical_json_bytes()
         .unwrap();
-        let (hex_mcol, uri_mcol, _) = write_cas_bytes(&base, &missing_col_tbl).unwrap();
+        let (hex_mcol, uri_mcol, _) = sink.put_cas_bytes(&missing_col_tbl).unwrap();
         let in_mcol = AssetInstanceV1 {
             asset_key: "dataset://ns/mcol".to_string(),
             fingerprint_v0: hex_mcol,
@@ -2323,11 +2376,11 @@ mod tests {
             .params
             .insert("value".to_string(), CanonValue::Str("999".to_string()));
         // Note: input[0] would produce filtered (0 rows -> NEW CAS digest!), input[1] fails column lookup -> zero blobs!
-        let before_filter = blob_count(&base);
+        let before_filter = blob_count(sink.bundle().run_dir());
         let err_partial_filter = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &base,
+                &sink,
                 &filter_partial,
                 &[in_a.clone(), in_mcol],
                 &emitter,
@@ -2336,7 +2389,7 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err_partial_filter.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(blob_count(&base), before_filter);
+        assert_eq!(blob_count(sink.bundle().run_dir()), before_filter);
 
         // passthrough with unknown/corrupt second input writes zero blobs
         let mut pt_partial = test_node("passthrough");
@@ -2346,11 +2399,11 @@ mod tests {
             "dataset://ns/a".to_string(),
             CONTENT_TYPE_COLUMNAR_JSON_V1.to_string(),
         );
-        let before_pt = blob_count(&base);
+        let before_pt = blob_count(sink.bundle().run_dir());
         let err_pt = runner
             .run_in_session_with_content_types(
                 &ctx,
-                &base,
+                &sink,
                 &pt_partial,
                 &[in_a, in_nd],
                 &emitter,
@@ -2359,17 +2412,16 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err_pt.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(blob_count(&base), before_pt);
+        assert_eq!(blob_count(sink.bundle().run_dir()), before_pt);
         let _ = in_b;
 
         // 3. Scheduler integration check: duplicate node.outputs fails node cleanly with zero extra CAS blobs!
         let sched_dir = base.join("sched");
         let run_id = RunId::from_bytes([0xE9; 16]);
-        let bundle = RunArtifactBundle::create(&sched_dir, run_id).unwrap();
-        let mut session = DataOpsSession::new(Arc::new(RunArtifactSink::new(bundle)));
+        let (_, mut session) = create_session(&sched_dir, run_id, ArtifactWriteProfile::default());
         let run_dir = session.sink().bundle().run_dir().to_path_buf();
-        write_once_cas_blob(&run_dir, &parse_cas_uri_digest(&uri_a).unwrap(), &tbl_a).unwrap();
-        let (hex_sched_b, uri_sched_b, _) = write_cas_bytes(&run_dir, &tbl_b).unwrap();
+        session.sink().put_cas_bytes(&tbl_a).unwrap();
+        let (hex_sched_b, uri_sched_b, _) = session.sink().put_cas_bytes(&tbl_b).unwrap();
         let _ = hex_sched_b;
         let ingest = test_node("ingest");
         session

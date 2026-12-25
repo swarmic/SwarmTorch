@@ -25,6 +25,12 @@ criteria = "safe-to-deploy"
 version = "3.0.0"
 notes = "Wave 17 (ADR-0026 Option A) first-party registry inspection of ed25519-dalek 3.0.0 (BSD-3-Clause, #![no_std], zero unsafe blocks in src/, Rust 1.85 MSRV): verified ZeroizeOnDrop on SigningKey (src/signing.rs:726) and ExpandedSecretKey (src/hazmat.rs:76), strict verification rejecting small-order R/public keys and non-canonical s in VerifyingKey::verify_strict (src/verifying.rs:367-390), and bit-exact verification/reproduction of pre-migration 29f4b7ef envelopes, manifests, and DP authority journals/anchors"
 
+[[audits.fastrand]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "2.5.0"
+notes = "Wave 17 (17B-4a-4 / H-02 F4-C) first-party registry inspection of fastrand 2.5.0 (Apache-2.0 OR MIT, #![no_std], #![forbid(unsafe_code)], Rust 1.63 MSRV, zero production dependencies under default std feature): verified wyrand PRNG used exclusively by tempfile 3.24.0 for staging suffix generation (re-seeded via getrandom::u64 on collisions)"
+
 [[audits.fs4]]
 who = "swarmic <swarmflow.io@gmail.com>"
 criteria = "safe-to-deploy"
@@ -36,6 +42,12 @@ who = "swarmic <swarmflow.io@gmail.com>"
 criteria = "safe-to-deploy"
 version = "0.2.17"
 notes = "Wave 16 (16A-2 / ST-02) first-party registry inspection of getrandom 0.2.17 (MIT OR Apache-2.0, Rust 2018; BCryptGenRandom on Windows, SYS_getrandom/urandom on Linux, getentropy on macOS/BSD, EINTR-retrying exact fills; zero new transitive crates beyond already-locked cfg-if/libc/wasi)"
+
+[[audits.getrandom]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "0.3.4"
+notes = "Wave 17 (17B-4a-4 / H-02 F4-C) first-party registry inspection of getrandom 0.3.4 (MIT OR Apache-2.0, #![no_std], Rust 1.63 MSRV, dependency of tempfile 3.24.0): verified OS CSPRNG backends (Windows ProcessPrng raw-dylib from bcryptprimitives.dll, Linux getrandom(2) with /dev/urandom fallback + EINTR-retrying sys_fill_exact, macOS/OpenBSD 256-byte chunked getentropy(2)), full MaybeUninit initialization contract before slice_assume_init_mut, and strictly target-gated UEFI (r-efi) / WASI p2 (wasip2) deps not compiled on native or bare-metal embedded targets"
 
 [[audits.hkdf]]
 who = "swarmic <swarmflow.io@gmail.com>"
@@ -66,3 +78,16 @@ who = "swarmic <swarmflow.io@gmail.com>"
 criteria = "safe-to-deploy"
 version = "0.11.0"
 notes = "Wave 17 (ADR-0026 Option A) first-party registry inspection of sha2 0.11.0 (MIT OR Apache-2.0, #![no_std], Rust 1.85 MSRV, zero RustSec advisories; SHA-512 digest backend for ed25519-dalek 3.0.0): verified RFC 8032 signature parity with sha2 0.10.9 across pre-migration 29f4b7ef golden vectors"
+
+[[audits.tempfile]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "3.24.0"
+notes = "Wave 17 (17B-4a-4 / H-02 F4-C) first-party registry inspection of tempfile 3.24.0 (MIT OR Apache-2.0, Rust 1.63 MSRV, pinned exact =3.24.0 inside >=3.18,<3.25): verified Unix creation-time mode via Builder::permissions(0o666) (open_options.mode filtered by umask, no post-creation chmod) and persist_noclobber (renameat_with NOREPLACE with NOSYS/INVAL hard_link+unlink fallback), and Windows persist_noclobber (all 3 unsafe blocks in src/file/imp/windows.rs:66,82,93 inspected: null-terminated UTF-16, SetFileAttributesW(FILE_ATTRIBUTE_NORMAL) + MoveFileExW(..., 0) without MOVEFILE_REPLACE_EXISTING, checked return values); used solely for write-once CAS staging under swarm-torch std"
+
+[[audits.winapi-util]]
+who = "swarmic <swarmflow.io@gmail.com>"
+criteria = "safe-to-deploy"
+version = "0.1.11"
+importable = false
+notes = "Wave 17 (17B-4a-4 / REV-03 Windows qualification) first-party registry inspection of all 5 source files of winapi-util 0.1.11 (Unlicense OR MIT, Rust 1.72 MSRV, sole dep windows-sys 0.61.2): verified file::information(&File) (src/file.rs:20-29) synchronously invokes GetFileInformationByHandle while &File is borrowed, drops the temporary HandleRef via into_raw_handle() without closing the caller handle, and returns owned POD Information (number_of_links, volume_serial_number, file_index). Documented soundness hazard in unused public win.rs:95-174 (HandleRef lacks a lifetime parameter and exposes as_file_mut()); mitigated ONLY inside SwarmTorch via SwarmTorch-specific compensating controls (repository-wide clippy.toml disallowed-types/disallowed-methods enforced with -F in Windows CI AND blocking source-scan policy in .github/scripts/check-supply-chain-policy.sh confining winapi_util strictly to winapi_util::file::information( inside swarm-torch/src/artifacts/io.rs). QUALIFICATION BOUNDARY: cargo-vet's safe-to-deploy assertion applies to the package version, so importable = false mechanically prevents downstream repositories from importing this audit without reproducing equivalent call-site confinement; long-term plan tracks an upstream fix or lifetime-bound BorrowedHandle safe provider."
